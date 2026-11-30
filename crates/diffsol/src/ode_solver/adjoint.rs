@@ -53,7 +53,9 @@ where
     /// G = \int_{t_0}^{t_{\text{final}}} u(y(t)) dt
     /// $$
     ///
-    /// where `y(t)` is the solution of the model at time `t`
+    /// where `y(t)` is the solution of the model at time `t`. This form requires a problem that
+    /// integrates its output ([crate::OdeSolverProblem::integrate_out]). If the problem does not
+    /// integrate its output, an empty `dgdu_eval` gives an error.
     ///
     /// If `dgdu_eval` is non empty, then the output function `G` made from the sum of a sequence of `n` functions `g_i`
     /// operating on the model output function u at timepoints `t_i`
@@ -255,6 +257,13 @@ where
 
     let have_neqn = solver.augmented_eqn().unwrap().max_index();
     if dgdu_eval.is_empty() {
+        // the integral cost is the only source term of the adjoint, without it the gradient is zero
+        if !solver.problem().integrate_out {
+            return Err(ode_solver_error!(
+                Other,
+                "An empty dgdu_eval requests the gradient of the integrated output, but the problem does not integrate its output (set integrate_out to true, or give dgdu_eval)"
+            ));
+        }
         // with no output function the output is the identity on the state
         let expected_neqn = solver.problem().eqn.nout();
         if have_neqn != expected_neqn {
