@@ -462,7 +462,8 @@ pub mod solution;
 /// - [SolutionWrapper::get_sens] — the sensitivity matrices (returns `Vec<Tensor>`).
 ///
 /// `SolutionWrapper` implements `Serialize`, serializing as `{dtype, ts, ys, sensitivities}`, with
-/// the values in the scalar type of the solver (`dtype`).
+/// the values in the scalar type of the solver (`dtype`). `ys` and each sensitivity are nested
+/// as `[lane][time][output]`, the memory order of the `[nout, nt, nbatch]` arrays.
 pub mod solution_wrapper;
 /// C FFI functions for extracting data from and freeing [SolutionWrapper] objects.
 ///
