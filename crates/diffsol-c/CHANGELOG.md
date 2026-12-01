@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.0...diffsol-c-v0.10.1) - 2026-12-01
+
+### Added
+
+- *(diffsol-c)* serialise SolutionWrapper same as memory layout, no copy ([#471](https://github.com/martinjrobins/diffsol/pull/471))
+
 ## [0.10.0](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.9.0...diffsol-c-v0.10.0) - 2026-11-24
 
 ### Added
