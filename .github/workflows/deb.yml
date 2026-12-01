@@ -137,7 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: crates/diffsol-c/examples
+          sparse-checkout: examples/diffsol-c-logistic
       - uses: actions/download-artifact@v4
         with:
           name: debs-${{ matrix.target.distro }}-${{ matrix.target.codename }}-${{ matrix.arch }}

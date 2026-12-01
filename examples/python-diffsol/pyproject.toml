@@ -4,7 +4,6 @@ build-backend = "maturin"
 
 [project]
 name = "python_diffsol"
-modile-name = "python_diffsol"
 requires-python = ">=3.8"
 classifiers = [
     "Programming Language :: Rust",
@@ -16,4 +15,5 @@ dependencies = [
     "numpy",
 ]
 [tool.maturin]
+module-name = "python_diffsol"
 features = ["pyo3/extension-module"]
