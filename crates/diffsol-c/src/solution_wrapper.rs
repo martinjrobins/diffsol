@@ -38,24 +38,12 @@ impl SolutionWrapper {
 }
 
 /// Read a 3D array, for example `[nout, nt, nbatch]`, as nested values of the scalar type `T` in
-/// the order of its axes: `values[i][j][k]` is the value at the index `(i, j, k)`.
-fn nested<T: Scalar>(tensor: &Tensor) -> Result<Vec<Vec<Vec<T>>>, DiffsolRtError> {
-    let (n0, n1, n2) = (tensor.shape()[0], tensor.shape()[1], tensor.shape()[2]);
-    // `columns[j][k]` is the column `[:, j, k]`
-    let columns = (0..n1)
-        .map(|j| {
-            (0..n2)
-                .map(|k| tensor.column::<T>(&[j, k]))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((0..n0)
-        .map(|i| {
-            (0..n1)
-                .map(|j| (0..n2).map(|k| columns[j][k][i]).collect())
-                .collect()
-        })
-        .collect())
+/// the reverse order of its axes: `values[k][j][i]` is the value at the index `(i, j, k)`.
+fn nested<T: Scalar>(tensor: &Tensor) -> Result<Vec<Vec<&[T]>>, DiffsolRtError> {
+    let (n1, n2) = (tensor.shape()[1], tensor.shape()[2]);
+    (0..n2)
+        .map(|k| (0..n1).map(|j| tensor.column::<T>(&[j, k])).collect())
+        .collect()
 }
 
 impl SolutionWrapper {
@@ -69,9 +57,9 @@ impl SolutionWrapper {
         let ys_tensor = self.get_ys().map_err(error)?;
         let ts = ts_tensor.column::<T>(&[]).map_err(error)?;
         let ys = nested::<T>(&ys_tensor).map_err(error)?;
-        let sensitivities = self
-            .get_sens()
-            .map_err(error)?
+        // keep the tensors alive while `sensitivities` borrows their columns
+        let sens_tensors = self.get_sens().map_err(error)?;
+        let sensitivities = sens_tensors
             .iter()
             .map(nested::<T>)
             .collect::<Result<Vec<_>, _>>()
@@ -89,6 +77,10 @@ impl SolutionWrapper {
 /// The solution serializes as `{dtype, ts, ys, sensitivities}`. The values have the scalar type
 /// of the solver, `dtype`, so an `f32` solution keeps its values exactly as `f32` (in JSON, `0.1`
 /// and not `0.10000000149011612`).
+///
+/// `ys` is nested as `[lane][time][output]`, the memory order of the `[nout, nt, nbatch]` array:
+/// `ys[k][j][i]` is the output `i` at the time `j` for the lane `k`. Each sensitivity in
+/// `sensitivities` is nested in the same order.
 impl Serialize for SolutionWrapper {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -112,16 +104,42 @@ mod tests {
 
     #[test]
     fn nested_keep_zero_length_axes() {
-        let no_rows = Tensor::from_vec(Vec::<f64>::new(), &[2, 0, 4]);
+        let no_rows = Tensor::from_vec(Vec::<f64>::new(), &[0, 2, 4]);
         assert_eq!(
             nested::<f64>(&no_rows).unwrap(),
+            vec![vec![Vec::<f64>::new(); 2]; 4]
+        );
+        let no_times = Tensor::from_vec(Vec::<f64>::new(), &[3, 0, 2]);
+        assert_eq!(
+            nested::<f64>(&no_times).unwrap(),
             vec![Vec::<Vec<f64>>::new(); 2]
         );
-        let no_cols = Tensor::from_vec(Vec::<f64>::new(), &[3, 1, 0]);
+        let no_lanes = Tensor::from_vec(Vec::<f64>::new(), &[3, 1, 0]);
         assert_eq!(
-            nested::<f64>(&no_cols).unwrap(),
-            vec![vec![Vec::<f64>::new()]; 3]
+            nested::<f64>(&no_lanes).unwrap(),
+            Vec::<Vec<Vec<f64>>>::new()
         );
+    }
+
+    #[test]
+    fn nested_order_is_lane_time_output() {
+        // a `[2, 3, 2]` array in column-major order: the value at `(i, j, k)` is
+        // `100 * k + 10 * j + i`
+        let values: Vec<f64> = (0..2)
+            .flat_map(|k| {
+                (0..3).flat_map(move |j| (0..2).map(move |i| (100 * k + 10 * j + i) as f64))
+            })
+            .collect();
+        let tensor = Tensor::from_vec(values, &[2, 3, 2]);
+        let nested = nested::<f64>(&tensor).unwrap();
+        assert_eq!(nested.len(), 2);
+        for (k, lane) in nested.iter().enumerate() {
+            assert_eq!(lane.len(), 3);
+            for (j, column) in lane.iter().enumerate() {
+                let expected: Vec<f64> = (0..2).map(|i| (100 * k + 10 * j + i) as f64).collect();
+                assert_eq!(column, &expected);
+            }
+        }
     }
 
     #[test]
@@ -136,7 +154,7 @@ mod tests {
         let tensor = m.to_tensor();
         assert_eq!(
             nested::<f32>(&tensor).unwrap(),
-            vec![vec![vec![1.0], vec![3.0]], vec![vec![2.0], vec![4.0]]]
+            vec![vec![vec![1.0, 2.0], vec![3.0, 4.0]]]
         );
         assert!(nested::<f64>(&tensor).is_err());
     }
