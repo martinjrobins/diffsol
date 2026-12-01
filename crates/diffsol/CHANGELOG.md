@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.3](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.2...diffsol-v0.20.3) - 2026-12-01
+
+### Fixed
+
+- *(diffsol)* minor fixes ([#474](https://github.com/martinjrobins/diffsol/pull/474))
+
 ## [0.20.2](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.1...diffsol-v0.20.2) - 2026-12-01
 
 ### Fixed

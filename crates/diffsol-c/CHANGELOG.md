@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.1...diffsol-c-v0.10.2) - 2026-12-01
+
+### Added
+
+- *(diffsol-c)* Tensor and views Send and Sync ([#475](https://github.com/martinjrobins/diffsol/pull/475))
+
 ## [0.10.1](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.0...diffsol-c-v0.10.1) - 2026-12-01
 
 ### Added
