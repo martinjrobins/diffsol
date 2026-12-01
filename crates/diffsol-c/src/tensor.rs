@@ -250,7 +250,7 @@ unsafe impl<T: Scalar> TensorLayout for Vec<T> {
     }
 }
 
-impl<V: TensorLayout + 'static> ToTensor for V {
+impl<V: TensorLayout + Send + Sync + 'static> ToTensor for V {
     fn to_tensor(self) -> Tensor {
         let layout = self.tensor_layout();
         // SAFETY: `TensorLayout` guarantees that the data is on the heap of `self`, so it does
@@ -266,7 +266,7 @@ impl<V: TensorLayout + 'static> ToTensor for V {
 /// tensor exists.
 pub(crate) fn shared_tensor<O, V>(owner: Arc<O>, part: impl FnOnce(&O) -> &V) -> Tensor
 where
-    O: ?Sized + 'static,
+    O: ?Sized + Send + Sync + 'static,
     V: TensorLayout,
 {
     let layout = part(&owner).tensor_layout();
@@ -662,12 +662,21 @@ impl RawLayout {
 ///
 /// # Ownership
 /// A `Tensor` always owns the value that holds its data (the `owner`), so the data stays valid
-/// while the array exists.
+/// while the array exists. The owner must be `Send` and `Sync`, so a `Tensor` is `Send` and
+/// `Sync`: you can move it to another thread, or read it from more than one thread.
 pub struct Tensor {
     layout: RawLayout,
     /// The value that holds the data. It is only kept alive, never read.
-    _owner: Box<dyn Any>,
+    _owner: Box<dyn Any + Send + Sync>,
 }
+
+// SAFETY: the pointer of `layout` points into heap data that `_owner` holds, and `_owner` is
+// `Send` and `Sync`. A `Tensor` gives only shared reads of its data (`&T` and `&[T]`, with `T`
+// `f32` or `f64`), and the safety rules of `Tensor::new` and `TensorLayout` make sure that the
+// data does not change while the tensor exists.
+unsafe impl Send for Tensor {}
+// SAFETY: as for `Send`
+unsafe impl Sync for Tensor {}
 
 impl Tensor {
     /// Make an array that owns `owner`, with a shape and strides (in bytes) that obey the layout
@@ -681,7 +690,10 @@ impl Tensor {
     /// when `owner` moves into the array. For each index in `shape`, `ptr` plus the byte offset
     /// from `strides` must point to a valid value of the type `dtype`. The data must not change
     /// while the array exists.
-    pub unsafe fn new<O: 'static>(
+    ///
+    /// The array can move to other threads, so `owner` must be `Send` and `Sync`. Also, the data
+    /// must not be in thread-local storage, or in other data that `owner` does not hold.
+    pub unsafe fn new<O: Send + Sync + 'static>(
         owner: O,
         ptr: *const u8,
         shape: &[usize],
@@ -696,7 +708,7 @@ impl Tensor {
     ///
     /// # Safety
     /// As for [Tensor::new], for the data of `layout`.
-    unsafe fn from_layout<O: 'static>(owner: O, layout: RawLayout) -> Self {
+    unsafe fn from_layout<O: Send + Sync + 'static>(owner: O, layout: RawLayout) -> Self {
         Self {
             layout,
             _owner: Box::new(owner),
@@ -707,7 +719,7 @@ impl Tensor {
     /// # Panics
     /// If the number of values is not the product of `shape`, or `shape` does not have 1 to
     /// [MAX_NDIM] axes.
-    pub fn from_vec<T: Scalar + 'static>(values: Vec<T>, shape: &[usize]) -> Self {
+    pub fn from_vec<T: Scalar + Send + Sync + 'static>(values: Vec<T>, shape: &[usize]) -> Self {
         assert_eq!(
             values.len(),
             shape.iter().product::<usize>(),
@@ -807,6 +819,9 @@ impl<'a> From<&'a Tensor> for TensorView<'a> {
 /// row-major array is not possible: make a column-major (Fortran-ordered) copy first. The lifetime
 /// `'a` is the lifetime of the data.
 ///
+/// A `TensorView<'a>` is like a `&'a [T]`, so it is `Send` and `Sync`: you can move it to another
+/// thread, or read it from more than one thread, during `'a`.
+///
 /// A `TensorView` has the C layout of [RawLayout], so a C callback that gets a
 /// `const TensorView *` can read the fields `ptr`, `dtype`, `ndim`, `shape` and `strides`.
 #[repr(transparent)]
@@ -815,6 +830,13 @@ pub struct TensorView<'a> {
     layout: RawLayout,
     _data: PhantomData<&'a [u8]>,
 }
+
+// SAFETY: a `TensorView<'a>` is like a `&'a [T]`, with `T` `f32` or `f64`, which is `Send` and
+// `Sync`. The safety rules of the constructors make sure that the data stays valid and does not
+// change during `'a`, and the view gives only shared reads of the data.
+unsafe impl Send for TensorView<'_> {}
+// SAFETY: as for `Send`
+unsafe impl Sync for TensorView<'_> {}
 
 impl<'a> TensorView<'a> {
     /// Make a view of data, with a shape and strides (in bytes) that obey the layout rules. The
@@ -940,6 +962,10 @@ impl TensorView<'_> {
 /// value can be changed through the view. The C callbacks of [crate::ode_callbacks] write their
 /// outputs through a `TensorViewMut`.
 ///
+/// A `TensorViewMut<'a>` is like a `&'a mut [T]`, so it is `Send` and `Sync`: you can move it to
+/// another thread during `'a`. A shared `&TensorViewMut` gives only reads, so more than one
+/// thread can read through it.
+///
 /// A `TensorViewMut` has the C layout of [RawLayout]. The C type of `ptr` is `const uint8_t *`:
 /// a C callback casts it to `double *` (or `float *`) to write the values.
 #[repr(transparent)]
@@ -948,6 +974,22 @@ pub struct TensorViewMut<'a> {
     layout: RawLayout,
     _data: PhantomData<&'a mut [u8]>,
 }
+
+// SAFETY: a `TensorViewMut<'a>` is like a `&'a mut [T]`, with `T` `f32` or `f64`, which is `Send`.
+// The safety rules of the constructors make sure that the data stays valid during `'a`, and that
+// nothing else reads or changes it during `'a`.
+unsafe impl Send for TensorViewMut<'_> {}
+// SAFETY: a `&TensorViewMut` is like a `&&mut [T]`, which is `Sync` because `T` is `Sync`. The
+// view changes its data only through `&mut self`, so a shared reference gives only reads.
+unsafe impl Sync for TensorViewMut<'_> {}
+
+// The arrays and the views must be `Send` and `Sync`
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Tensor>();
+    assert_send_sync::<TensorView<'static>>();
+    assert_send_sync::<TensorViewMut<'static>>();
+};
 
 impl<'a> TensorViewMut<'a> {
     /// Make a mutable view of data, with a shape and strides (in bytes) that obey the layout
@@ -1226,6 +1268,91 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&owner), 2);
         drop(owner);
         assert_eq!(all_values(&tensor), vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn tensors_move_to_other_threads() {
+        let tensor = Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]);
+        let values = std::thread::spawn(move || all_values(&tensor))
+            .join()
+            .unwrap();
+        assert_eq!(values, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // a shared tensor holds an `Arc` of the owner, which the other thread drops
+        struct Owner {
+            values: Vec<f64>,
+        }
+        let owner = std::sync::Arc::new(Owner {
+            values: vec![5.0, 6.0],
+        });
+        let tensor = super::shared_tensor(owner.clone(), |o| &o.values);
+        drop(owner);
+        let values = std::thread::spawn(move || all_values(&tensor))
+            .join()
+            .unwrap();
+        assert_eq!(values, vec![5.0, 6.0]);
+    }
+
+    #[test]
+    fn threads_share_a_tensor() {
+        let tensor = Tensor::from_vec(vec![1.0, 2.0, 3.0], &[3]);
+        std::thread::scope(|s| {
+            let readers: Vec<_> = (0..4).map(|_| s.spawn(|| all_values(&tensor))).collect();
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), vec![1.0, 2.0, 3.0]);
+            }
+        });
+    }
+
+    #[test]
+    fn threads_share_and_move_a_view() {
+        let values = [1.0, 2.0, 3.0, 4.0];
+        let view = TensorView::from_slice(&values, &[2, 2]);
+        std::thread::scope(|s| {
+            // share `&view` between threads
+            let shared = &view;
+            let readers: Vec<_> = (0..2)
+                .map(|b| s.spawn(move || shared.column::<f64>(&[b]).unwrap().to_vec()))
+                .collect();
+            for (b, reader) in readers.into_iter().enumerate() {
+                assert_eq!(reader.join().unwrap(), values[2 * b..2 * b + 2]);
+            }
+            // move a copy of the view to another thread
+            let sum = s
+                .spawn(move || view.columns::<f64>().unwrap().flatten().sum::<f64>())
+                .join()
+                .unwrap();
+            assert_eq!(sum, 10.0);
+        });
+    }
+
+    #[test]
+    fn threads_write_through_mutable_views() {
+        // one mutable view for each lane, each moved to its own thread
+        let mut values = [0.0f64; 6];
+        std::thread::scope(|s| {
+            for (b, lane) in values.chunks_mut(3).enumerate() {
+                let mut view = TensorViewMut::from_slice_mut(lane, &[3, 1]);
+                s.spawn(move || {
+                    for (i, x) in view.column_mut::<f64>(&[0]).unwrap().iter_mut().enumerate() {
+                        *x = (10 * b + i) as f64;
+                    }
+                    *view.index_mut::<f64>([0, 0]).unwrap() += 0.5;
+                });
+            }
+        });
+        assert_eq!(values, [0.5, 1.0, 2.0, 10.5, 11.0, 12.0]);
+
+        // share `&view` between threads, which gives only reads
+        let view = TensorViewMut::from_slice_mut(&mut values, &[3, 2]);
+        std::thread::scope(|s| {
+            let shared = &view;
+            let readers: Vec<_> = (0..2)
+                .map(|b| s.spawn(move || *shared.index::<f64>([1, b]).unwrap()))
+                .collect();
+            let read: Vec<f64> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            assert_eq!(read, vec![1.0, 11.0]);
+        });
     }
 
     #[test]
