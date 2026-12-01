@@ -549,8 +549,9 @@ where
     /// If a root is found and no reset operator is configured, the solver stops early. The internal
     /// state is moved to the root time, and the last column corresponds to the root time (which may
     /// not be in `t_eval`).
-    /// If a reset operator is configured, any `t_eval` values exactly at the root time receive the
-    /// reset state and the solve continues through the remaining evaluation times.
+    /// If a reset operator is configured, any `t_eval` values at or before the root time receive the
+    /// state before the reset. The solver then applies the reset and continues through the
+    /// remaining evaluation times.
     #[allow(clippy::type_complexity)]
     fn solve_dense(
         &mut self,

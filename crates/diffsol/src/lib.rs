@@ -130,9 +130,9 @@
 //! diffsol provides a way to compute the forward sensitivity of the solution with respect to the
 //! parameters. You can provide the requires equations to the builder using
 //! [OdeBuilder::rhs_sens_implicit] and [OdeBuilder::init_sens], or your equations struct must
-//! implement the [OdeEquationsImplicitSens] trait, Note that by default the sensitivity equations
-//! are included in the error control for the solvers, you can change this by setting tolerances
-//! using the [OdeBuilder::sens_atol] and [OdeBuilder::sens_rtol] methods. Use
+//! implement the [OdeEquationsImplicitSens] trait. Note that by default the sensitivity equations
+//! are not included in the error control for the solvers. To include them, set both the
+//! [OdeBuilder::sens_atol] and [OdeBuilder::sens_rtol] tolerances. Use
 //! [OdeBuilder::param_scales] to set an absolute tolerance scale for each parameter.
 //!
 //! For [Bdf] and [Sdirk] the sensitivities are solved to the problem's
