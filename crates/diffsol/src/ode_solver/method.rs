@@ -1612,6 +1612,26 @@ mod test {
     }
 
     #[test]
+    fn test_solve_adjoint_integral_requires_integrate_out() {
+        let (problem, soln) = exponential_decay_problem_adjoint::<NalgebraMat<f64>>(true, false);
+        let mut s = problem.bdf::<NalgebraLU<f64>>().unwrap();
+        let final_time = soln.solution_points[soln.solution_points.len() - 1].t;
+        let (checkpointers, _y, _t, _stop_reason) =
+            s.solve_with_checkpointing(final_time, None).unwrap();
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<NalgebraLU<f64>, _>(checkpointers, Some(s), None)
+            .unwrap();
+        let err = match adjoint_solver.solve_adjoint_backwards_pass(&[], &[]) {
+            Ok(_) => panic!("expected an error for the integral adjoint without integrate_out"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err}").contains("integrate_out"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_solve_checkpointing() {
         let (problem, soln) = exponential_decay_problem::<NalgebraMat<f64>>(false);
         let mut s = problem.bdf::<NalgebraLU<f64>>().unwrap();
