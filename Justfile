@@ -120,3 +120,47 @@ oxide-sanitize tool="memcheck" *ARGS:
     compute-sanitizer --tool {{tool}} --error-exitcode 1 \
         "$(ls -t target/debug/build/diffsol-la/*/out/diffsol_la-* | grep -v '\.d$' | head -1)" \
         --test-threads=1 {{ARGS}}
+
+# ------------------------------------------------------------------------------------------
+# `cuda` backend (CUDA C++ kernels, compiled by nvcc in crates/diffsol-la/build.rs).
+#
+# Needs only the CUDA toolkit (nvcc, cuBLAS, cuSOLVER) and a stable toolchain.
+# ------------------------------------------------------------------------------------------
+
+# The GPU architecture for nvcc: the environment value, else `oxide_arch`. Override it with
+# `just DIFFSOL_CUDA_ARCH=sm_89 cuda-test`.
+export DIFFSOL_CUDA_ARCH := env("DIFFSOL_CUDA_ARCH", oxide_arch)
+
+# Run the `cuda` tests in diffsol-la (the generic suites for f64 and f32, and the kernel tests).
+cuda-test *ARGS:
+    cargo test -p diffsol-la --features cuda {{ARGS}}
+
+# Run the `cuda` tests in the diffsol crate (the ODE solvers on the GPU).
+cuda-test-diffsol *ARGS:
+    cargo test -p diffsol --features cuda {{ARGS}}
+
+# Run the `cuda` tests under compute-sanitizer (memcheck or racecheck).
+cuda-sanitize tool="memcheck" *ARGS:
+    cargo test -p diffsol-la --features cuda --no-run
+    compute-sanitizer --tool {{tool}} --error-exitcode 1 \
+        "$(ls -t target/debug/deps/diffsol_la-* | grep -v '\.d$' | head -1)" \
+        --test-threads=1 {{ARGS}}
+
+# Run the `cuda` linear-algebra benchmarks alone (release profile).
+cuda-bench *ARGS:
+    cargo bench -p diffsol --features cuda \
+        --bench lin_alg_ops -- {{ARGS}}
+
+# Benchmark `cuda` and `cuda-oxide` in one binary, so both backends get the same build
+# profile and the same run. Then compare them with
+#   python3 crates/diffsol/benches/compare_ops.py --backends cuda,cuda_oxide
+#
+# Needs the cuda-oxide prerequisites (see the top of this file). The build uses the dev
+# profile with opt-level 3 for the reasons on `gpu-ensemble` and `oxide-bench`.
+cuda-compare-bench *ARGS:
+    CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_DEV_DEBUG=0 \
+        CUDA_OXIDE_BACKEND="{{oxide_backend}}" RUSTFLAGS="{{oxide_flags}}" \
+        cargo +{{oxide_nightly}} oxide build --arch {{oxide_arch}} -- \
+        -p diffsol --features cuda,cuda-oxide --bench lin_alg_ops
+    "$(ls -t target/debug/build/diffsol/*/out/lin_alg_ops-* | grep -v '\.d$' | head -1)" \
+        --bench {{ARGS}}

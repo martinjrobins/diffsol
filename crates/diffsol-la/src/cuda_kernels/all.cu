@@ -1,33 +1,9 @@
-#include "cuda_kernels_common.h"
-extern "C" {
-#include "backward_diff_update.cu"
-#include "gemv_cols.cu"
-#include "mat_from_diagonal.cu"
-#include "mat_get_diagonal.cu"
-#include "mat_scale_add_assign.cu"
-#include "mat_set_column.cu"
-#include "mat_set_data_with_indices.cu"
-#include "mul_cols_by.cu"
-#include "vec_add_assign.cu"
-#include "vec_add.cu"
-#include "vec_assign_at_indices.cu"
-#include "vec_axpy_offset.cu"
-#include "vec_axpy.cu"
-#include "vec_batched_axpy.cu"
-#include "vec_copy_from_indices.cu"
-#include "vec_copy.cu"
-#include "vec_div_assign.cu"
-#include "vec_fill.cu"
-#include "vec_gather.cu"
-#include "vec_mul_assign_scalar.cu"
-#include "vec_mul_assign.cu"
-#include "vec_mul_scalar.cu"
-#include "vec_norm.cu"
-#include "vec_norm_lk.cu"
-#include "vec_root_finding.cu"
-#include "vec_scatter.cu"
-#include "vec_squared_norm.cu"
-#include "vec_sub_assign.cu"
-#include "vec_sub_assign_rev.cu"
-#include "vec_sub.cu"
-}
+// Entry point for the `cuda` backend kernels: `build.rs` compiles this file to PTX with nvcc.
+//
+// The kernels are a C++ port of `src/cuda_oxide_kernels.rs`. Each one has `_f32` and `_f64`
+// entry points with C linkage (see `INSTANTIATE` in `common.cuh`), loaded by name in
+// `src/context/cuda.rs`.
+#include "common.cuh"
+#include "elementwise.cuh"
+#include "matrix.cuh"
+#include "reductions.cuh"

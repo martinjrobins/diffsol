@@ -1,34 +1,49 @@
+/// Compiles the `cuda` backend kernels (`src/cuda_kernels/all.cu`) to PTX in `$OUT_DIR`.
+/// `src/context/cuda.rs` embeds that PTX in the crate with `include_str!`.
+///
+/// Environment variables:
+/// - `DIFFSOL_CUDA_ARCH`: the target GPU architecture, as `sm_XY` (default `sm_86`).
+/// - `DIFFSOL_SKIP_NVCC=1`: do not call nvcc, write an empty PTX file instead. Use it only to
+///   type-check the Rust code on a machine without the CUDA toolkit: the kernels do not load.
 #[cfg(feature = "cuda")]
 fn cuda_main() -> Result<(), String> {
-    // Tell cargo to invalidate the built crate whenever files of interest changes.
+    use std::{env, fs, path::PathBuf, process::Command};
 
-    use std::{env, path::PathBuf, process::Command};
-    let kernel_dir = "src/cuda_kernels";
-    println!("cargo:rerun-if-changed={}", kernel_dir);
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let kernel_dir = PathBuf::from("src/cuda_kernels");
+    // cargo scans a directory for changes to any file in it
+    println!("cargo:rerun-if-changed={}", kernel_dir.display());
+    println!("cargo:rerun-if-env-changed=DIFFSOL_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=DIFFSOL_SKIP_NVCC");
 
-    // Specify the desired architecture version.
-    let arch = "compute_86"; // For example, using SM 8.6 (Ampere architecture).
-    let code = "sm_86"; // For the same SM 8.6 (Ampere architecture).
-
-    // build the cuda kernels
+    let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| e.to_string())?);
     let ptx_file = out_dir.join("diffsol.ptx");
-    let input_file = PathBuf::from(kernel_dir).join("all.cu");
 
-    let mut nvcc_call = Command::new("nvcc");
-    nvcc_call
+    if env::var("DIFFSOL_SKIP_NVCC").is_ok_and(|v| v == "1") {
+        println!(
+            "cargo:warning=DIFFSOL_SKIP_NVCC=1: the cuda kernels are not compiled, and the \
+             `cuda` backend will fail at run time"
+        );
+        fs::write(&ptx_file, "").map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let code = env::var("DIFFSOL_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
+    let arch = code.replacen("sm_", "compute_", 1);
+    let input_file = kernel_dir.join("all.cu");
+    let status = Command::new("nvcc")
         .arg("-ptx")
+        .arg("-std=c++17")
+        .arg("-O3")
+        .arg(format!("-arch={arch}"))
+        .arg(format!("-code={code}"))
         .arg(&input_file)
         .arg("-o")
         .arg(&ptx_file)
-        .arg(format!("-arch={}", arch))
-        .arg(format!("-code={}", code));
-    let nvcc_status = nvcc_call.status().unwrap();
-
-    assert!(
-        nvcc_status.success(),
-        "Failed to compile CUDA source to PTX."
-    );
+        .status()
+        .map_err(|e| format!("Failed to run nvcc: {e}"))?;
+    if !status.success() {
+        return Err("Failed to compile the CUDA kernels to PTX".to_string());
+    }
     Ok(())
 }
 

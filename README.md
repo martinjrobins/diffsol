@@ -37,7 +37,7 @@ diffsol has the following features that can be enabled or disabled:
 
 - `nalgebra`: Use nalgebra for linear algebra containers and solvers (enabled by default).
 - `faer`: Use faer for linear algebra containers and solvers (enabled by default).
-- `cuda`: Use in-built C CUDA linear algebra containers and solvers (disabled by default). Deprecated, use `cuda-oxide` instead.
+- `cuda`: Use in-built CUDA linear algebra containers and solvers, with kernels written in CUDA C++ and compiled with `nvcc`, for `f32` and `f64` (disabled by default). This needs the CUDA toolkit. Set `DIFFSOL_CUDA_ARCH` (default `sm_86`) to the architecture of your GPU.
 - `cuda-oxide`: Use in-built [cuda-oxide](https://github.com/NVIDIA/cuda-rust) linear algebra containers and solvers, for `f32` and `f64` (disabled by default). This needs the cuda-oxide toolchain, see the `Justfile` for more information.
 - `diffsl-llvm15`, `diffsl-llvm16`, `diffsl-llvm17`, `diffsl-llvm18`, `diffsl-llvm19`, `diffsl-llvm20`, `diffsl-llvm21`, `diffsl-cranelift`: Enable DiffSL with the specified JIT backend (disabled by default). You will need to set the `LLVM_SYS_XXX_PREFIX` (see [`llvm-sys`](https://gitlab.com/taricorp/llvm-sys.rs)) and `LLVM_DIR` environment variables to point to your LLVM installation, where `XXX` is the version number (`150`, `160`, `170`, `181`, `191`, `201`, `211`).
 - `diffsl-external-dynamic`: Use an precompiled external dynamic library for the DiffSL model equations, this is loaded and linked at runtime using the provided library path (disabled by default).

@@ -2047,7 +2047,6 @@ mod test {
         exponential_decay_problem_batched_sens, exponential_decay_problem_batched_sens_with_reset,
     };
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     use crate::ode_equations::test_models::{
         exponential_decay::{
             exponential_decay_problem_batched, exponential_decay_problem_batched_adjoint,
@@ -2281,7 +2280,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn bdf_test_cuda_exponential_decay() {
         use crate::{CudaLU, CudaMat};
@@ -3201,7 +3199,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched() {
         use crate::{CudaLU, CudaMat};
@@ -3221,7 +3218,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched_with_reset() {
         use crate::{CudaLU, CudaMat, OdeSolverStopReason};
@@ -3278,7 +3274,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched_sens() {
         use crate::{CudaLU, CudaMat};
@@ -3297,7 +3292,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched_sens_with_reset() {
         use crate::{CudaLU, CudaMat};
@@ -3309,7 +3303,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched_adjoint() {
         use crate::{CudaLU, CudaMat};
@@ -3330,7 +3323,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched_adjoint_sum_squares() {
         use crate::{CudaLU, CudaMat};
@@ -3353,7 +3345,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_batched_adjoint_with_reset() {
         use crate::{CudaLU, CudaMat};
@@ -3372,7 +3363,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_bdf_cuda_exponential_decay_with_algebraic_batched() {
         use crate::{CudaLU, CudaMat};
