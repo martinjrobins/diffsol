@@ -212,6 +212,7 @@ pub(crate) fn read_at<T>(
     offset: usize,
     dst: &mut [T],
 ) -> Result<(), DriverError> {
+    stream.context().bind_to_thread()?;
     let src = offset_ptr(buf, offset, dst.len());
     // SAFETY: `src` has `dst.len()` elements of `buf` behind it, and `dst` is a
     // host slice of that many. The synchronize below completes the copy before
@@ -236,6 +237,7 @@ pub(crate) fn write_at<T>(
     offset: usize,
     src: &[T],
 ) -> Result<(), DriverError> {
+    stream.context().bind_to_thread()?;
     let dst = offset_ptr(buf, offset, src.len());
     // SAFETY: `dst` has `src.len()` elements of `buf` behind it, and the
     // synchronize below keeps `src` alive for the whole copy.
@@ -266,6 +268,7 @@ pub(crate) fn copy_at<T>(
     if len == 0 {
         return Ok(());
     }
+    stream.context().bind_to_thread()?;
     let dst = offset_ptr(dst, dst_offset, len);
     let src = offset_ptr(src, src_offset, len);
     // SAFETY: both ranges are inside their allocations, and the callers copy

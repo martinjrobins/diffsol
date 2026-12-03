@@ -15,6 +15,7 @@ use crate::context::broadcast_batch;
 use crate::context::cuda::{
     copy_at, device_ptr, launch, offset_ptr, read_at, CUDA_BLOCK_SIZE, CUDA_SMALL_NSTATES,
 };
+use crate::cuda_common::flat_count;
 use crate::{
     Context, CudaContext, CudaMat, DefaultDenseMatrix, IndexType, ScalarCuda, Scale, Vector,
     VectorCommon,
@@ -255,9 +256,9 @@ pub(crate) fn launch_assign<T: ScalarCuda>(
     nstates: IndexType,
     rhs: &Operand<'_, T>,
 ) {
-    let nstates = nstates as u32;
     let (nbatch, stride) = (dest.nbatch, dest.stride);
-    let n = nstates * nbatch;
+    let n = flat_count(nstates, nbatch as usize);
+    let nstates = nstates as u32;
     let grid = CudaContext::grid_1d(n);
     let k = ctx.k::<T>();
     let (d, r) = (dest.ptr, rhs.ptr);
@@ -293,9 +294,9 @@ pub(crate) fn launch_binary<T: ScalarCuda>(
     lhs: &Operand<'_, T>,
     rhs: &Operand<'_, T>,
 ) {
-    let nstates = nstates as u32;
     let nbatch = ret.nbatch;
-    let n = nstates * nbatch;
+    let n = flat_count(nstates, nbatch as usize);
+    let nstates = nstates as u32;
     let k = ctx.k::<T>();
     let f = if add { &k.vec_add } else { &k.vec_sub };
     launch!(ctx, f, CudaContext::grid_1d(n);
@@ -312,9 +313,9 @@ pub(crate) fn launch_axpy<T: ScalarCuda>(
     x: &Operand<'_, T>,
     beta: T,
 ) {
-    let nstates = nstates as u32;
     let (nbatch, stride) = (dest.nbatch, dest.stride);
-    let n = nstates * nbatch;
+    let n = flat_count(nstates, nbatch as usize);
+    let nstates = nstates as u32;
     launch!(ctx, &ctx.k::<T>().vec_axpy, CudaContext::grid_1d(n);
         dest.ptr, x.ptr, alpha, beta, n, nstates, stride, x.stride, x.nbatch, nbatch);
 }
@@ -326,9 +327,9 @@ pub(crate) fn launch_mul_assign_scalar<T: ScalarCuda>(
     nstates: IndexType,
     scalar: T,
 ) {
-    let nstates = nstates as u32;
     let (nbatch, stride) = (dest.nbatch, dest.stride);
-    let n = nstates * nbatch;
+    let n = flat_count(nstates, nbatch as usize);
+    let nstates = nstates as u32;
     launch!(ctx, &ctx.k::<T>().vec_mul_assign_scalar, CudaContext::grid_1d(n);
         dest.ptr, scalar, n, nstates, stride, nbatch);
 }
@@ -341,9 +342,9 @@ pub(crate) fn launch_mul_scalar<T: ScalarCuda>(
     src: &Operand<'_, T>,
     scalar: T,
 ) {
-    let nstates = nstates as u32;
     let nbatch = ret.nbatch;
-    let n = nstates * nbatch;
+    let n = flat_count(nstates, nbatch as usize);
+    let nstates = nstates as u32;
     launch!(ctx, &ctx.k::<T>().vec_mul_scalar, CudaContext::grid_1d(n);
         ret.ptr, src.ptr, scalar, n, nstates, src.stride, src.nbatch, nbatch);
 }
@@ -355,7 +356,7 @@ pub(crate) fn launch_fill<T: ScalarCuda>(
     nstates: IndexType,
     value: T,
 ) {
-    let n = nstates as u32 * dest.nbatch;
+    let n = flat_count(nstates, dest.nbatch as usize);
     launch!(ctx, &ctx.k::<T>().vec_fill, CudaContext::grid_1d(n); dest.ptr, value, n);
 }
 
@@ -376,7 +377,7 @@ pub(crate) fn launch_indexed<T: ScalarCuda>(
 ) {
     let nindices = indices.data.len() as u32;
     let nbatch = dest.nbatch;
-    let n = nindices * nbatch;
+    let n = flat_count(nindices as usize, nbatch as usize);
     let idx = device_ptr(&indices.data);
     launch!(ctx, f, CudaContext::grid_1d(n);
         dest.ptr, src.ptr, idx, n, nindices, dest.stride, src.stride, src.nbatch, nbatch);
@@ -423,7 +424,14 @@ where
     F: FnOnce(ReduceOut),
 {
     let stream = &ctx.stream;
-    let guard = ctx.scratch.lock().expect("Reduction scratch poisoned");
+    stream
+        .context()
+        .bind_to_thread()
+        .expect("Failed to bind CUDA context");
+    let guard = ctx
+        .scratch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let scratch = &*guard;
     let out = device_ptr(&scratch.out);
     // SAFETY: `out` is one live 8-byte cell, and zero is the identity for the atomic max the
@@ -962,7 +970,7 @@ impl<T: ScalarCuda> Vector for CudaVec<T> {
         let alpha_op = alpha.operand();
         let dest = self.operand_mut();
         let nbatch_u32 = dest.nbatch;
-        let n = nstates_u32 * nbatch_u32;
+        let n = flat_count(nstates_u32 as usize, nbatch_u32 as usize);
         launch!(ctx, &ctx.k::<T>().vec_batched_axpy, CudaContext::grid_1d(n);
             dest.ptr, src.ptr, alpha_op.ptr, beta, n, nstates_u32, src.stride, src.nbatch,
             nbatch_u32);
@@ -1069,7 +1077,7 @@ impl<T: ScalarCuda> Vector for CudaVec<T> {
         let dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let idx = device_ptr(&indices.data);
         launch!(ctx, &ctx.k::<T>().vec_assign_at_indices, CudaContext::grid_1d(n);
             dest.ptr, idx, value, n, nindices_u32, dest_stride);
@@ -1301,6 +1309,30 @@ mod tests {
         assert_eq!(host.len(), NSTATES * NBATCH);
         // 3 * 2 + 10 * 1
         assert!(host.iter().all(|&v| v == 16.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the u32 limit")]
+    fn flat_count_overflow() {
+        crate::cuda_common::flat_count(1 << 16, 1 << 16);
+    }
+
+    /// A thread that did not create the context has no current CUDA context.
+    #[test]
+    fn ops_on_another_thread() {
+        use crate::{matrix::cuda::CudaMat, Matrix};
+        let ctx = CudaContext::default();
+        let mut y = CudaVec::from_element(4, 1.0, ctx.clone());
+        let x = CudaVec::from_element(4, 2.0, ctx.clone());
+        let a = CudaMat::<f64>::zeros(4, 4, ctx);
+        std::thread::spawn(move || {
+            y.axpy(3.0, &x, 1.0);
+            assert_eq!(y.squared_norm(&x, &x, 0.0), (7.0f64 / 2.0).powi(2));
+            a.gemv(1.0, &x, 1.0, &mut y);
+            assert_eq!(y.clone_as_vec(), vec![7.0; 4]);
+        })
+        .join()
+        .unwrap();
     }
 
     /// `norm(2)`, `norm(1)` and `squared_norm` against host arithmetic.

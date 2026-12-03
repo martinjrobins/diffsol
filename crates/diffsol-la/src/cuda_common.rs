@@ -43,6 +43,18 @@ thread_local! {
     static BLAS: RefCell<HashMap<usize, BlasHandle>> = RefCell::new(HashMap::new());
 }
 
+/// `per_lane * nbatch`, the work-item count of a flat launch.
+///
+/// The kernels index with `u32`, so a larger count would wrap and leave lanes unwritten.
+pub(crate) fn flat_count(per_lane: usize, nbatch: usize) -> u32 {
+    per_lane
+        .checked_mul(nbatch)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| {
+            panic!("{per_lane} x {nbatch} elements exceeds the u32 limit of the CUDA kernels")
+        })
+}
+
 /// Runs `f` with this thread's cuBLAS handle for device `ordinal`, bound to `stream`, so the
 /// cuBLAS work is ordered against the kernel launches on that stream.
 ///

@@ -293,7 +293,10 @@ impl CudaContext {
     fn clone_with_nbatch_inner(&self, nbatch: usize) -> Result<Self, LaError> {
         assert!(nbatch > 0, "nbatch must be > 0");
         let fits = {
-            let scratch = self.scratch.lock().expect("Reduction scratch poisoned");
+            let scratch = self
+                .scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             nbatch * size_of::<f64>() <= scratch.partials.len()
         };
         let scratch = if fits {
@@ -348,6 +351,10 @@ impl CudaContext {
         if grid.0 == 0 || grid.1 == 0 {
             return;
         }
+        self.stream
+            .context()
+            .bind_to_thread()
+            .expect("Failed to bind CUDA context");
         result::launch_kernel(
             f.cu_function(),
             grid,
@@ -428,6 +435,7 @@ pub(crate) fn read_at<T>(
     offset: usize,
     dst: &mut [T],
 ) -> Result<(), DriverError> {
+    stream.context().bind_to_thread()?;
     let src = offset_ptr(buf, offset, dst.len());
     // SAFETY: `src` has `dst.len()` elements of `buf` behind it, and the synchronize below
     // completes the copy before the caller reads `dst`.
@@ -443,6 +451,7 @@ pub(crate) fn write_at<T>(
     offset: usize,
     src: &[T],
 ) -> Result<(), DriverError> {
+    stream.context().bind_to_thread()?;
     let dst = offset_ptr(buf, offset, src.len());
     // SAFETY: `dst` has `src.len()` elements of `buf` behind it, and the synchronize below keeps
     // `src` alive for the whole copy.
@@ -463,6 +472,7 @@ pub(crate) fn copy_at<T>(
     if len == 0 {
         return Ok(());
     }
+    stream.context().bind_to_thread()?;
     let dst = offset_ptr(dst, dst_offset, len);
     let src = offset_ptr(src, src_offset, len);
     // SAFETY: both ranges are inside their allocations, and the callers copy between two

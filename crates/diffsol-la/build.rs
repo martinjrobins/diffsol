@@ -28,7 +28,12 @@ fn cuda_main() -> Result<(), String> {
     }
 
     let code = env::var("DIFFSOL_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
-    let arch = code.replacen("sm_", "compute_", 1);
+    let Some(arch_num) = code.strip_prefix("sm_") else {
+        return Err(format!(
+            "DIFFSOL_CUDA_ARCH must look like `sm_86`, got `{code}`"
+        ));
+    };
+    let arch = format!("compute_{arch_num}");
     let input_file = kernel_dir.join("all.cu");
     let status = Command::new("nvcc")
         .arg("-ptx")

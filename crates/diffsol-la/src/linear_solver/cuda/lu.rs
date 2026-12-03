@@ -101,6 +101,10 @@ impl<T: ScalarCuda> CudaLU<T> {
     /// Points cuSOLVER at the stream of the context, so its work is ordered against the kernel
     /// launches.
     fn bind_stream(&self, ctx: &CudaContext) {
+        ctx.stream
+            .context()
+            .bind_to_thread()
+            .expect("Failed to bind CUDA context");
         // SAFETY: the handle is live and the stream belongs to this context.
         unsafe {
             check(

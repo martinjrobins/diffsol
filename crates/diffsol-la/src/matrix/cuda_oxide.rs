@@ -21,7 +21,7 @@ use cudarc::cublas::sys as cublas;
 use cuda_core::DeviceBuffer;
 
 use crate::context::cuda_oxide::{copy_at, read_at, write_at};
-use crate::cuda_common::{with_blas, GemvPlan};
+use crate::cuda_common::{flat_count, with_blas, GemvPlan};
 use crate::vector::cuda_oxide::{
     launch_assign, launch_axpy, launch_fill, launch_mul_assign_scalar, launch_mul_scalar, AssignOp,
     Operand, OperandMut,
@@ -142,7 +142,7 @@ impl<T: ScalarCuda> OxideMat<T> {
         }
         let mat = self.operand();
         let mut dest = diag.operand_mut();
-        let total = (n * nbatch) as u32;
+        let total = flat_count(n, nbatch);
         let cfg = OxideContext::config_1d(total);
         let m = &ctx.module;
         let p = m
@@ -173,6 +173,10 @@ impl OxideContext {
     /// Runs `f` with this thread's cuBLAS handle for this device, bound to the
     /// context's stream so cuBLAS work is ordered against the kernel launches.
     pub(crate) fn with_blas<R>(&self, f: impl FnOnce(cublas::cublasHandle_t) -> R) -> R {
+        self.stream
+            .context()
+            .bind_to_thread()
+            .expect("Failed to bind CUDA context");
         with_blas(
             self.stream.context().ordinal(),
             self.stream.cu_stream() as cublas::cudaStream_t,
@@ -388,7 +392,7 @@ impl<T: ScalarCuda> DenseMatrix for OxideMat<T> {
         kernel_rhs[..rhs.len()].copy_from_slice(rhs);
         let mut dest = self.operand_mut();
         let dest_stride = dest.stride;
-        let n = (nrows * nbatch) as u32;
+        let n = flat_count(nrows, nbatch);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -419,7 +423,7 @@ impl<T: ScalarCuda> DenseMatrix for OxideMat<T> {
         let src = d.operand();
         let mut dest = self.operand_mut();
         let dest_stride = dest.stride;
-        let n = (nrows * nbatch) as u32;
+        let n = flat_count(nrows, nbatch);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -485,7 +489,7 @@ impl<T: ScalarCuda> DenseMatrix for OxideMat<T> {
         let mat = self.cols_operand(start, nc);
         let mut dest = y.operand_mut();
         let y_nstates = dest.stride;
-        let n = y_nstates * dest.nbatch;
+        let n = flat_count(y_nstates as usize, dest.nbatch as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m.prepare_gemv_cols::<T>(cfg).expect("prepare gemv_cols");
@@ -543,7 +547,7 @@ impl<T: ScalarCuda> DenseMatrix for OxideMat<T> {
         // from column zero
         let mut dest = self.cols_operand_mut(start, nc);
         let dest_stride = dest.stride;
-        let n = (nrows * nbatch) as u32;
+        let n = flat_count(nrows, nbatch);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m.prepare_ger_cols::<T>(cfg).expect("prepare ger_cols");
@@ -632,7 +636,7 @@ impl<T: ScalarCuda> Matrix for OxideMat<T> {
         let mut dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m.prepare_vec_gather::<T>(cfg).expect("prepare vec_gather");
@@ -673,7 +677,7 @@ impl<T: ScalarCuda> Matrix for OxideMat<T> {
         let mut dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -771,7 +775,7 @@ impl<T: ScalarCuda> Matrix for OxideMat<T> {
         let diag = v.operand();
         let mut dest = ret.operand_mut();
         let dest_stride = dest.stride;
-        let total = (n * nbatch) as u32;
+        let total = flat_count(n, nbatch);
         let cfg = OxideContext::config_1d(total);
         let m = &ctx.module;
         let p = m
@@ -823,7 +827,7 @@ impl<T: ScalarCuda> Matrix for OxideMat<T> {
         let y_op = y.operand();
         let mut dest = self.operand_mut();
         let nbatch_u32 = dest.nbatch;
-        let total = n as u32 * nbatch_u32;
+        let total = flat_count(n, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(total);
         let m = &ctx.module;
         let p = m

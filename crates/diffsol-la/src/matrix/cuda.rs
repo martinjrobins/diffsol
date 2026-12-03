@@ -17,7 +17,7 @@ use cudarc::cublas::sys as cublas;
 use cudarc::driver::CudaSlice;
 
 use crate::context::cuda::{copy_at, device_ptr, launch, read_at, write_at};
-use crate::cuda_common::{with_blas, GemvPlan};
+use crate::cuda_common::{flat_count, with_blas, GemvPlan};
 use crate::vector::cuda::{
     alloc_lanes, alloc_zeros, launch_assign, launch_axpy, launch_fill, launch_indexed,
     launch_mul_assign_scalar, launch_mul_scalar, AssignOp, Operand, OperandMut,
@@ -107,6 +107,10 @@ impl CudaContext {
     /// Runs `f` with this thread's cuBLAS handle for this device, bound to the context's stream
     /// so the cuBLAS work is ordered against the kernel launches.
     pub(crate) fn with_blas<R>(&self, f: impl FnOnce(cublas::cublasHandle_t) -> R) -> R {
+        self.stream
+            .context()
+            .bind_to_thread()
+            .expect("Failed to bind CUDA context");
         with_blas(
             self.stream.context().ordinal(),
             self.stream.cu_stream() as cublas::cudaStream_t,
@@ -188,7 +192,7 @@ impl<T: ScalarCuda> CudaMat<T> {
         };
         let mat = self.operand();
         let dest = diag.operand_mut();
-        let total = (n * nbatch) as u32;
+        let total = flat_count(n, nbatch);
         launch!(ctx, &ctx.k::<T>().mat_get_diagonal, CudaContext::grid_1d(total);
             dest.ptr, mat.ptr, total, n as u32, mat.stride, mat.nbatch, nbatch as u32);
         diag
@@ -406,7 +410,7 @@ impl<T: ScalarCuda> DenseMatrix for CudaMat<T> {
         let ctx = self.context.clone();
         let kernel_rhs = SmallColsSq::from_slice(rhs);
         let dest = self.operand_mut();
-        let n = (nrows * nbatch) as u32;
+        let n = flat_count(nrows, nbatch);
         launch!(ctx, &ctx.k::<T>().mul_cols_by, CudaContext::grid_1d(n);
             dest.ptr, kernel_rhs, n, ncols as u32, nrows as u32, dest.stride);
     }
@@ -422,7 +426,7 @@ impl<T: ScalarCuda> DenseMatrix for CudaMat<T> {
         }
         let src = d.operand();
         let dest = self.operand_mut();
-        let n = (nrows * nbatch) as u32;
+        let n = flat_count(nrows, nbatch);
         launch!(ctx, &ctx.k::<T>().backward_diff_update, CudaContext::grid_1d(n);
             dest.ptr, src.ptr, order as u32, n, nrows as u32, dest.stride, src.stride,
             src.nbatch, nbatch as u32);
@@ -470,7 +474,7 @@ impl<T: ScalarCuda> DenseMatrix for CudaMat<T> {
         let mat = self.cols_operand(start, nc);
         let dest = y.operand_mut();
         let y_nstates = dest.stride;
-        let n = y_nstates * dest.nbatch;
+        let n = flat_count(y_nstates as usize, dest.nbatch as usize);
         launch!(ctx, &ctx.k::<T>().gemv_cols, CudaContext::grid_1d(n);
             dest.ptr, mat.ptr, weights, nc as u32, alpha, beta, n, y_nstates, nrows as u32,
             mat.stride, mat.nbatch, y_nbatch as u32);
@@ -507,7 +511,7 @@ impl<T: ScalarCuda> DenseMatrix for CudaMat<T> {
         let src = y.operand();
         // the start of the column range is in the window, so the kernel indexes from column 0
         let dest = self.cols_operand_mut(start, nc);
-        let n = (nrows * nbatch) as u32;
+        let n = flat_count(nrows, nbatch);
         launch!(ctx, &ctx.k::<T>().ger_cols, CudaContext::grid_1d(n);
             dest.ptr, src.ptr, weights, nc as u32, alpha, n, nrows as u32, dest.stride,
             src.stride, src.nbatch, nbatch as u32);
@@ -602,7 +606,7 @@ impl<T: ScalarCuda> Matrix for CudaMat<T> {
         let dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let (dst_idx, src_idx) = (device_ptr(&dst_indices.data), device_ptr(&src_indices.data));
         launch!(ctx, &ctx.k::<T>().mat_set_data_with_indices, CudaContext::grid_1d(n);
             dest.ptr, src.ptr, dst_idx, src_idx, n, nindices_u32, dest_stride, src.stride,
@@ -682,7 +686,7 @@ impl<T: ScalarCuda> Matrix for CudaMat<T> {
         }
         let diag = v.operand();
         let dest = ret.operand_mut();
-        let total = (n * nbatch) as u32;
+        let total = flat_count(n, nbatch);
         launch!(ctx, &ctx.k::<T>().mat_from_diagonal, CudaContext::grid_1d(total);
             dest.ptr, diag.ptr, total, n as u32, dest.stride, diag.stride, diag.nbatch,
             nbatch as u32);
@@ -719,7 +723,7 @@ impl<T: ScalarCuda> Matrix for CudaMat<T> {
         let y_op = y.operand();
         let dest = self.operand_mut();
         let nbatch_u32 = dest.nbatch;
-        let total = n as u32 * nbatch_u32;
+        let total = flat_count(n, nbatch_u32 as usize);
         launch!(ctx, &ctx.k::<T>().mat_scale_add_assign, CudaContext::grid_1d(total);
             dest.ptr, x_op.ptr, y_op.ptr, beta, total, n as u32, x_op.stride, x_op.nbatch,
             y_op.stride, y_op.nbatch, nbatch_u32);

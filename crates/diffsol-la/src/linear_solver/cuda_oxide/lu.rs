@@ -102,6 +102,10 @@ impl<T: ScalarCuda> OxideLU<T> {
     /// Points cuSOLVER at the context's stream, so its work is ordered against
     /// the kernel launches rather than racing them.
     fn bind_stream(&self, ctx: &OxideContext) {
+        ctx.stream
+            .context()
+            .bind_to_thread()
+            .expect("Failed to bind CUDA context");
         // SAFETY: the handle is live and the stream belongs to this context.
         unsafe {
             check(
