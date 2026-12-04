@@ -1,0 +1,67 @@
+name: CUDA retry
+
+# The CUDA job (`cuda.yml`) runs on an AWS CodeBuild runner. When no GPU is free, the
+# CodeBuild build stops after its queue timeout and sets a failed commit status, but the
+# GitHub job stays "queued" (GitHub waits up to 24 h for a runner), so it never fails and
+# cannot be rerun.
+#
+# This workflow runs on that failed CodeBuild status. If the CUDA job of the commit is still
+# queued (it never got a runner, so this is a queue timeout and not a test failure), it
+# cancels the run and reruns it. The rerun has a new `run_attempt`, so the runner label
+# `codebuild-diffsol-<run_id>-<run_attempt>` is new, and CodeBuild starts a new build.
+#
+# Workflows on `status` run from the default branch, so this works after it is merged to main.
+
+on:
+  status:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cuda-retry-${{ github.event.sha }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      startsWith(github.event.context, 'AWS CodeBuild') &&
+      (github.event.state == 'failure' || github.event.state == 'error')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.sha }}
+      MAX_ATTEMPTS: 20
+    steps:
+      - name: Rerun CUDA runs that are stuck in the queue
+        run: |
+          set -euo pipefail
+          runs=$(gh run list --workflow cuda.yml --commit "$SHA" --limit 20 \
+            --json databaseId,status -q '.[] | select(.status != "completed") | .databaseId')
+          if [ -z "$runs" ]; then
+            echo "No CUDA run in progress for $SHA: nothing to do."
+            exit 0
+          fi
+          for run in $runs; do
+            attempt=$(gh api "repos/$GH_REPO/actions/runs/$run" -q .run_attempt)
+            queued=$(gh api "repos/$GH_REPO/actions/runs/$run/attempts/$attempt/jobs" \
+              -q '[.jobs[] | select(.status == "queued")] | length')
+            if [ "$queued" = "0" ]; then
+              echo "Run $run attempt $attempt has a runner: not a queue timeout, skip."
+              continue
+            fi
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::Run $run reached $MAX_ATTEMPTS attempts. Not retrying again."
+              continue
+            fi
+            echo "Run $run attempt $attempt is stuck in the queue: cancel and rerun."
+            gh run cancel "$run"
+            for _ in $(seq 60); do
+              [ "$(gh api "repos/$GH_REPO/actions/runs/$run" -q .status)" = "completed" ] && break
+              sleep 5
+            done
+            gh run rerun "$run"
+            echo "Started attempt $((attempt + 1)) of run $run."
+          done
