@@ -2,6 +2,8 @@
 changelog_update = false   # disable changelog updates for examples
 git_release_enable = false # disable GitHub/Gitea releases for examples
 publish = false            # disable `cargo publish` for examples
+# Check the API with the default features only
+semver_check_features = [["default"]]
 
 [[package]]
 name = "diffsol"
