@@ -10,7 +10,6 @@ pub mod faer;
 pub mod suitesparse;
 
 #[cfg(feature = "cuda")]
-#[allow(deprecated)]
 pub mod cuda;
 
 #[cfg(feature = "cuda-oxide")]

@@ -11,7 +11,6 @@ pub mod faer_serial;
 pub mod nalgebra_serial;
 
 #[cfg(feature = "cuda")]
-#[allow(deprecated)]
 pub mod cuda;
 
 #[cfg(feature = "cuda-oxide")]
@@ -881,7 +880,10 @@ macro_rules! generate_vector_tests_nonbatched {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(feature = "cuda"), allow(unused_macros))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "cuda-oxide")),
+    allow(unused_macros)
+)]
 macro_rules! generate_vector_tests_batched {
     ($suffix:ident, $V:ty, $ctx2:expr, $ctx3:expr) => {
         paste::paste! {
@@ -1354,12 +1356,16 @@ macro_rules! generate_vector_tests_batched {
     };
 }
 #[cfg(test)]
-#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "cuda-oxide")),
+    allow(unused_imports)
+)]
 pub(crate) use generate_vector_tests_batched;
 #[cfg(test)]
 pub(crate) use generate_vector_tests_nonbatched;
 
 #[cfg(test)]
+#[cfg_attr(not(any(feature = "cuda", feature = "cuda-oxide")), allow(dead_code))]
 pub(crate) mod tests {
     use std::ops::{Add, Sub};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1749,7 +1755,6 @@ pub(crate) mod tests {
         assert_eq!(v1.clone_as_vec(), fv::<V>(&[1.0, 2.0, 3.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_len_and_total_len<V: Vector>(ctx: V::C) {
         let nbatch = ctx.nbatch();
         assert!(nbatch > 1);
@@ -1758,7 +1763,6 @@ pub(crate) mod tests {
         assert_eq!(v.total_len(), 4 * nbatch);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_from_vec<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), ctx);
@@ -1788,13 +1792,11 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_from_vec_bad_length<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let _v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0]), ctx);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_from_element<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 3);
         let v = V::from_element(2, f::<V>(5.0), ctx);
@@ -1802,7 +1804,6 @@ pub(crate) mod tests {
         assert_eq!(v.clone_as_vec(), fv::<V>(&[5.0, 5.0, 5.0, 5.0, 5.0, 5.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx.clone());
@@ -1811,7 +1812,6 @@ pub(crate) mod tests {
         assert_eq!(y.clone_as_vec(), fv::<V>(&[7.0, 10.0, 70.0, 100.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_add<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let a = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx.clone());
@@ -1821,7 +1821,6 @@ pub(crate) mod tests {
         assert_eq!(c.clone_as_vec(), fv::<V>(&[11.0, 22.0, 33.0, 44.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_norm_max_across_batches<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[1.0, 0.0, 0.0, 3.0]), ctx);
@@ -1830,7 +1829,6 @@ pub(crate) mod tests {
         assert!(num_traits::abs(diff) < eps::<V>(100.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_norm_l1<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[1.0, -2.0, 3.0, 0.0]), ctx);
@@ -1840,7 +1838,6 @@ pub(crate) mod tests {
         assert!(num_traits::abs(diff) < eps::<V>(100.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_squared_norm<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let x = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx.clone());
@@ -1856,7 +1853,6 @@ pub(crate) mod tests {
         assert!(num_traits::abs(diff) < eps::<V>(100.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_norm_nan<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let nan = f64::NAN;
@@ -1872,7 +1868,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_fill_index<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 3);
         let mut v = V::zeros(2, ctx);
@@ -1883,7 +1878,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_get_index_panics<V: Vector>(ctx: V::C) {
         assert!(ctx.nbatch() > 1);
         let v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx);
@@ -1891,14 +1885,12 @@ pub(crate) mod tests {
     }
 
     /// Scalar writes are single-system too: a batched vector needs `fill_index` or a batch view.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_set_index_panics<V: Vector>(ctx: V::C) {
         assert!(ctx.nbatch() > 1);
         let mut v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx);
         v.set_index(0, f::<V>(5.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_fill<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut v = V::zeros(3, ctx);
@@ -1906,7 +1898,6 @@ pub(crate) mod tests {
         assert_eq!(v.clone_as_vec(), fv::<V>(&[7.0, 7.0, 7.0, 7.0, 7.0, 7.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_component_mul<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[2.0, 3.0, 4.0, 5.0]), ctx.clone());
@@ -1915,7 +1906,6 @@ pub(crate) mod tests {
         assert_eq!(a.clone_as_vec(), fv::<V>(&[20.0, 60.0, 120.0, 200.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_assign_at_indices<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), ctx);
@@ -1924,7 +1914,6 @@ pub(crate) mod tests {
         assert_eq!(v.clone_as_vec(), fv::<V>(&[0.0, 2.0, 0.0, 0.0, 5.0, 0.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_root_finding_consistent<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let g0 = V::from_vec(fv::<V>(&[1.0, -1.0, 1.0, -1.0]), ctx.clone());
@@ -1934,7 +1923,6 @@ pub(crate) mod tests {
         assert!(idx >= 0);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_root_finding_inconsistent<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let g0 = V::from_vec(fv::<V>(&[1.0, 1.0, 1.0, -1.0]), ctx.clone());
@@ -1944,7 +1932,6 @@ pub(crate) mod tests {
 
     // --- Broadcasting tests ---
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "cuda-oxide")), allow(dead_code))]
     /// `for_each_batch` with 0, 1 and 2 operands on an unbatched vector.
     ///
     /// Every lane body is bound once and run through both the device-preferring method and the
@@ -2021,7 +2008,6 @@ pub(crate) mod tests {
         assert_eq!(dot_host.clone_as_vec(), dot.clone_as_vec());
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "cuda-oxide")), allow(dead_code))]
     /// Both reductions on an unbatched vector: `reduce_batch` degenerates to the map, and
     /// `reduce_elem` folds the whole vector to one value.
     pub fn test_reduce_unbatched<V: Vector>() {
@@ -2203,7 +2189,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "cuda-oxide")), allow(dead_code))]
     /// `for_each_batch_mut` writes every mutable operand, not just the first.
     pub fn test_for_each_batch_mut<V: Vector>() {
         let x = V::from_vec(fv::<V>(&[1.0, 2.0]), V::C::default());
@@ -2226,7 +2211,6 @@ pub(crate) mod tests {
         assert_eq!(scratch_host.clone_as_vec(), scratch.clone_as_vec());
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "cuda-oxide")), allow(dead_code))]
     /// `for_each_elem_mut` writes element `i` of every mutable operand, and reads anywhere in the
     /// input lane.
     pub fn test_for_each_elem_mut<V: Vector>() {
@@ -2338,7 +2322,6 @@ pub(crate) mod tests {
         assert_eq!(y.clone_as_vec(), fv::<V>(&[7.0, 10.0, 16.0, 28.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_copy_from_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::zeros(2, ctx);
@@ -2348,7 +2331,6 @@ pub(crate) mod tests {
         assert_eq!(y.clone_as_vec(), fv::<V>(&[5.0, 7.0, 5.0, 7.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_component_div<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[6.0, 8.0, 12.0, 20.0]), ctx.clone());
@@ -2357,7 +2339,6 @@ pub(crate) mod tests {
         assert_eq!(a.clone_as_vec(), fv::<V>(&[3.0, 2.0, 4.0, 4.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_component_mul_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[2.0, 3.0, 4.0, 5.0]), ctx);
@@ -2367,7 +2348,6 @@ pub(crate) mod tests {
         assert_eq!(a.clone_as_vec(), fv::<V>(&[20.0, 60.0, 40.0, 100.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_component_div_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[6.0, 8.0, 12.0, 20.0]), ctx);
@@ -2377,7 +2357,6 @@ pub(crate) mod tests {
         assert_eq!(a.clone_as_vec(), fv::<V>(&[3.0, 2.0, 6.0, 5.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_add_assign_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx);
@@ -2386,7 +2365,6 @@ pub(crate) mod tests {
         assert_eq!(a.clone_as_vec(), fv::<V>(&[11.0, 22.0, 13.0, 24.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_sub_assign_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[10.0, 20.0, 30.0, 40.0]), ctx);
@@ -2397,7 +2375,6 @@ pub(crate) mod tests {
 
     /// Owned right-hand side with broadcasting in both directions: the right-hand side can
     /// only hold the result when it already has the result's batch count.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_rhs_broadcast<V: Vector>(ctx: V::C)
     where
         for<'a> &'a V: Sub<V, Output = V>,
@@ -2412,7 +2389,6 @@ pub(crate) mod tests {
     }
 
     /// The owned right-hand side governs, so a *wider* borrowed left-hand side is an error.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_rhs_narrow<V: Vector>(ctx: V::C)
     where
         for<'a> &'a V: Sub<V, Output = V>,
@@ -2423,7 +2399,6 @@ pub(crate) mod tests {
     }
 
     /// The owned left-hand side governs and is written into in place.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_lhs_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let a = V::from_vec(fv::<V>(&[10.0, 20.0, 30.0, 40.0]), ctx);
@@ -2434,7 +2409,6 @@ pub(crate) mod tests {
     }
 
     /// The owned left-hand side governs, so a *wider* right-hand side is an error.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_lhs_narrow<V: Vector>(ctx: V::C) {
         let a = V::from_vec(fv::<V>(&[10.0, 20.0]), V::C::default());
         let b = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx);
@@ -2444,7 +2418,6 @@ pub(crate) mod tests {
     /// View+view addition with mismatched batch counts: neither operand is owned, so the
     /// left-hand side governs and `rhs` broadcasts into it.  Exercises the general
     /// (non-equal-ncols) branch of the view/ref arithmetic impls.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_view_add_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let a = V::from_vec(fv::<V>(&[10.0, 20.0, 30.0, 40.0]), ctx);
@@ -2456,14 +2429,12 @@ pub(crate) mod tests {
 
     /// Neither operand owned, so the left-hand side governs: a wider right-hand side is an
     /// error rather than a wider result.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_view_add_narrow<V: Vector>(ctx: V::C) {
         let a = V::from_vec(fv::<V>(&[10.0, 20.0]), V::C::default());
         let b = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 4.0]), ctx);
         let _ = a.as_view() + b.as_view();
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_sub<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let a = V::from_vec(fv::<V>(&[10.0, 20.0, 30.0, 40.0]), ctx.clone());
@@ -2472,7 +2443,6 @@ pub(crate) mod tests {
         assert_eq!(c.clone_as_vec(), fv::<V>(&[9.0, 18.0, 27.0, 36.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_sub_assign<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = V::from_vec(fv::<V>(&[10.0, 20.0, 30.0, 40.0]), ctx.clone());
@@ -2481,7 +2451,6 @@ pub(crate) mod tests {
         assert_eq!(a.clone_as_vec(), fv::<V>(&[9.0, 18.0, 27.0, 36.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_from_slice<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let slice = fv::<V>(&[1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
@@ -2489,7 +2458,6 @@ pub(crate) mod tests {
         assert_eq!(v.clone_as_vec(), fv::<V>(&[1.0, 2.0, 3.0, 1.0, 2.0, 3.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_mul_scalar<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx);
@@ -2497,7 +2465,6 @@ pub(crate) mod tests {
         assert_eq!(result.clone_as_vec(), fv::<V>(&[2.0, 4.0, 20.0, 40.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_div_scalar<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[2.0, 4.0, 20.0, 40.0]), ctx);
@@ -2505,7 +2472,6 @@ pub(crate) mod tests {
         assert_eq!(result.clone_as_vec(), fv::<V>(&[1.0, 2.0, 10.0, 20.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_copy_from_indices<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut v1 = V::zeros(4, ctx.clone());
@@ -2521,7 +2487,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gather<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut result = V::zeros(3, ctx.clone());
@@ -2537,7 +2502,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_scatter<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[40.0, 10.0, 30.0, 80.0, 50.0, 70.0]), ctx.clone());
@@ -2550,7 +2514,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_get_batch<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0]), ctx);
@@ -2564,7 +2527,6 @@ pub(crate) mod tests {
         assert_eq!(batch1.get_index(2), f::<V>(30.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_get_batch_mut<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut v = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0]), ctx);
@@ -2578,7 +2540,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy_v<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx.clone());
@@ -2588,7 +2549,6 @@ pub(crate) mod tests {
         assert_eq!(y.clone_as_vec(), fv::<V>(&[7.0, 10.0, 70.0, 100.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_mul_assign_scalar<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut v = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx);
@@ -2596,7 +2556,6 @@ pub(crate) mod tests {
         assert_eq!(v.clone_as_vec(), fv::<V>(&[2.0, 4.0, 20.0, 40.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_copy_from_view<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut v1 = V::zeros(2, ctx);
@@ -2608,7 +2567,6 @@ pub(crate) mod tests {
 
     // --- batched_axpy tests ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy_new<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx.clone());
@@ -2621,7 +2579,6 @@ pub(crate) mod tests {
         assert_eq!(y.clone_as_vec(), fv::<V>(&[7.0, 10.0, 25.0, 40.0]));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy_new_broadcast<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx.clone());
@@ -2635,7 +2592,6 @@ pub(crate) mod tests {
     }
 
     #[allow(clippy::type_complexity)]
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy_new_bad_length<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::zeros(2, ctx.clone());
@@ -2647,7 +2603,6 @@ pub(crate) mod tests {
 
     /// `alpha` carries one lane per batch of `self`, so a narrower alpha is a mistake rather than
     /// something to broadcast -- a uniform multiplier is plain `axpy`.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy_new_bad_nbatch<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut y = V::zeros(2, ctx);
@@ -2661,7 +2616,6 @@ pub(crate) mod tests {
     /// with none owned the left-hand side does.  Each flavour is a separate `impl` that decides
     /// on its own whether it can write in place, so they all need exercising with mismatched
     /// batch counts.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_binary_forms_broadcast<V: Vector>(ctx: V::C)
     where
         for<'a> &'a V: Add<V, Output = V> + Sub<V, Output = V>,
@@ -2716,7 +2670,6 @@ pub(crate) mod tests {
 
     /// Zero-length batched vectors: every kernel-launching op short-circuits rather than
     /// launching an empty grid, and that guard is per-op.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_empty<V: Vector>(ctx: V::C)
     where
         for<'a, 'b> &'a V: Add<&'b V, Output = V>,
@@ -2772,7 +2725,6 @@ pub(crate) mod tests {
         ctx2.clone_with_nbatch(4).unwrap()
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_axpy<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut y = V::from_vec(
@@ -2787,7 +2739,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_add_assign<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut a = V::from_vec(
@@ -2803,7 +2754,6 @@ pub(crate) mod tests {
     }
 
     /// The allocating operator, with the narrow operand on each side in turn.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_add<V: Vector>(ctx2: V::C)
     where
         for<'b> &'b V: Add<&'b V, Output = V>,
@@ -2821,7 +2771,6 @@ pub(crate) mod tests {
 
     /// The reversed orientation of [`test_grouped_add`]: the narrow side is on the left and
     /// neither operand is owned, so it governs and the wider right-hand side is an error.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_add_narrow_lhs<V: Vector>(ctx2: V::C)
     where
         for<'b> &'b V: Add<&'b V, Output = V>,
@@ -2835,7 +2784,6 @@ pub(crate) mod tests {
         let _ = &b + &a;
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_copy_from<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut y = V::zeros(2, wide);
@@ -2847,7 +2795,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_component_mul<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut a = V::from_vec(fv::<V>(&[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]), wide);
@@ -2860,7 +2807,6 @@ pub(crate) mod tests {
     }
 
     /// The reduction runs over the widest operand, so the largest group's norm wins.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_squared_norm<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let v = V::from_vec(
@@ -2877,7 +2823,6 @@ pub(crate) mod tests {
         assert_eq!(narrow.squared_norm(&y, &atol, f::<V>(1.0)), f::<V>(9.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_gather<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let idx = V::Index::from_vec(vec![1, 0], Default::default());
@@ -2891,7 +2836,6 @@ pub(crate) mod tests {
     }
 
     /// A representative slice of the [`test_batched_binary_forms_broadcast`] forms, grouped.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_owned_lhs_ref_rhs<V: Vector>(ctx2: V::C) {
         let ctx = ctx4::<V>(&ctx2);
         let wide = || {
@@ -2910,7 +2854,6 @@ pub(crate) mod tests {
     }
 
     /// The grouped flavour of [`test_batched_owned_lhs_narrow`].
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_owned_lhs_narrow<V: Vector>(ctx2: V::C) {
         let ctx = ctx4::<V>(&ctx2);
         let wide = V::from_vec(
@@ -2922,7 +2865,6 @@ pub(crate) mod tests {
     }
 
     /// 4 is not a multiple of 3 (nor 3 of 4), so this is not an exact repeat group.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_incompatible<V: Vector>(ctx3: V::C) {
         assert_eq!(ctx3.nbatch(), 3);
         let wide = ctx3.clone_with_nbatch(4).unwrap();
@@ -2934,7 +2876,6 @@ pub(crate) mod tests {
     // --- Narrow-destination tests: writing a wider operand into a narrower destination
     // would silently drop batches, so it panics instead (`assert_broadcastable_into`) ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_copy_from<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut y = V::zeros(2, ctx2);
@@ -2942,7 +2883,6 @@ pub(crate) mod tests {
         y.copy_from(&x);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_add_assign<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut y = V::zeros(2, ctx2);
@@ -2950,7 +2890,6 @@ pub(crate) mod tests {
         y += &x;
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_axpy<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut y = V::zeros(2, ctx2);
@@ -2958,7 +2897,6 @@ pub(crate) mod tests {
         y.axpy(f::<V>(1.0), &x, f::<V>(1.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_component_mul<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let mut y = V::zeros(2, ctx2);
@@ -2966,7 +2904,6 @@ pub(crate) mod tests {
         y.component_mul_assign(&x);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_gather<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let idx = V::Index::from_vec(vec![1, 0], Default::default());
@@ -2975,7 +2912,6 @@ pub(crate) mod tests {
         a.gather(&o, &idx);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_copy_from_indices<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let idx = V::Index::from_vec(vec![1, 0], Default::default());
@@ -2985,7 +2921,6 @@ pub(crate) mod tests {
     }
 
     /// `scatter` writes into its argument, so the narrow operand is the one being written.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_scatter<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let idx = V::Index::from_vec(vec![1, 0], Default::default());
@@ -2995,7 +2930,6 @@ pub(crate) mod tests {
     }
 
     /// An unbatched `self` takes a fast path, which must still enforce the broadcast rule.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_unbatched_dest_squared_norm<V: Vector>(ctx2: V::C) {
         let ctx1 = ctx2.clone_with_nbatch(1).unwrap();
         let v = V::from_vec(fv::<V>(&[1.0, 1.0]), ctx1.clone());
@@ -3005,7 +2939,6 @@ pub(crate) mod tests {
     }
 
     /// The reduction runs over `self`'s batches, so a wider `y`/`atol` is the same case.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_squared_norm<V: Vector>(ctx2: V::C) {
         let wide = ctx4::<V>(&ctx2);
         let v = V::from_vec(fv::<V>(&[1.0, 1.0, 1.0, 1.0]), ctx2.clone());
@@ -3016,7 +2949,6 @@ pub(crate) mod tests {
 
     // --- Incompatible batch tests ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_axpy_incompatible<V: Vector>(ctx2: V::C, ctx3: V::C) {
         assert_eq!(ctx2.nbatch(), 2);
         assert_eq!(ctx3.nbatch(), 3);
@@ -3025,7 +2957,6 @@ pub(crate) mod tests {
         y.axpy(f::<V>(1.0), &x, f::<V>(1.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_copy_from_incompatible<V: Vector>(ctx2: V::C, ctx3: V::C) {
         assert_eq!(ctx2.nbatch(), 2);
         assert_eq!(ctx3.nbatch(), 3);
@@ -3034,7 +2965,6 @@ pub(crate) mod tests {
         y.copy_from(&x);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_add_assign_incompatible<V: Vector>(ctx2: V::C, ctx3: V::C) {
         assert_eq!(ctx2.nbatch(), 2);
         assert_eq!(ctx3.nbatch(), 3);
@@ -3043,7 +2973,6 @@ pub(crate) mod tests {
         a += &b;
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_component_mul_incompatible<V: Vector>(ctx2: V::C, ctx3: V::C) {
         assert_eq!(ctx2.nbatch(), 2);
         assert_eq!(ctx3.nbatch(), 3);
@@ -3137,7 +3066,6 @@ pub(crate) mod tests {
 
     use crate::matrix::DenseMatrix;
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     fn make_strided_test_matrix<M: DenseMatrix>(nbatch: usize) -> M {
         let ctx = M::C::default().clone_with_nbatch(nbatch).unwrap();
         let nrows = 3;
@@ -3153,7 +3081,6 @@ pub(crate) mod tests {
         M::from_vec(nrows, ncols, data, ctx)
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_fill_index<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         {
@@ -3168,14 +3095,12 @@ pub(crate) mod tests {
     }
 
     /// A column of a batched matrix is a batched view, so `set_index` must refuse it.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_set_index_panics<M: DenseMatrix>(ctx: M::C) {
         assert!(ctx.nbatch() > 1);
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         matrix.column_mut(1).set_index(1, f::<M::V>(99.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_mut_copy_from<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let owned = M::V::from_vec(
@@ -3197,7 +3122,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(2), f::<M::V>(52.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_mut_axpy<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let x = M::V::from_vec(
@@ -3215,7 +3139,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(2), f::<M::V>(132.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_mut_mul_assign_scalar<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         {
@@ -3229,7 +3152,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(220.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_mut_add_assign<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let rhs = M::V::from_vec(
@@ -3258,7 +3180,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(2), f::<M::V>(122.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_mut_sub_assign<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let rhs = M::V::from_vec(
@@ -3283,7 +3204,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(109.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_add_assign_broadcast<M: DenseMatrix>(ctx: M::C) {
         let mut matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let rhs = M::V::from_vec(
@@ -3301,7 +3221,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(115.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_add_owned<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let nbatch = ctx.nbatch();
@@ -3318,7 +3237,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(115.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_squared_norm<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let nbatch = ctx.nbatch();
@@ -3336,7 +3254,6 @@ pub(crate) mod tests {
         assert!(norm > f::<M::V>(0.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_into_owned<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let col1 = matrix.column(1);
@@ -3349,7 +3266,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(1), f::<M::V>(111.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_component_mul<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let rhs = M::V::from_vec(
@@ -3367,7 +3283,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(1), f::<M::V>(111.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_component_div<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let rhs = M::V::from_vec(
@@ -3383,7 +3298,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(11.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_mul_scalar<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let col1 = matrix.column(1);
@@ -3394,7 +3308,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(220.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_fill<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let col1 = matrix.column(1);
@@ -3406,7 +3319,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(7.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_assign_at_indices<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let indices = <M::V as Vector>::Index::from_vec(vec![0, 2], M::C::default());
@@ -3419,7 +3331,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(0.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_copy_from_indices<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let nbatch = ctx.nbatch();
@@ -3438,7 +3349,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(50.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_gather<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let nbatch = ctx.nbatch();
@@ -3451,7 +3361,6 @@ pub(crate) mod tests {
         assert_eq!(b1.get_index(0), f::<M::V>(110.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_strided_view_scatter<M: DenseMatrix>(ctx: M::C) {
         let matrix = make_strided_test_matrix::<M>(ctx.nbatch());
         let nbatch = ctx.nbatch();

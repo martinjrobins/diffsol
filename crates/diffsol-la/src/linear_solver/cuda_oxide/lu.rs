@@ -17,195 +17,21 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 
 use cuda_core::DeviceBuffer;
-use cudarc::cublas::sys as cublas;
 use cudarc::cusolver::sys::{
-    self as cusolver, cublasOperation_t, cusolverDnCreate, cusolverDnDestroy, cusolverDnHandle_t,
-    cusolverDnSetStream, cusolverStatus_t,
+    cusolverDnCreate, cusolverDnDestroy, cusolverDnHandle_t, cusolverDnSetStream,
 };
 
 use crate::context::{broadcast_batch, cuda_oxide::copy_at};
-use crate::{
-    error::LaError, linear_solver_error, Context, CudaType, LinearOp, LinearSolver, Matrix,
-    OxideContext, OxideMat, OxideVec, ScalarCuda, Vector,
+use crate::cuda_common::{
+    batched_factor, batched_solve, check, getrf, getrf_batched, getrf_buffer_size, getrs,
+    getrs_batched, lane_ptrs,
 };
-
-/// For nrows above this, cuSolver is always faster.
-const BATCHED_MAX_N: usize = 1024;
-
-/// For nrows below this, cuBLAS is always faster
-const BATCHED_SMALL_N: usize = 16;
-
-/// when solving, right-hand-side lanes a batched cuBLAS solve needs to beat the cuSOLVER per-lane loop.
-const BATCHED_MIN_SOLVE_LANES: usize = 8;
-
-/// Whether a factorisation of `nbatch` lanes of an `nrows`-square matrix goes
-/// through cuBLAS's batched LU rather than the per-lane cuSOLVER loop.
-///
-/// The two libraries write the same LAPACK factorisation and pivot array, so
-/// the factorisation and the solve decide separately.
-fn batched_factor(nrows: usize, nbatch: usize) -> bool {
-    nrows <= BATCHED_MAX_N && (nbatch > 1 || nrows <= BATCHED_SMALL_N)
-}
-
-/// Whether a solve of `nbatch` right-hand-side lanes of size `nrows`,
-/// goes through cuBLAS's batched triangular solve or cuSOLVER's per-lane loop.
-fn batched_solve(nrows: usize, nbatch: usize) -> bool {
-    nrows <= BATCHED_MAX_N && (nbatch >= BATCHED_MIN_SOLVE_LANES || nrows <= BATCHED_SMALL_N)
-}
-
-/// Panics unless a cuSOLVER call succeeded.
-fn check(status: cusolverStatus_t, what: &str) {
-    assert_eq!(
-        status,
-        cusolverStatus_t::CUSOLVER_STATUS_SUCCESS,
-        "cuSOLVER call {} failed: {:?}",
-        what,
-        status
-    );
-}
-
-/// Device pointers to the `nbatch` lanes of a buffer whose lanes are
-/// `lane_elems` `T`s apart, with lane `b` reading source lane
-/// `broadcast_batch(b, src_nbatch, nbatch)`.
-///
-/// Pass `src_nbatch == nbatch` for the plain, non-broadcasting list.
-fn lane_ptrs<T>(base: u64, lane_elems: usize, src_nbatch: usize, nbatch: usize) -> Vec<u64> {
-    let stride = (lane_elems * size_of::<T>()) as u64;
-    (0..nbatch)
-        .map(|b| base + broadcast_batch(b, src_nbatch, nbatch) as u64 * stride)
-        .collect()
-}
-
-// cuSOLVER and cuBLAS have one entry point per scalar type. These pick it from
-// `T` and cast the raw device pointers to match; the callers' safety contracts
-// are those of the wrapped calls.
-
-unsafe fn getrf_buffer_size<T: ScalarCuda>(
-    handle: cusolverDnHandle_t,
-    m: c_int,
-    n: c_int,
-    a: u64,
-    lda: c_int,
-    lwork: &mut c_int,
-) -> cusolverStatus_t {
-    match T::as_enum() {
-        CudaType::F32 => cusolver::cusolverDnSgetrf_bufferSize(handle, m, n, a as _, lda, lwork),
-        CudaType::F64 => cusolver::cusolverDnDgetrf_bufferSize(handle, m, n, a as _, lda, lwork),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn getrf<T: ScalarCuda>(
-    handle: cusolverDnHandle_t,
-    m: c_int,
-    n: c_int,
-    a: *mut T,
-    lda: c_int,
-    ws: *mut T,
-    piv: *mut c_int,
-    info: *mut c_int,
-) -> cusolverStatus_t {
-    match T::as_enum() {
-        CudaType::F32 => cusolver::cusolverDnSgetrf(handle, m, n, a as _, lda, ws as _, piv, info),
-        CudaType::F64 => cusolver::cusolverDnDgetrf(handle, m, n, a as _, lda, ws as _, piv, info),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn getrs<T: ScalarCuda>(
-    handle: cusolverDnHandle_t,
-    n: c_int,
-    transpose: bool,
-    nrhs: c_int,
-    a: *const T,
-    lda: c_int,
-    piv: *const c_int,
-    b: *mut T,
-    ldb: c_int,
-    info: *mut c_int,
-) -> cusolverStatus_t {
-    let op = if transpose {
-        cublasOperation_t::CUBLAS_OP_T
-    } else {
-        cublasOperation_t::CUBLAS_OP_N
-    };
-    match T::as_enum() {
-        CudaType::F32 => {
-            cusolver::cusolverDnSgetrs(handle, op, n, nrhs, a as _, lda, piv, b as _, ldb, info)
-        }
-        CudaType::F64 => {
-            cusolver::cusolverDnDgetrs(handle, op, n, nrhs, a as _, lda, piv, b as _, ldb, info)
-        }
-    }
-}
-
-unsafe fn getrf_batched<T: ScalarCuda>(
-    handle: cublas::cublasHandle_t,
-    n: c_int,
-    a_ptrs: u64,
-    lda: c_int,
-    piv: *mut c_int,
-    info: *mut c_int,
-    nbatch: c_int,
-) -> cublas::cublasStatus_t {
-    match T::as_enum() {
-        CudaType::F32 => {
-            cublas::cublasSgetrfBatched(handle, n, a_ptrs as _, lda, piv, info, nbatch)
-        }
-        CudaType::F64 => {
-            cublas::cublasDgetrfBatched(handle, n, a_ptrs as _, lda, piv, info, nbatch)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn getrs_batched<T: ScalarCuda>(
-    handle: cublas::cublasHandle_t,
-    n: c_int,
-    transpose: bool,
-    nrhs: c_int,
-    a_ptrs: u64,
-    lda: c_int,
-    piv: *const c_int,
-    x_ptrs: u64,
-    ldb: c_int,
-    info: &mut c_int,
-    nbatch: c_int,
-) -> cublas::cublasStatus_t {
-    let op = if transpose {
-        cublas::cublasOperation_t::CUBLAS_OP_T
-    } else {
-        cublas::cublasOperation_t::CUBLAS_OP_N
-    };
-    match T::as_enum() {
-        CudaType::F32 => cublas::cublasSgetrsBatched(
-            handle,
-            op,
-            n,
-            nrhs,
-            a_ptrs as _,
-            lda,
-            piv,
-            x_ptrs as _,
-            ldb,
-            info,
-            nbatch,
-        ),
-        CudaType::F64 => cublas::cublasDgetrsBatched(
-            handle,
-            op,
-            n,
-            nrhs,
-            a_ptrs as _,
-            lda,
-            piv,
-            x_ptrs as _,
-            ldb,
-            info,
-            nbatch,
-        ),
-    }
-}
+#[cfg(test)]
+use crate::cuda_common::{BATCHED_MIN_SOLVE_LANES, BATCHED_SMALL_N};
+use crate::{
+    error::LaError, linear_solver_error, Context, LinearOp, LinearSolver, Matrix, OxideContext,
+    OxideMat, OxideVec, ScalarCuda, Vector,
+};
 
 /// One lane count's right-hand-side pointer array. `base` is the vector the
 /// array currently points into, or 0 before it is first filled.
@@ -276,6 +102,10 @@ impl<T: ScalarCuda> OxideLU<T> {
     /// Points cuSOLVER at the context's stream, so its work is ordered against
     /// the kernel launches rather than racing them.
     fn bind_stream(&self, ctx: &OxideContext) {
+        ctx.stream
+            .context()
+            .bind_to_thread()
+            .expect("Failed to bind CUDA context");
         // SAFETY: the handle is live and the stream belongs to this context.
         unsafe {
             check(

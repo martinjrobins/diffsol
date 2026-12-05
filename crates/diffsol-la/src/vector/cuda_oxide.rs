@@ -22,6 +22,7 @@ use cuda_host::RowWidth;
 use super::{VectorIndex, VectorView, VectorViewMut};
 use crate::context::broadcast_batch;
 use crate::context::cuda_oxide::{copy_at, read_at};
+use crate::cuda_common::flat_count;
 use crate::cuda_oxide_kernels::{
     LaneArgs, LaneArgsMut, BLOCK_SIZE, REDUCE_BATCH_SMALL_NSTATES, REDUCE_ELEM_SMALL_NSTATES,
     SMALL_NSTATES, WARPS_PER_BLOCK,
@@ -211,7 +212,7 @@ pub(crate) fn launch_for_each_elem<T: ScalarCuda, const M: usize, const N: usize
 ) where
     F: Fn([&mut T; M], [&[T]; N], usize, usize) + Copy + Send,
 {
-    let n = nstates * nbatch;
+    let n = flat_count(nstates as usize, nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let p = m
@@ -593,7 +594,7 @@ pub(crate) fn launch_assign<T: ScalarCuda>(
     }
     let nstates = nstates as u32;
     let (nbatch, stride) = (dest.nbatch, dest.stride);
-    let n = nstates * nbatch;
+    let n = flat_count(nstates as usize, nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let stream = &ctx.stream;
@@ -661,7 +662,7 @@ pub(crate) fn launch_binary<T: ScalarCuda>(
     }
     let nstates = nstates as u32;
     let nbatch = ret.nbatch;
-    let n = nstates * nbatch;
+    let n = flat_count(nstates as usize, nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let stream = &ctx.stream;
@@ -717,7 +718,7 @@ pub(crate) fn launch_axpy<T: ScalarCuda>(
     }
     let nstates = nstates as u32;
     let (nbatch, stride) = (dest.nbatch, dest.stride);
-    let n = nstates * nbatch;
+    let n = flat_count(nstates as usize, nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let p = m.prepare_vec_axpy::<T>(cfg).expect("prepare vec_axpy");
@@ -750,7 +751,7 @@ pub(crate) fn launch_mul_assign_scalar<T: ScalarCuda>(
     }
     let nstates = nstates as u32;
     let (nbatch, stride) = (dest.nbatch, dest.stride);
-    let n = nstates * nbatch;
+    let n = flat_count(nstates as usize, nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let p = m
@@ -782,7 +783,7 @@ pub(crate) fn launch_mul_scalar<T: ScalarCuda>(
     }
     let nstates = nstates as u32;
     let nbatch = ret.nbatch;
-    let n = nstates * nbatch;
+    let n = flat_count(nstates as usize, nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let p = m
@@ -813,7 +814,7 @@ pub(crate) fn launch_fill<T: ScalarCuda>(
     if nstates == 0 {
         return;
     }
-    let n = nstates as u32 * dest.nbatch;
+    let n = flat_count(nstates, dest.nbatch as usize);
     let cfg = OxideContext::config_1d(n);
     let m = &ctx.module;
     let p = m.prepare_vec_fill::<T>(cfg).expect("prepare vec_fill");
@@ -884,7 +885,14 @@ where
     F: FnOnce(ReduceOut<'_, T>),
 {
     let stream = &ctx.stream;
-    let mut guard = ctx.scratch.lock().expect("Reduction scratch poisoned");
+    stream
+        .context()
+        .bind_to_thread()
+        .expect("Failed to bind CUDA context");
+    let mut guard = ctx
+        .scratch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let scratch = &mut *guard;
     // SAFETY: `out` is one live 8-byte cell, and zero is the identity for the
     // `atom.max` the kernels fold into it.
@@ -1490,7 +1498,7 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let alpha_op = alpha.operand();
         let mut dest = self.operand_mut();
         let nbatch_u32 = dest.nbatch;
-        let n = nstates_u32 * nbatch_u32;
+        let n = flat_count(nstates_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -1623,7 +1631,7 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let mut dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -1652,7 +1660,7 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let mut dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -1686,7 +1694,7 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let mut dest = self.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m.prepare_vec_gather::<T>(cfg).expect("prepare vec_gather");
@@ -1716,7 +1724,7 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let mut dest = other.operand_mut();
         let nindices_u32 = nindices as u32;
         let (nbatch_u32, dest_stride) = (dest.nbatch, dest.stride);
-        let n = nindices_u32 * nbatch_u32;
+        let n = flat_count(nindices_u32 as usize, nbatch_u32 as usize);
         let cfg = OxideContext::config_1d(n);
         let m = &ctx.module;
         let p = m
@@ -2114,6 +2122,24 @@ impl<'a, T: ScalarCuda> VectorViewMut<'a> for OxideVecMut<'a, T> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// A thread that did not create the context has no current CUDA context.
+    #[test]
+    fn ops_on_another_thread() {
+        use crate::{Matrix, OxideMat};
+        let ctx = OxideContext::default();
+        let mut y = OxideVec::from_element(4, 1.0, ctx.clone());
+        let x = OxideVec::from_element(4, 2.0, ctx.clone());
+        let a = OxideMat::<f64>::zeros(4, 4, ctx);
+        std::thread::spawn(move || {
+            y.axpy(3.0, &x, 1.0);
+            assert_eq!(y.squared_norm(&x, &x, 0.0), (7.0f64 / 2.0).powi(2));
+            a.gemv(1.0, &x, 1.0, &mut y);
+            assert_eq!(y.clone_as_vec(), vec![7.0; 4]);
+        })
+        .join()
+        .unwrap();
+    }
 
     /// A mutable operand shared by several lanes is a host-loop shape, and the device method
     /// says so rather than quietly staging it through host memory.

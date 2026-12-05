@@ -4,7 +4,6 @@ use diffsol::{
     NalgebraLU, NalgebraMat, NalgebraVec, Scale, Vector,
 };
 #[cfg(feature = "cuda")]
-#[allow(deprecated)]
 use diffsol::{CudaLU, CudaMat, CudaVec};
 #[cfg(feature = "cuda-oxide")]
 use diffsol::{OxideLU, OxideMat, OxideVec};
@@ -1558,7 +1557,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     bench_matrix_backend!(c, "faer_sparse", FaerSparseMat<f64>);
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     {
         bench_vector_backend!(c, "cuda", CudaVec<f64>);
         bench_matrix_backend!(c, "cuda", CudaMat<f64>);

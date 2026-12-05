@@ -10,7 +10,6 @@ use num_traits::{One, Zero};
 use sparsity::{Dense, MatrixSparsity, MatrixSparsityRef};
 
 #[cfg(feature = "cuda")]
-#[allow(deprecated)]
 pub mod cuda;
 
 #[cfg(feature = "cuda-oxide")]
@@ -304,7 +303,7 @@ pub trait Matrix:
 /// columns wide, and the widest built-in Runge-Kutta tableau (`tsit45`) has 7 stages. 8 covers
 /// both.
 ///
-/// Must match `MAX_SMALL_COLS` in `src/cuda_kernels/cuda_kernels_common.h`, which sizes the
+/// Must match `MAX_SMALL_COLS` in `src/cuda_kernels/common.cuh`, which sizes the
 /// kernels' by-value coefficient arrays; nothing checks that across the language boundary.
 pub const MAX_SMALL_COLS: usize = 8;
 
@@ -515,6 +514,7 @@ pub trait DenseMatrix:
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
+#[cfg_attr(not(any(feature = "cuda", feature = "cuda-oxide")), allow(dead_code))]
 pub(crate) mod tests {
     use std::ops::{Add, Mul, Sub};
 
@@ -1146,7 +1146,6 @@ pub(crate) mod tests {
 
     /// Same product as [`test_mul_cols_by`] on 2 independent batches: `rhs` is shared by every
     /// batch, the columns are not.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_mul_cols_by<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         // batch0 columns [1,10], [2,20]; batch1 columns [3,30], [4,40]
@@ -1246,7 +1245,6 @@ pub(crate) mod tests {
 
     /// Same products as [`test_gemv_cols`], run on 2 independent batches: `x` is unbatched and
     /// therefore shared by every batch, the columns are not.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_cols_m<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
 
@@ -1372,7 +1370,6 @@ pub(crate) mod tests {
 
     // --- Batched Matrix-generic tests ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_zeros_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let a = M::zeros(2, 3, ctx);
@@ -1382,7 +1379,6 @@ pub(crate) mod tests {
         assert!(vals.is_empty() || vals.iter().all(|v| v.is_zero()));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1409,7 +1405,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_broadcast_x_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1433,7 +1428,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_broadcast_mat_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1452,7 +1446,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_from_diagonal_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = M::V::from_vec(
@@ -1477,7 +1470,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_copy_from_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1512,7 +1504,6 @@ pub(crate) mod tests {
 
     /// `copy_from` with mismatched batch counts: the source broadcasts over the destination's
     /// batches, exercising the per-batch loop instead of the equal-nbatch whole-matrix copy.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_copy_from_broadcast_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1536,7 +1527,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_set_column_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1572,7 +1562,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_scale_add_and_assign_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1689,7 +1678,6 @@ pub(crate) mod tests {
     }
 
     /// The owned right-hand side governs, so a *wider* borrowed left-hand side is an error.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_rhs_narrow_m<M>(ctx: M::C)
     where
         M: Matrix + DenseMatrix,
@@ -1704,7 +1692,6 @@ pub(crate) mod tests {
     }
 
     /// The owned left-hand side governs and is written into.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_lhs_broadcast_m<M>(ctx: M::C)
     where
         M: Matrix + for<'a> Sub<&'a M, Output = M>,
@@ -1746,7 +1733,6 @@ pub(crate) mod tests {
     }
 
     /// The owned left-hand side governs, so a *wider* right-hand side is an error.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_lhs_narrow_m<M>(ctx: M::C)
     where
         M: Matrix + for<'a> Sub<&'a M, Output = M>,
@@ -1759,7 +1745,6 @@ pub(crate) mod tests {
         let _ = a - &b;
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_scale_add_and_assign_broadcast_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1792,7 +1777,6 @@ pub(crate) mod tests {
 
     /// Scaling through a reference is a separate `impl` from the owned one, and it walks the
     /// batches itself.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_mul_scalar_ref_m<M>(ctx: M::C)
     where
         M: Matrix,
@@ -1812,7 +1796,6 @@ pub(crate) mod tests {
 
     /// `+=` with a narrower right-hand side: the equal-batch whole-matrix path cannot be
     /// used, so this is the only test of the per-batch assign loop.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_add_assign_broadcast_m<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let mut a = M::from_vec(
@@ -1838,7 +1821,6 @@ pub(crate) mod tests {
 
     /// Owned left-hand side broadcast into a fresh allocation by `+` (the `-` direction is
     /// covered by [`test_batched_owned_lhs_broadcast_m`]).
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_owned_lhs_add_broadcast_m<M>(ctx: M::C)
     where
         M: Matrix + for<'a> Add<&'a M, Output = M>,
@@ -1873,7 +1855,6 @@ pub(crate) mod tests {
 
     /// `gemv` with `beta` neither 0 nor 1, which is the only path that rescales `y` before
     /// accumulating.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_beta_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         // batch 0 = I, batch 1 = 2I
@@ -1909,7 +1890,6 @@ pub(crate) mod tests {
 
     /// `y` carries 4 batches while the matrix carries 2, so each factor of the matrix serves
     /// two contiguous right-hand sides.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_gemv_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         // batch 0 = I, batch 1 = 2I
@@ -1937,7 +1917,6 @@ pub(crate) mod tests {
     /// The mirror of [`test_grouped_gemv_m`]: the matrix holds one lane per right-hand side
     /// while `x` carries 2, so each `x` lane serves two contiguous results — which still
     /// multiply different matrix lanes.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_gemv_x_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         // batch b = (b + 1) I
@@ -1962,7 +1941,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_copy_from_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -1981,7 +1959,6 @@ pub(crate) mod tests {
         assert_eq!(triplet_values(&b), expected);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_scale_add_and_assign_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -2006,7 +1983,6 @@ pub(crate) mod tests {
     }
 
     /// The grouped flavour of [`test_batched_add_assign_broadcast_m`].
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_add_assign_m<M: DenseMatrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let mut a = M::from_vec(2, 2, (0..16).map(|_| f::<M>(0.0)).collect(), wide);
@@ -2024,7 +2000,6 @@ pub(crate) mod tests {
     }
 
     /// The grouped flavour of [`test_batched_owned_lhs_add_broadcast_m`].
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_owned_lhs_add_m<M>(ctx2: M::C)
     where
         M: Matrix + for<'a> Add<&'a M, Output = M>,
@@ -2063,7 +2038,6 @@ pub(crate) mod tests {
     }
 
     /// The grouped flavour of [`test_batched_owned_lhs_narrow_m`].
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_owned_lhs_narrow_m<M>(ctx2: M::C)
     where
         M: Matrix + for<'a> Add<&'a M, Output = M>,
@@ -2091,7 +2065,6 @@ pub(crate) mod tests {
 
     // --- Narrow-destination tests: a wider source would silently drop batches ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_gemv_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 1)];
@@ -2102,7 +2075,6 @@ pub(crate) mod tests {
         a.gemv(f::<M>(1.0), &x, f::<M>(0.0), &mut y);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_copy_from_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 1)];
@@ -2112,7 +2084,6 @@ pub(crate) mod tests {
         b.copy_from(&a);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_scale_add_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 1)];
@@ -2124,7 +2095,6 @@ pub(crate) mod tests {
         result.scale_add_and_assign(&x, f::<M>(2.0), &y);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_gather_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 1)];
@@ -2136,7 +2106,6 @@ pub(crate) mod tests {
         dst.gather(&src, &gather_indices);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_set_data_with_indices_m<M: Matrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let indices = vec![(0, 0), (1, 1)];
@@ -2148,7 +2117,6 @@ pub(crate) mod tests {
         mat.set_data_with_indices(&dst_indices, &src_indices, &data);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_add_assign_m<M: DenseMatrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let src = M::from_vec(2, 2, (0..16).map(|_| f::<M>(1.0)).collect(), wide);
@@ -2156,7 +2124,6 @@ pub(crate) mod tests {
         dst += &src;
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_narrow_dest_gemv_cols_m<M: DenseMatrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         let a = M::from_vec(2, 2, (0..16).map(|_| f::<M>(1.0)).collect(), wide);
@@ -2166,7 +2133,6 @@ pub(crate) mod tests {
     }
 
     /// `gemv_cols` shares its coefficients across batches, so only the matrix broadcasts.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_grouped_gemv_cols_m<M: DenseMatrix>(ctx2: M::C) {
         let wide = ctx4::<M>(&ctx2);
         // batch 0 columns: [1, 1], [0, 0]; batch 1 columns: [2, 2], [0, 0]
@@ -2205,7 +2171,6 @@ pub(crate) mod tests {
 
     // --- Batched DenseMatrix-specific tests ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_set_index_batch<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         // 2x2 matrix, nbatch=2: every (batch, row, col) gets a value that identifies it
@@ -2260,7 +2225,6 @@ pub(crate) mod tests {
 
     // --- Broadcasting tests ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_o_broadcast_x<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         // 2x3 diff matrix, nbatch=2
@@ -2297,7 +2261,6 @@ pub(crate) mod tests {
 
     // --- Incompatible batch tests ---
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_incompatible<M: DenseMatrix>(ctx2: M::C, ctx3: M::C) {
         assert_eq!(ctx2.nbatch(), 2);
         assert_eq!(ctx3.nbatch(), 3);
@@ -2307,7 +2270,6 @@ pub(crate) mod tests {
         a.gemv(f::<M>(1.0), &x, f::<M>(0.0), &mut y);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_resize_cols<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         // 2x2, nbatch=2: batch0=[[1,2],[3,4]], batch1=[[5,6],[7,8]]
@@ -2538,7 +2500,6 @@ pub(crate) mod tests {
         assert_eq!(mat.get_index(1, 1), f::<M>(6.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_combine<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         #[rustfmt::skip]
@@ -2568,7 +2529,6 @@ pub(crate) mod tests {
         assert_eq!(orig_vals, recom_vals);
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_add_column_to_vector_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -2591,7 +2551,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_add_columns_to_batched_vector_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -2629,7 +2588,6 @@ pub(crate) mod tests {
         assert_eq!(v.clone_as_vec()[7], f::<M>(16.0));
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_set_data_with_indices_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -2668,7 +2626,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gather_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices: Vec<(IndexType, IndexType)> =
@@ -2726,7 +2683,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_mul_scalar_m<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let indices = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
@@ -2759,7 +2715,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_partition_indices<M: Matrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let zero_val = M::T::zero();
@@ -2776,7 +2731,6 @@ pub(crate) mod tests {
     /// Same order-1 scan as [`test_update_backward_diff`], run on 2 independent batches with
     /// distinct data, verified via `column(..).clone_as_vec()` so both batches are checked
     /// (`get_index` only ever reads batch 0).
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_update_backward_diff<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let order = 1;
@@ -2866,7 +2820,6 @@ pub(crate) mod tests {
 
     /// Batched `gemv_cols` against a host reference: short and tall lanes, every kind of `beta`,
     /// an empty column range, and a matrix broadcast over twice as many lanes of `y`.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_gemv_cols_reference<M: DenseMatrix>(ctx2: M::C) {
         assert_eq!(ctx2.nbatch(), 2);
         let ncols = 6;
@@ -2950,7 +2903,6 @@ pub(crate) mod tests {
 
     /// Batched `update_backward_diff` against a host reference, for short and tall lanes and
     /// several orders.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_update_backward_diff_reference<M: DenseMatrix>(ctx2: M::C) {
         assert_eq!(ctx2.nbatch(), 2);
         let ncols = 6;
@@ -2986,7 +2938,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn test_batched_from_diagonal_dense<M: DenseMatrix>(ctx: M::C) {
         assert_eq!(ctx.nbatch(), 2);
         let v = M::V::from_vec(
@@ -3074,7 +3025,10 @@ macro_rules! generate_matrix_tests_nonbatched {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(feature = "cuda"), allow(unused_macros))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "cuda-oxide")),
+    allow(unused_macros)
+)]
 macro_rules! generate_matrix_tests_batched {
     ($suffix:ident, $M:ty, $ctx1:expr, $ctx2:expr) => {
         paste::paste! {
@@ -3327,7 +3281,10 @@ macro_rules! generate_dense_matrix_tests_nonbatched {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(feature = "cuda"), allow(unused_macros))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "cuda-oxide")),
+    allow(unused_macros)
+)]
 macro_rules! generate_dense_matrix_tests_batched {
     ($suffix:ident, $M:ty, $ctx1:expr, $ctx2:expr) => {
         paste::paste! {
@@ -3422,12 +3379,18 @@ macro_rules! generate_dense_matrix_tests_batched {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "cuda-oxide")),
+    allow(unused_imports)
+)]
 pub(crate) use generate_dense_matrix_tests_batched;
 #[cfg(test)]
 pub(crate) use generate_dense_matrix_tests_nonbatched;
 #[cfg(test)]
-#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "cuda-oxide")),
+    allow(unused_imports)
+)]
 pub(crate) use generate_matrix_tests_batched;
 #[cfg(test)]
 pub(crate) use generate_matrix_tests_nonbatched;

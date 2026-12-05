@@ -852,7 +852,6 @@ mod test {
     use std::assert_matches;
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     use crate::ode_equations::test_models::{
         exponential_decay::exponential_decay_problem_batched,
         exponential_decay_with_algebraic::exponential_decay_with_algebraic_problem_batched,
@@ -1318,7 +1317,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_tr_bdf2_cuda_exponential_decay_batched() {
         use crate::{CudaLU, CudaMat};
@@ -1328,7 +1326,6 @@ mod test {
     }
 
     #[cfg(feature = "cuda")]
-    #[allow(deprecated)]
     #[test]
     fn test_tr_bdf2_cuda_exponential_decay_with_algebraic_batched() {
         use crate::{CudaLU, CudaMat};
