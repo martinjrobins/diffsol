@@ -293,7 +293,7 @@ where
             ret.nonlinear_solver.set_problem(&callable);
             Some(callable)
         };
-        ret.jacobian_updates_at(ret.rk.state().h, SolverState::Checkpoint, None);
+        ret.jacobian_updates_at(ret.rk.state().h, SolverState::Checkpoint, None)?;
         Ok(ret)
     }
 
@@ -305,7 +305,7 @@ where
         h: Eqn::T,
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
-    ) -> bool {
+    ) -> Result<bool, DiffsolError> {
         if self.jacobian_update.check_rhs_jacobian_update(h, &state) {
             return self.refresh_jacobian_at(h, state, at);
         }
@@ -313,11 +313,14 @@ where
             // the rhs Jacobian is kept, so only h has changed and the point is not used
             let (y, t) = at.unwrap_or((&self.rk.state().y, self.rk.state().t));
             let did_reset = if let Some(op) = self.op.as_ref() {
-                self.nonlinear_solver.reset_jacobian(op, y, t);
+                self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
             } else if let Some(s_op) = self.s_op.as_ref() {
-                self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.rk.state().s, self.rk.state().t);
+                self.nonlinear_solver.reset_jacobian(
+                    s_op,
+                    &self.rk.state().s,
+                    self.rk.state().t,
+                )?;
                 true
             } else {
                 false
@@ -332,7 +335,7 @@ where
         if did_update {
             self.rk.statistics_mut().record_linear_solver_setup(state);
         }
-        did_update
+        Ok(did_update)
     }
 
     /// Evaluate the rhs Jacobian at `at` (a state and time), or at the solver's state if `None`,
@@ -343,18 +346,18 @@ where
         h: Eqn::T,
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
-    ) -> bool {
+    ) -> Result<bool, DiffsolError> {
         // a state, not a stage increment: the rhs Jacobian is evaluated there directly, and the
         // Newton matrix combined from it, whatever stage the op is set up for
         let (y, t) = at.unwrap_or((&self.rk.state().y, self.rk.state().t));
         let did_update = if let Some(op) = self.op.as_ref() {
             op.refresh_rhs_jacobian(y, t);
-            self.nonlinear_solver.reset_jacobian(op, y, t);
+            self.nonlinear_solver.reset_jacobian(op, y, t)?;
             true
         } else if let Some(s_op) = self.s_op.as_mut() {
             s_op.set_jacobian_is_stale();
             self.nonlinear_solver
-                .reset_jacobian(s_op, &self.rk.state().s, self.rk.state().t);
+                .reset_jacobian(s_op, &self.rk.state().s, self.rk.state().t)?;
             true
         } else {
             false
@@ -365,7 +368,7 @@ where
         if did_update {
             self.rk.statistics_mut().record_linear_solver_setup(state);
         }
-        did_update
+        Ok(did_update)
     }
 
     /// The Newton matrix has changed, so forget the convergence rates measured with the old one.
@@ -503,8 +506,10 @@ where
 
         self.update_op_step_size(h);
 
-        // reinitialise jacobian updates as if a checkpoint was taken
-        self.jacobian_updates_at(h, SolverState::Checkpoint, None);
+        // reinitialise jacobian updates as if a checkpoint was taken.
+        // if the factorisation fails, the Jacobian is left unset and
+        // the next step returns the error
+        let _ = self.jacobian_updates_at(h, SolverState::Checkpoint, None);
     }
 
     fn into_state(self) -> RkState<Eqn::V, M> {
@@ -512,7 +517,9 @@ where
     }
 
     fn checkpoint(&mut self) -> Self::State {
-        self.jacobian_updates_at(self.rk.state().h, SolverState::Checkpoint, None);
+        // if the factorisation fails, the Jacobian is left
+        // unset and the next step returns the error
+        let _ = self.jacobian_updates_at(self.rk.state().h, SolverState::Checkpoint, None);
         self.rk.state().clone()
     }
 
@@ -589,7 +596,7 @@ where
                         // newton iteration did not converge, so update jacobian and try again
                         debug!("First convergence failure, updating Jacobian and trying again",);
                         updated_jacobian = true;
-                        self.jacobian_updates_at(h, SolverState::FirstConvergenceFail, None);
+                        self.jacobian_updates_at(h, SolverState::FirstConvergenceFail, None)?;
                     } else if fixed_step {
                         // the step size is fixed, so there is no retry once the Jacobian is updated
                         return Err(self.rk.last_solve_fail(nonlinear_failures + 1));
@@ -602,7 +609,7 @@ where
                         );
                         self.reset_etas_timestep_change();
                         self.update_op_step_size(h);
-                        self.jacobian_updates_at(h, SolverState::SecondConvergenceFail, None);
+                        self.jacobian_updates_at(h, SolverState::SecondConvergenceFail, None)?;
                     }
                     self.rk.reset_prev_error();
                     nonlinear_failures += 1;
@@ -667,7 +674,7 @@ where
 
             self.reset_etas_timestep_change();
             self.update_op_step_size(h);
-            self.jacobian_updates_at(h, SolverState::ErrorTestFail, None);
+            self.jacobian_updates_at(h, SolverState::ErrorTestFail, None)?;
             nattempts += 1;
             self.rk.reset_prev_error();
             self.rk.error_test_fail(
@@ -689,7 +696,7 @@ where
         let result = self.rk.step_accepted(h, new_h, true);
         // update the Jacobian for the next step if due, at the new state, then advance the
         // schedule, so that a Jacobian evaluated here is a step old by the next one
-        self.jacobian_updates_at(new_h, SolverState::StepSuccess, None);
+        self.jacobian_updates_at(new_h, SolverState::StepSuccess, None)?;
         self.jacobian_update.step();
         result
     }
@@ -764,7 +771,11 @@ where
             // at the end, after a first failure, would rebuild the same matrix
             let mut rhs_jacobian_at_end = !self.nonlinear_solver.is_jacobian_set();
             if rhs_jacobian_at_end {
-                self.jacobian_updates_at(h, SolverState::Checkpoint, Some((&end.y, end.t)));
+                if let Err(e) =
+                    self.jacobian_updates_at(h, SolverState::Checkpoint, Some((&end.y, end.t)))
+                {
+                    break 'stages Err(e);
+                }
             }
             // the schedule's update at the end of a forward step, in reverse: at the start of the
             // step's pull back, update the matrix if due, at the step's end, and advance the
@@ -772,7 +783,11 @@ where
             rhs_jacobian_at_end |= self
                 .jacobian_update
                 .check_rhs_jacobian_update(h, &SolverState::StepSuccess);
-            self.jacobian_updates_at(h, SolverState::StepSuccess, Some((&end.y, end.t)));
+            if let Err(e) =
+                self.jacobian_updates_at(h, SolverState::StepSuccess, Some((&end.y, end.t)))
+            {
+                break 'stages Err(e);
+            }
             self.jacobian_update.step();
             // the stages of step(), in reverse
             let start = if self.rk.skip_first_stage() { 1 } else { 0 };
@@ -810,7 +825,7 @@ where
                             let y_i = s.rk.vjp_stage_value(i, end).clone();
                             s.refresh_jacobian_at(h, state, Some((&y_i, t_i)))
                         }
-                        _ if rhs_jacobian_at_end => false,
+                        _ if rhs_jacobian_at_end => Ok(false),
                         _ => {
                             rhs_jacobian_at_end =
                                 s.jacobian_update.check_rhs_jacobian_update(h, &state);

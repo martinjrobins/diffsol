@@ -16,14 +16,23 @@ pub(crate) fn solve_with_jacobian_updates<S, E>(
     solver: &mut S,
     retries: &[SolverState],
     mut solve: impl FnMut(&mut S) -> Result<(), E>,
-    mut update: impl FnMut(&mut S, SolverState) -> bool,
+    mut update: impl FnMut(&mut S, SolverState) -> Result<bool, E>,
 ) -> Result<(), E> {
     let mut retries = retries.iter().copied();
     loop {
         match solve(solver) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if !retries.any(|state| update(solver, state)) {
+                // try the remaining retry states in order, until one updates the Jacobian;
+                // an error from an update (e.g. a failed factorisation) stops the solve
+                let mut updated = false;
+                for state in retries.by_ref() {
+                    if update(solver, state)? {
+                        updated = true;
+                        break;
+                    }
+                }
+                if !updated {
                     return Err(e);
                 }
             }

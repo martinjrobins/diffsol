@@ -345,7 +345,7 @@ impl<T: ScalarCuda> LinearSolver<CudaMat<T>> for CudaLU<T> {
     fn set_linearisation<C: LinearOp<T = T, V = CudaVec<T>, M = CudaMat<T>, C = CudaContext>>(
         &mut self,
         op: &C,
-    ) {
+    ) -> Result<(), LaError> {
         op.matrix_inplace(self.matrix.as_mut().expect("Matrix not set"));
         let matrix = self.matrix.as_ref().unwrap();
         let ctx = op.context();
@@ -407,6 +407,7 @@ impl<T: ScalarCuda> LinearSolver<CudaMat<T>> for CudaLU<T> {
         }
         self.piv_dirty.set(true);
         self.linearisation_set = true;
+        Ok(())
     }
 
     fn solve_in_place(&self, x: &mut CudaVec<T>) -> Result<(), LaError> {
@@ -446,7 +447,7 @@ mod tests {
         let op = batched_diagonal_op::<CudaMat<T>>(&[2.0, 4.0, 5.0, 8.0], ctx.clone());
         let mut s = CudaLU::<T>::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let rhs: Vec<f64> = (1..=8).map(|i| i as f64).collect();
         let b = CudaVec::from_vec(fv(&rhs), ctx.clone());
         let x = s.solve(&b).unwrap();
@@ -471,7 +472,7 @@ mod tests {
         let op = diagonal_op_n::<CudaMat<T>>(n, 2.0, CudaContext::default());
         let mut s = CudaLU::<T>::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let wide = CudaContext::default().with_nbatch(BATCHED_MIN_SOLVE_LANES);
         let b = CudaVec::from_element(n, T::from_f64(4.0).unwrap(), wide.clone());
         let x = s.solve(&b).unwrap();
@@ -516,7 +517,7 @@ mod tests {
         let op = crate::linear_solver::tests::DiagonalOp { matrix };
         let mut s = CudaLU::<T>::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
 
         let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
         let mul = |transpose: bool| -> Vec<f64> {

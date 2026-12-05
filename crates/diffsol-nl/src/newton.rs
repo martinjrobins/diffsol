@@ -232,10 +232,12 @@ impl<M: Matrix, Ls: LinearSolver<M>, Lsearch: LineSearch<M::V>> NonLinearSolver<
         &mut self,
         op: &C,
         x: &C::V,
-    ) {
+    ) -> Result<(), NlError> {
+        self.is_jacobian_set = false;
         self.linear_solver
-            .set_linearisation(&JacobianRef::at(op, x));
+            .set_linearisation(&JacobianRef::at(op, x))?;
         self.is_jacobian_set = true;
+        Ok(())
     }
 
     fn solve_linearised_in_place(&self, x: &mut M::V) -> Result<(), NlError> {
