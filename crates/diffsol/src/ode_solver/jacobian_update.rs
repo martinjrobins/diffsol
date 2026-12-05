@@ -22,20 +22,14 @@ pub(crate) fn solve_with_jacobian_updates<S, E>(
     loop {
         match solve(solver) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                // try the remaining retry states in order, until one updates the Jacobian;
-                // an error from an update (e.g. a failed factorisation) stops the solve
-                let mut updated = false;
-                for state in retries.by_ref() {
-                    if update(solver, state)? {
-                        updated = true;
-                        break;
-                    }
+            // retry after the first remaining state that updates the Jacobian
+            Err(e) => loop {
+                match retries.next() {
+                    None => return Err(e),
+                    Some(state) if update(solver, state)? => break,
+                    Some(_) => {}
                 }
-                if !updated {
-                    return Err(e);
-                }
-            }
+            },
         }
     }
 }

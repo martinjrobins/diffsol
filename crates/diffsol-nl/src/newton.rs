@@ -233,11 +233,11 @@ impl<M: Matrix, Ls: LinearSolver<M>, Lsearch: LineSearch<M::V>> NonLinearSolver<
         op: &C,
         x: &C::V,
     ) -> Result<(), NlError> {
-        self.is_jacobian_set = false;
-        self.linear_solver
-            .set_linearisation(&JacobianRef::at(op, x))?;
-        self.is_jacobian_set = true;
-        Ok(())
+        let result = self
+            .linear_solver
+            .set_linearisation(&JacobianRef::at(op, x));
+        self.is_jacobian_set = result.is_ok();
+        result.map_err(Into::into)
     }
 
     fn solve_linearised_in_place(&self, x: &mut M::V) -> Result<(), NlError> {

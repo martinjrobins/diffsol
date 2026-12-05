@@ -529,6 +529,8 @@ where
     /// Update the Newton matrix as the Jacobian update schedule says for `state`, with `c` the
     /// coefficient it is for. A refreshed Jacobian is evaluated at `at` (a state and time), or at
     /// the solver's state if `None`. Returns whether the matrix was updated.
+    /// If the factorisation fails, the error is returned and the Jacobian is left unset, so
+    /// that [Self::step] tries it again.
     fn _jacobian_updates_at(
         &mut self,
         c: Eqn::T,
@@ -1202,9 +1204,8 @@ where
             self.u = Self::_compute_r(self.state.order, Eqn::T::one());
         }
 
-        // Reinitialise jacobian updates as if a checkpoint was taken.
-        // If the factorisation fails, the Jacobian is left unset and
-        // the next step returns the error
+        // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
+        // the next step
         let _ = self._jacobian_updates_at(
             self.state.h * self.alpha[self.state.order],
             SolverState::Checkpoint,
@@ -1360,8 +1361,7 @@ where
 
     fn checkpoint(&mut self) -> Self::State {
         debug!("Taking checkpoint");
-        // if the factorisation fails, the Jacobian is left
-        // unset and the next step returns the error
+        // a failure resurfaces in the next step
         let _ = self._jacobian_updates_at(
             self.state.h * self.alpha[self.state.order],
             SolverState::Checkpoint,
@@ -1439,6 +1439,14 @@ where
         if std::mem::take(&mut self.jacobian_check_pending) {
             let c = self.state.h * self.alpha[self.state.order];
             self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
+        }
+
+        // failed factorisations can be deferred (e.g. end of step or in set_state)
+        // this raises their errors here instead. Also guards against the jacobian
+        // not being set.
+        if !self.nonlinear_solver.is_jacobian_set() {
+            let c = self.state.h * self.alpha[self.state.order];
+            self._jacobian_updates_at(c, SolverState::Checkpoint, None)?;
         }
 
         self._predict_forward();
@@ -1785,7 +1793,9 @@ where
             self.jacobian_check_pending = true;
         } else {
             let c = self.state.h * self.alpha[self.state.order];
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
+            // the step is accepted, so do not return an error here: a failure leaves the
+            // Jacobian unset, and the start of the next step returns it
+            let _ = self._jacobian_updates_at(c, SolverState::StepSuccess, None);
         }
         self.jacobian_update.step();
 

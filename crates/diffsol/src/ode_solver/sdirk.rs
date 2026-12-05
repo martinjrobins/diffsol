@@ -300,6 +300,8 @@ where
     /// Update the Newton matrix as the Jacobian update schedule says for `state`, with `h` the
     /// step size it is for. A refreshed Jacobian is evaluated at `at` (a state and time), or at
     /// the solver's state if `None`. Returns whether the matrix was updated.
+    /// If the factorisation fails, the error is returned and the Jacobian is left unset, so
+    /// that the next stage solve tries it again.
     fn jacobian_updates_at(
         &mut self,
         h: Eqn::T,
@@ -506,9 +508,8 @@ where
 
         self.update_op_step_size(h);
 
-        // reinitialise jacobian updates as if a checkpoint was taken.
-        // if the factorisation fails, the Jacobian is left unset and
-        // the next step returns the error
+        // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
+        // the next step
         let _ = self.jacobian_updates_at(h, SolverState::Checkpoint, None);
     }
 
@@ -517,8 +518,7 @@ where
     }
 
     fn checkpoint(&mut self) -> Self::State {
-        // if the factorisation fails, the Jacobian is left
-        // unset and the next step returns the error
+        // a failure resurfaces in the next step
         let _ = self.jacobian_updates_at(self.rk.state().h, SolverState::Checkpoint, None);
         self.rk.state().clone()
     }
@@ -696,7 +696,9 @@ where
         let result = self.rk.step_accepted(h, new_h, true);
         // update the Jacobian for the next step if due, at the new state, then advance the
         // schedule, so that a Jacobian evaluated here is a step old by the next one
-        self.jacobian_updates_at(new_h, SolverState::StepSuccess, None)?;
+        // the step is accepted, so do not return an error here: a failure leaves the Jacobian
+        // unset, and the first stage solve of the next step returns it
+        let _ = self.jacobian_updates_at(new_h, SolverState::StepSuccess, None);
         self.jacobian_update.step();
         result
     }
@@ -765,17 +767,14 @@ where
         // differentiate with the step's own h, which is put back afterwards
         op.set_h(h);
 
-        let result = 'stages: {
+        // a closure, so we can use `?` within and h is still put back afterwards
+        let result = (|| -> Result<(), DiffsolError> {
             self.rk.vjp_start(step, end, cotangent, p_bar);
             // whether the rhs Jacobian was last evaluated at the end of this step, when an update
             // at the end, after a first failure, would rebuild the same matrix
             let mut rhs_jacobian_at_end = !self.nonlinear_solver.is_jacobian_set();
             if rhs_jacobian_at_end {
-                if let Err(e) =
-                    self.jacobian_updates_at(h, SolverState::Checkpoint, Some((&end.y, end.t)))
-                {
-                    break 'stages Err(e);
-                }
+                self.jacobian_updates_at(h, SolverState::Checkpoint, Some((&end.y, end.t)))?;
             }
             // the schedule's update at the end of a forward step, in reverse: at the start of the
             // step's pull back, update the matrix if due, at the step's end, and advance the
@@ -783,11 +782,7 @@ where
             rhs_jacobian_at_end |= self
                 .jacobian_update
                 .check_rhs_jacobian_update(h, &SolverState::StepSuccess);
-            if let Err(e) =
-                self.jacobian_updates_at(h, SolverState::StepSuccess, Some((&end.y, end.t)))
-            {
-                break 'stages Err(e);
-            }
+            self.jacobian_updates_at(h, SolverState::StepSuccess, Some((&end.y, end.t)))?;
             self.jacobian_update.step();
             // the stages of step(), in reverse
             let start = if self.rk.skip_first_stage() { 1 } else { 0 };
@@ -800,7 +795,7 @@ where
 
                 // Each stage's transposed equation (M - gamma h J_i)^T w = k_bar is solved with
                 // the current Newton matrix as a preconditioner
-                let result = solve_with_jacobian_updates(
+                solve_with_jacobian_updates(
                     self,
                     &[
                         SolverState::FirstConvergenceFail,
@@ -832,15 +827,12 @@ where
                             s.jacobian_updates_at(h, state, Some((&end.y, end.t)))
                         }
                     },
-                );
-                if let Err(e) = result {
-                    break 'stages Err(e);
-                }
+                )?;
                 self.rk.vjp_stage_inputs(i, step, cotangent, p_bar);
             }
             self.rk.vjp_finish(step, cotangent);
             Ok(())
-        };
+        })();
         // the derivative used the replayed step's h: put back the one of the solver's own state,
         // which the forward solve and its Jacobian schedule expect
         self.op.as_ref().unwrap().set_h(self.rk.state().h);

@@ -184,14 +184,9 @@ mod tests {
     );
 
     #[test]
-    fn test_singular_sparse_lu_f64() {
-        crate::linear_solver::tests::test_singular_lu_solve::<FaerSparseMat<f64>, FaerSparseLU<f64>>(
-        );
-    }
-
-    #[test]
-    fn test_singular_sparse_lu_f32() {
-        crate::linear_solver::tests::test_singular_lu_solve::<FaerSparseMat<f32>, FaerSparseLU<f32>>(
-        );
+    fn test_singular_sparse_lu() {
+        use crate::linear_solver::tests::test_singular_lu_solve;
+        test_singular_lu_solve::<FaerSparseMat<f64>, FaerSparseLU<f64>>();
+        test_singular_lu_solve::<FaerSparseMat<f32>, FaerSparseLU<f32>>();
     }
 }

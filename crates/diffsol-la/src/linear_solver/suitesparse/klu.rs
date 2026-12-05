@@ -186,19 +186,30 @@ where
         op: &C,
     ) -> Result<(), LaError> {
         // drop the old factors first, so that after an error a solve does not use them
-        self.klu_numeric = Vec::new();
+        self.klu_numeric.clear();
         let matrix = self.matrix.as_mut().expect("Matrix not set");
         op.matrix_inplace(matrix);
+        // `set_sparsity` stores no symbolic factors if the analysis failed
         let Some(symbolic) = self.klu_symbolic.as_mut() else {
             return Err(linear_solver_error!(KluFailedToAnalyze));
         };
         let col_ptrs = matrix.column_pointers() as *mut KluIndextype;
         let row_indices = matrix.row_indices() as *mut KluIndextype;
-        self.klu_numeric = (0..matrix.nbatches())
-            .map(|batch| {
-                KluNumeric::try_from_raw(symbolic, col_ptrs, row_indices, matrix.values_ptr(batch))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        for batch in 0..matrix.nbatches() {
+            match KluNumeric::try_from_raw(
+                symbolic,
+                col_ptrs,
+                row_indices,
+                matrix.values_ptr(batch),
+            ) {
+                Ok(numeric) => self.klu_numeric.push(numeric),
+                Err(e) => {
+                    // keep no partial factors: a solve would broadcast them over all batches
+                    self.klu_numeric.clear();
+                    return Err(e);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -214,6 +225,8 @@ where
         let ncols = op.ncols();
         let nrows = op.nrows();
         let matrix = C::M::new_from_sparsity(nrows, ncols, op.sparsity(), op.context().clone());
+        // the old factors belong to the old symbolic object, so never use them with the new one
+        self.klu_numeric.clear();
         let mut klu_common = self.klu_common.borrow_mut();
         self.klu_symbolic = KluSymbolic::try_from_matrix(&matrix, klu_common.as_mut()).ok();
         self.matrix = Some(matrix);
