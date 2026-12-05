@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/martinjrobins/diffsol/compare/diffsol-la-v0.3.1...diffsol-la-v0.4.0) - 2026-12-05
+
+### Added
+
+- *(diffsol-la)* [**breaking**] un-deprecate cuda backend and align to cuda-oxide kernels ([#477](https://github.com/martinjrobins/diffsol/pull/477))
+
 ## [0.3.1](https://github.com/martinjrobins/diffsol/compare/diffsol-la-v0.3.0...diffsol-la-v0.3.1) - 2026-11-07
 
 ### Fixed
