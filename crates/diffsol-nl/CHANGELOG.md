@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/martinjrobins/diffsol/compare/diffsol-nl-v0.4.0...diffsol-nl-v0.4.1) - 2026-12-05
+
+### Other
+
+- updated the following local packages: diffsol-la
+
 ## [0.4.0](https://github.com/martinjrobins/diffsol/compare/diffsol-nl-v0.3.0...diffsol-nl-v0.4.0) - 2026-11-07
 
 ### Added
