@@ -712,7 +712,7 @@ where
             if !nonlinear_solver.is_jacobian_set() {
                 // at the state at the start of the step, as a Jacobian update would
                 op.refresh_rhs_jacobian(&self.state.y, self.state.t);
-                nonlinear_solver.reset_jacobian(op, &self.state.y, t);
+                nonlinear_solver.reset_jacobian(op, &self.state.y, t)?;
                 self.statistics
                     .record_linear_solver_setup(SolverState::Checkpoint);
             }
@@ -787,7 +787,7 @@ where
         );
 
         if !nonlinear_solver.is_jacobian_set() {
-            nonlinear_solver.reset_jacobian::<SdirkCallable<AugEqn>>(op, &self.old_state.s, t);
+            nonlinear_solver.reset_jacobian::<SdirkCallable<AugEqn>>(op, &self.old_state.s, t)?;
             self.statistics
                 .record_linear_solver_setup(SolverState::Checkpoint);
         }

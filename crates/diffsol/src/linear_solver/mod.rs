@@ -1,4 +1,4 @@
-use crate::{Matrix, NonLinearOpJacobian};
+use crate::{LaError, Matrix, NonLinearOpJacobian};
 use diffsol_la::LinearSolver as LaLinearSolver;
 use num_traits::Zero;
 
@@ -90,14 +90,17 @@ impl<C: NonLinearOpJacobian> diffsol_la::LinearOp for LinearisedRef<'_, C> {
 /// [`diffsol_la::LinearSolver`] supertrait ([`diffsol_la::LinearSolver::solve`] and
 /// [`diffsol_la::LinearSolver::solve_in_place`]).
 pub trait LinearSolver<M: Matrix>: LaLinearSolver<M> {
-    // sets the point at which the linearisation of the operator is evaluated
-    // the operator is assumed to have the same sparsity as that given to [Self::set_problem]
+    /// Set the point at which the linearisation of the operator is evaluated, and factorise it.
+    ///
+    /// The operator is assumed to have the same sparsity as that given to [Self::set_problem].
+    /// Returns an error if the factorisation fails, for example if the linearisation is
+    /// structurally singular.
     fn set_linearisation<C: NonLinearOpJacobian<V = M::V, T = M::T, M = M, C = M::C>>(
         &mut self,
         op: &C,
         x: &M::V,
         t: M::T,
-    );
+    ) -> Result<(), LaError>;
 
     /// Set the problem to be solved, any previous problem is discarded.
     /// Any internal state of the solver is reset.
@@ -113,8 +116,8 @@ impl<M: Matrix, LS: LaLinearSolver<M>> LinearSolver<M> for LS {
         op: &C,
         x: &M::V,
         t: M::T,
-    ) {
-        LaLinearSolver::set_linearisation(self, &LinearisedRef::at(op, x, t));
+    ) -> Result<(), LaError> {
+        LaLinearSolver::set_linearisation(self, &LinearisedRef::at(op, x, t))
     }
 
     fn set_problem<C: NonLinearOpJacobian<V = M::V, T = M::T, M = M, C = M::C>>(&mut self, op: &C) {
@@ -216,7 +219,7 @@ pub mod tests {
         solver.set_problem(&op);
         let x = C::V::zeros(op.nout(), op.context().clone());
         let t = C::T::zero();
-        LinearSolver::set_linearisation(&mut solver, &op, &x, t);
+        LinearSolver::set_linearisation(&mut solver, &op, &x, t).unwrap();
         for soln in solns {
             let x = solver.solve(&soln.b).unwrap();
             let tol = { &soln.x * scale(rtol) + atol };
