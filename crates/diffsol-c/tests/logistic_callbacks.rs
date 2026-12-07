@@ -11,7 +11,7 @@ use std::sync::Arc;
 use common::{
     all_ode_solvers, assert_close, assert_solution_tail, hybrid_logistic_state,
     hybrid_logistic_state_dr, lane_f64, logistic_integral, logistic_integral_dr, logistic_state,
-    logistic_state_dr, matrix_tensor, vector_tensor, ASSERT_TOL, LOGISTIC_X0,
+    logistic_state_dr, matrix_tensor, test_items, vector_tensor, ASSERT_TOL, LOGISTIC_X0,
 };
 use diffsol_c::ode_c::diffsol_ode_free;
 use diffsol_c::ode_callbacks::for_each_batch;
@@ -23,11 +23,22 @@ use diffsol_c::{
     LinearSolverType, MatrixType, OdeCallbacksDesc, OdeSolverType, OdeWrapper, ScalarType,
 };
 
+#[cfg(not(miri))]
 const ALL_MATRIX_TYPES: [MatrixType; 3] = [
     MatrixType::NalgebraDense,
     MatrixType::FaerDense,
     MatrixType::FaerSparse,
 ];
+
+// TODO: add `MatrixType::FaerSparse` again when dyn-stack has a fix. The sparse LU of faer uses
+// `dyn_stack::MemStack::collect` (dyn-stack 0.13.2), which is UB under Tree Borrows:
+// https://codeberg.org/sarah-quinones/dyn-stack
+#[cfg(miri)]
+const ALL_MATRIX_TYPES: [MatrixType; 2] = [MatrixType::NalgebraDense, MatrixType::FaerDense];
+
+/// The C enum value of the sparse matrix type of [`ALL_MATRIX_TYPES`]: `MatrixType::FaerSparse`,
+/// or `MatrixType::FaerDense` under Miri (see the TODO above).
+const C_SPARSE_MATRIX_TYPE: i32 = if cfg!(miri) { 1 } else { 2 };
 
 /// What the callbacks see through `user_data`.
 struct UserData {
@@ -380,8 +391,8 @@ fn runtime_dispatch_matches_requested_matrix_type() {
 #[test]
 fn dense_solution_matches_logistic_solution_for_every_solver_and_matrix_type() {
     let t_eval = [0.25, 0.5, 1.0];
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 0) {
+        for ode_solver in test_items(&all_ode_solvers(), 0) {
             let ode = make_ode(matrix_type, ode_solver);
             let solution = ode
                 .solve_dense(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
@@ -414,8 +425,8 @@ fn adaptive_solution_matches_logistic_solution() {
 #[test]
 fn forward_sensitivities_match_analytic_derivative() {
     let t_eval = [0.25, 0.5, 1.0];
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 1) {
+        for ode_solver in test_items(&all_ode_solvers(), 1) {
             let ode = make_ode(matrix_type, ode_solver);
             let solution = ode
                 .solve_fwd_sens(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
@@ -440,8 +451,8 @@ fn forward_sensitivities_match_analytic_derivative() {
 fn continuous_adjoint_matches_analytic_gradient() {
     let r = 2.0;
     let final_time = 1.0;
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in [OdeSolverType::Bdf, OdeSolverType::Esdirk34] {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 2) {
+        for ode_solver in test_items(&[OdeSolverType::Bdf, OdeSolverType::Esdirk34], 2) {
             let ode = make_ode(matrix_type, ode_solver);
             let (integral, gradient) = ode
                 .solve_continuous_adjoint(vector_tensor(&[r]).view(), final_time)
@@ -477,7 +488,7 @@ fn split_adjoint_matches_analytic_gradient() {
             2.0 * (logistic_state(LOGISTIC_X0, r, t) - d) * logistic_state_dr(LOGISTIC_X0, r, t)
         })
         .sum();
-    for matrix_type in ALL_MATRIX_TYPES {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 1) {
         let ode = make_ode(matrix_type, OdeSolverType::Bdf);
         let (solution, checkpoint) = ode
             .solve_adjoint_fwd(vector_tensor(&[r]).view(), vector_tensor(&t_eval).view())
@@ -509,7 +520,7 @@ fn root_and_reset_callbacks_drive_hybrid_solve_and_sensitivities() {
     let r = 2.0;
     // spans two resets: the period is ln(81) / r ~ 2.2
     let t_eval = [0.5, 1.5, 2.5, 3.5, 4.75];
-    for matrix_type in ALL_MATRIX_TYPES {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 2) {
         let (ud, _) = new_user_data(0);
         let ode = new_callbacks(
             f64_callbacks::hybrid_desc(ud),
@@ -818,9 +829,9 @@ fn invalid_callbacks_are_rejected_and_user_data_is_freed() {
 
 #[test]
 fn c_api_constructs_solves_and_frees_user_data_once() {
-    // the C enum values of MatrixType::FaerSparse, LinearSolverType::Default and
-    // OdeSolverType::Bdf
-    let (matrix_type, linear_solver, ode_solver) = (2, 0, 0);
+    // the C enum values of MatrixType::FaerSparse (see C_SPARSE_MATRIX_TYPE),
+    // LinearSolverType::Default and OdeSolverType::Bdf
+    let (matrix_type, linear_solver, ode_solver) = (C_SPARSE_MATRIX_TYPE, 0, 0);
 
     let (ud, frees) = new_user_data(0);
     let desc = f64_callbacks::desc(ud);
@@ -896,8 +907,8 @@ fn batch_params() -> Tensor {
 fn batched_dense_solution_matches_each_lane() {
     let t_eval = [0.25, 0.5, 1.0];
     let nbatch = BATCH_RATES.len();
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 2) {
+        for ode_solver in test_items(&all_ode_solvers(), 2) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_batched_ode(matrix_type, ode_solver, nbatch);
             assert_eq!(ode.get_nbatch().unwrap(), nbatch);
@@ -997,8 +1008,8 @@ fn solution_tensors_share_the_solution_and_outlive_it() {
 fn batched_forward_sensitivities_match_each_lane() {
     let t_eval = [0.25, 0.5, 1.0];
     let nbatch = BATCH_RATES.len();
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 3) {
+        for ode_solver in test_items(&all_ode_solvers(), 3) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_batched_ode(matrix_type, ode_solver, nbatch);
             let solution = ode
@@ -1148,8 +1159,8 @@ fn batched_sensitivities_with_two_parameters_match_each_lane() {
         configure(&ode);
         ode
     };
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 4) {
+        for ode_solver in test_items(&all_ode_solvers(), 4) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_ode(matrix_type, ode_solver);
             let solution = ode
@@ -1200,8 +1211,8 @@ fn batched_sensitivities_with_two_parameters_match_each_lane() {
 fn batched_continuous_adjoint_matches_each_lane() {
     let final_time = 1.0;
     let nbatch = BATCH_RATES.len();
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in [OdeSolverType::Bdf, OdeSolverType::Esdirk34] {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 1) {
+        for ode_solver in test_items(&[OdeSolverType::Bdf, OdeSolverType::Esdirk34], 1) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_batched_ode(matrix_type, ode_solver, nbatch);
             let (integral, gradient) = ode
@@ -1233,7 +1244,7 @@ fn batched_split_adjoint_matches_each_lane() {
     let t_eval = [0.25, 0.5, 0.75, 1.0];
     let data = [0.2, 0.3, 0.4, 0.5];
     let nbatch = BATCH_RATES.len();
-    for matrix_type in ALL_MATRIX_TYPES {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 0) {
         let ode = make_batched_ode(matrix_type, OdeSolverType::Bdf, nbatch);
         let (solution, checkpoint) = ode
             .solve_adjoint_fwd(batch_params().view(), vector_tensor(&t_eval).view())
@@ -1273,7 +1284,7 @@ fn batched_split_adjoint_copies_a_one_lane_dgdu_to_each_lane() {
     // the same dgdu for each lane: g_b = sum_i y_b(t_i)
     let t_eval = [0.25, 0.5, 0.75, 1.0];
     let nbatch = BATCH_RATES.len();
-    for matrix_type in ALL_MATRIX_TYPES {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 2) {
         let ode = make_batched_ode(matrix_type, OdeSolverType::Bdf, nbatch);
         let (solution, checkpoint) = ode
             .solve_adjoint_fwd(batch_params().view(), vector_tensor(&t_eval).view())
@@ -1506,8 +1517,8 @@ fn vjp_dgdu(ys: &Tensor) -> Tensor {
 fn vjp_matches_analytic_gradient() {
     let r = 2.0;
     let t_eval = VJP_T_EVAL;
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 5) {
+        for ode_solver in test_items(&all_ode_solvers(), 5) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_ode(matrix_type, ode_solver);
             let (solution, checkpoint) = ode
@@ -1580,8 +1591,8 @@ fn vjp_backward_uses_the_forward_method() {
 #[test]
 fn batched_vjp_matches_each_lane() {
     let nbatch = BATCH_RATES.len();
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 6) {
+        for ode_solver in test_items(&all_ode_solvers(), 6) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_batched_ode(matrix_type, ode_solver, nbatch);
             let (solution, checkpoint) = ode
@@ -1618,8 +1629,8 @@ fn multi_direction_vjp_matches_each_direction() {
             .map(|&t| logistic_state_dr(LOGISTIC_X0, r, t))
             .sum()
     };
-    for matrix_type in ALL_MATRIX_TYPES {
-        for ode_solver in all_ode_solvers() {
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 7) {
+        for ode_solver in test_items(&all_ode_solvers(), 7) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_batched_ode(matrix_type, ode_solver, nbatch);
             let (solution, checkpoint) = ode

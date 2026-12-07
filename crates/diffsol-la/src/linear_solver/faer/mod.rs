@@ -54,6 +54,10 @@ mod tests {
             ctx.par = par;
             faer::disable_global_parallelism();
             exercise::<FaerMat<f64>, super::lu::LU<f64>>(ctx);
+            // TODO: run under Miri again when dyn-stack has a fix. The sparse LU of faer uses
+            // `dyn_stack::MemStack::collect` (dyn-stack 0.13.2), which is UB under Tree Borrows:
+            // https://codeberg.org/sarah-quinones/dyn-stack
+            #[cfg(not(miri))]
             exercise::<FaerSparseMat<f64>, super::sparse_lu::FaerSparseLU<f64>>(ctx);
             exercise_dense(ctx);
             faer::set_global_parallelism(Par::Seq);

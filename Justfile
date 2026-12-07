@@ -164,3 +164,34 @@ cuda-compare-bench *ARGS:
         -p diffsol --features cuda,cuda-oxide --bench lin_alg_ops
     "$(ls -t target/debug/build/diffsol/*/out/lin_alg_ops-* | grep -v '\.d$' | head -1)" \
         --bench {{ARGS}}
+
+# Check diffsol-la and diffsol-c for undefined behaviour with Miri, on x86_64 Linux (Miri
+# can run this target on any host). Needs `rustup +nightly component add miri`.
+#
+# `miri` runs the reduced tests of the scheduled Miri CI job (.github/workflows/miri.yml).
+# `miri-full` runs all the tests with all their combinations: this takes many hours.
+# Extra ARGS go to the test binaries, for example a test name filter.
+#
+# Miri cannot run foreign or JIT code, so diffsol-c uses `external-dynamic` with no diffsl
+# backend. Use `cargo +nightly miri nextest run` (with cargo-nextest installed) in place of
+# `cargo +nightly miri test` to run the tests in parallel processes.
+#
+# As in CI, Miri uses Tree Borrows and strict provenance, unless MIRIFLAGS is set.
+# As in CI, the faer sparse LU tests are skipped: dyn-stack 0.13.2 has UB under Tree Borrows
+# (TODO: remove the skip when dyn-stack has a fix).
+# `miri-threads` runs the thread tests of diffsol-c with 64 thread schedules.
+miri_target := "x86_64-unknown-linux-gnu"
+miri_flags := env("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-tree-borrows")
+miri_c_features := "--no-default-features --features external-dynamic"
+
+miri *ARGS:
+    MIRIFLAGS="{{miri_flags}}" cargo +nightly miri test --target {{miri_target}} --no-fail-fast -p diffsol-la -- --skip linear_solver::faer::sparse_lu:: {{ARGS}}
+    MIRIFLAGS="{{miri_flags}}" cargo +nightly miri test --target {{miri_target}} --no-fail-fast -p diffsol-c {{miri_c_features}} -- {{ARGS}}
+
+miri-full *ARGS:
+    DIFFSOL_MIRI_FULL=1 {{just_executable()}} miri {{ARGS}}
+
+miri-threads *ARGS:
+    MIRIFLAGS="{{miri_flags}} -Zmiri-many-seeds=0..64" \
+        cargo +nightly miri test --target {{miri_target}} -p diffsol-c {{miri_c_features}} \
+        --lib -- tensor::tests::tensors_move_to_other_threads tensor::tests::threads_ {{ARGS}}
