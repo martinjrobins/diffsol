@@ -152,6 +152,10 @@ pub struct OdeSolverOptions<T: Scalar> {
     ///
     /// Must be greater than or equal to `Scalar::EPSILON` so that each step advances `t`.
     pub min_timestep: T,
+    /// Maximum adaptive step size (absolute value, default: infinity, meaning no limit).
+    ///
+    /// Must be positive. It does not constrain fixed steps or stop-time adjustments.
+    pub max_timestep: T,
     /// Upper bound on step-size growth `h_new/h_old` (default: solver-specific when `None`).
     pub max_timestep_growth: Option<T>,
     /// Lower bound for step-size growth dead-zone (default: solver-specific when `None`).
@@ -196,6 +200,7 @@ impl<T: Scalar> Default for OdeSolverOptions<T> {
             derivative_solve_tolerance: T::from_f64(0.2).unwrap(),
             derivative_solve_max_iter: 10,
             min_timestep: T::EPSILON,
+            max_timestep: T::INFINITY,
             max_timestep_growth: None,
             min_timestep_growth: None,
             max_timestep_shrink: None,
@@ -788,6 +793,7 @@ where
             // the heuristic works on the main state and the main tolerances, so it is the main
             // equations that are evaluated (the augmented rhs writes one channel per batch lane)
             .set_step_size(h, atol, rtol, &self.eqn, 1);
+        state.as_mut().cap_initial_step_size(&self.ode_options)?;
 
         Ok(state)
     }
@@ -1049,6 +1055,7 @@ where
             .as_mut()
             // see the comment in `bdf_state_adjoint`
             .set_step_size(h, atol, rtol, &self.eqn, tableau.order());
+        state.as_mut().cap_initial_step_size(&self.ode_options)?;
         Ok(state)
     }
 
@@ -1209,6 +1216,7 @@ where
             .as_mut()
             // see the comment in `bdf_state_adjoint`
             .set_step_size(h, atol, rtol, &self.eqn, tableau.order());
+        state.as_mut().cap_initial_step_size(&self.ode_options)?;
         Ok(state)
     }
 
@@ -1370,7 +1378,7 @@ mod tests {
     use super::OdeSolverOptions;
 
     #[test]
-    fn min_timestep_default_is_scalar_epsilon() {
+    fn timestep_defaults() {
         assert_eq!(
             OdeSolverOptions::<f64>::default().min_timestep,
             f64::EPSILON
@@ -1378,6 +1386,14 @@ mod tests {
         assert_eq!(
             OdeSolverOptions::<f32>::default().min_timestep,
             f32::EPSILON
+        );
+        assert_eq!(
+            OdeSolverOptions::<f64>::default().max_timestep,
+            f64::INFINITY
+        );
+        assert_eq!(
+            OdeSolverOptions::<f32>::default().max_timestep,
+            f32::INFINITY
         );
     }
 }
