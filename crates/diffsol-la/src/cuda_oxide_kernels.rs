@@ -4,7 +4,7 @@
 #![allow(clippy::too_many_arguments)]
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU64};
 use cuda_device::{cuda_module, kernel, launch_bounds, launch_contract, thread, warp};
-use cuda_device::{DisjointSlice, Runtime2DIndex, SharedArray};
+use cuda_device::{DisjointSlice, Runtime2DIndex, SharedArray, SpaceLayout};
 
 use crate::matrix::MAX_SMALL_COLS;
 use crate::ScalarCuda;
@@ -49,6 +49,50 @@ fn split(i: usize, nstates: u32) -> (usize, usize) {
 fn broadcast_src(b: usize, src_stride: u32, src_nbatch: u32, nbatch: u32, elem: usize) -> usize {
     let src_b = b * src_nbatch as usize / nbatch as usize;
     src_b * src_stride as usize + elem
+}
+
+/// Element `i` of `s`: [`DisjointSlice::get_unchecked_mut`] without its `debug_assert!`, whose
+/// formatting fails PTX verification at the pinned cuda-oxide rev.
+///
+/// TODO: cuda-oxide #1738 (NVBug 7038282) probably fixes this; when the cuda-oxide pin is
+/// bumped, try `get_unchecked_mut` and delete this helper.
+///
+/// # Safety
+///
+/// `i < s.len()`, and no other thread reads or writes element `i` while the reference lives.
+#[inline(always)]
+unsafe fn elem_mut<'a, T, S: SpaceLayout>(s: &'a mut DisjointSlice<T, S>, i: usize) -> &'a mut T {
+    // SAFETY: `i < s.len()`, by the caller's contract.
+    let p = unsafe { s.as_mut_ptr().add(i) };
+    // SAFETY: element `i` is in bounds and this thread's alone, by the caller's contract.
+    unsafe { &mut *p }
+}
+
+/// Element `i` of the shared array at `p`.
+///
+/// # Safety
+///
+/// `i` is below the array's length, and no thread writes element `i` during the read.
+#[inline(always)]
+unsafe fn elem<T: Copy>(p: *const T, i: usize) -> T {
+    // SAFETY: `i` is in the array, by the caller's contract.
+    let q = unsafe { p.add(i) };
+    // SAFETY: no concurrent write, by the caller's contract.
+    unsafe { *q }
+}
+
+/// Writes `v` to element `i` of the shared array at `p`.
+///
+/// # Safety
+///
+/// `i` is below the array's length, and no other thread reads or writes element `i` during the
+/// write.
+#[inline(always)]
+unsafe fn set_elem<T>(p: *mut T, i: usize, v: T) {
+    // SAFETY: `i` is in the array, by the caller's contract.
+    let q = unsafe { p.add(i) };
+    // SAFETY: no concurrent access, by the caller's contract.
+    unsafe { *q = v };
 }
 
 /// Stride between the elements one thread visits in a grid-stride loop.
@@ -202,9 +246,8 @@ pub mod kernels {
         let di = b * stride as usize;
         if di < lhs.len() {
             // SAFETY: `di < lhs.len()`, checked above.
-            let p = unsafe { lhs.as_mut_ptr().add(di) };
-            // SAFETY: each lane writes its own slot.
-            unsafe { *p = value };
+            // Each lane writes its own slot.
+            unsafe { *elem_mut(&mut lhs, di) = value };
         }
     }
 
@@ -433,9 +476,8 @@ pub mod kernels {
         let li = b * lhs_stride as usize + elem;
         if li < lhs.len() {
             // SAFETY: `li < lhs.len()`, checked above.
-            let p = unsafe { lhs.as_mut_ptr().add(li) };
-            // SAFETY: see the section comment above.
-            unsafe { *p = value };
+            // See the section comment above.
+            unsafe { *elem_mut(&mut lhs, li) = value };
         }
     }
 
@@ -463,9 +505,8 @@ pub mod kernels {
         let li = b * lhs_stride as usize + elem;
         if li < lhs.len() {
             // SAFETY: `li < lhs.len()`, checked above.
-            let p = unsafe { lhs.as_mut_ptr().add(li) };
-            // SAFETY: see the section comment above.
-            unsafe { *p += value };
+            // See the section comment above.
+            unsafe { *elem_mut(&mut lhs, li) += value };
         }
     }
 
@@ -493,9 +534,8 @@ pub mod kernels {
         let li = b * lhs_stride as usize + elem;
         if li < lhs.len() {
             // SAFETY: `li < lhs.len()`, checked above.
-            let p = unsafe { lhs.as_mut_ptr().add(li) };
-            // SAFETY: see the section comment above.
-            unsafe { *p -= value };
+            // See the section comment above.
+            unsafe { *elem_mut(&mut lhs, li) -= value };
         }
     }
 
@@ -523,9 +563,8 @@ pub mod kernels {
         let li = b * lhs_stride as usize + elem;
         if li < lhs.len() {
             // SAFETY: `li < lhs.len()`, checked above.
-            let p = unsafe { lhs.as_mut_ptr().add(li) };
-            // SAFETY: see the section comment above.
-            unsafe { *p *= scalar };
+            // See the section comment above.
+            unsafe { *elem_mut(&mut lhs, li) *= scalar };
         }
     }
 
@@ -555,11 +594,9 @@ pub mod kernels {
         let yi = b * y_stride as usize + elem;
         if yi < y.len() {
             // SAFETY: `yi < y.len()`, checked above.
-            let p = unsafe { y.as_mut_ptr().add(yi) };
-            // SAFETY: see the section comment above.
-            let yv = unsafe { *p };
-            // SAFETY: see the section comment above.
-            unsafe { *p = alpha * xv + beta * yv };
+            // See the section comment above.
+            let p = unsafe { elem_mut(&mut y, yi) };
+            *p = alpha * xv + beta * *p;
         }
     }
 
@@ -598,10 +635,9 @@ pub mod kernels {
         let di = b * dest_stride as usize + j;
         if di < dest.len() {
             // SAFETY: `di < dest.len()`, checked above.
-            let p = unsafe { dest.as_mut_ptr().add(di) };
-            // SAFETY: bounds checked above; distinct threads hold distinct
+            // Bounds checked above; distinct threads hold distinct
             // `(b, j)` and `j < nindices <= dest_stride`, so `di` is distinct.
-            unsafe { *p = value };
+            unsafe { *elem_mut(&mut dest, di) = value };
         }
     }
 
@@ -629,9 +665,8 @@ pub mod kernels {
         let di = b * dest_stride as usize + indices[j] as usize;
         if di < dest.len() {
             // SAFETY: `di < dest.len()`, checked above.
-            let p = unsafe { dest.as_mut_ptr().add(di) };
-            // SAFETY: see the section comment above.
-            unsafe { *p = value };
+            // See the section comment above.
+            unsafe { *elem_mut(&mut dest, di) = value };
         }
     }
 
@@ -660,9 +695,8 @@ pub mod kernels {
         let di = b * dest_stride as usize + index;
         if di < dest.len() {
             // SAFETY: `di < dest.len()`, checked above.
-            let p = unsafe { dest.as_mut_ptr().add(di) };
-            // SAFETY: see the section comment above.
-            unsafe { *p = value };
+            // See the section comment above.
+            unsafe { *elem_mut(&mut dest, di) = value };
         }
     }
 
@@ -686,10 +720,9 @@ pub mod kernels {
         let di = b * dest_stride as usize + indices[j] as usize;
         if di < dest.len() {
             // SAFETY: `di < dest.len()`, checked above.
-            let p = unsafe { dest.as_mut_ptr().add(di) };
-            // SAFETY: see the section comment above. Repeated indices would
+            // See the section comment above. Repeated indices would
             // have two threads write the same slot, but with the same `value`.
-            unsafe { *p = value };
+            unsafe { *elem_mut(&mut dest, di) = value };
         }
     }
 
@@ -1004,12 +1037,10 @@ pub mod kernels {
         }
 
         let tid = thread::threadIdx_x() as usize;
-        // Each thread writes only its own slot, and the barrier below separates these writes
-        // from any other thread's reads.
-        // SAFETY: `tid < BLOCK_SIZE`, the length of the shared array.
-        let mine = unsafe { svals.add(tid) };
+        // Each thread writes only its own slot (`tid < BLOCK_SIZE`), and the barrier below
+        // separates these writes from any other thread's reads.
         // SAFETY: see above.
-        unsafe { *mine = local_max };
+        unsafe { set_elem(svals, tid, local_max) };
         // SAFETY: see above.
         unsafe { SIDXS[tid] = local_idx };
         // SAFETY: see above.
@@ -1025,15 +1056,11 @@ pub mod kernels {
                 // `tid` and at `tid + s` (`< BLOCK_SIZE`) which no other active thread owns.
                 // The barrier below closes the round before the next one reads.
                 // SAFETY: see above.
-                let other = unsafe { svals.add(tid + s) };
+                let other = unsafe { elem(svals, tid + s) };
                 // SAFETY: see above.
-                let other = unsafe { *other };
-                // SAFETY: see above.
-                let mine = unsafe { svals.add(tid) };
-                // SAFETY: see above.
-                if unsafe { *mine } < other {
+                if unsafe { elem(svals, tid) } < other {
                     // SAFETY: see above.
-                    unsafe { *mine = other };
+                    unsafe { set_elem(svals, tid, other) };
                     // SAFETY: see above.
                     let other_idx = unsafe { SIDXS[tid + s] };
                     // SAFETY: see above.
@@ -1061,17 +1088,11 @@ pub mod kernels {
             // grid write the same element. Bounds hold because the host sizes all three arrays
             // as `nbatch * gridDim.x`.
             // SAFETY: see above.
-            let p = unsafe { max_vals.as_mut_ptr().add(slot) };
+            unsafe { *elem_mut(&mut max_vals, slot) = val };
             // SAFETY: see above.
-            unsafe { *p = val };
+            unsafe { *elem_mut(&mut max_idxs, slot) = idx };
             // SAFETY: see above.
-            let p = unsafe { max_idxs.as_mut_ptr().add(slot) };
-            // SAFETY: see above.
-            unsafe { *p = idx };
-            // SAFETY: see above.
-            let p = unsafe { flags.as_mut_ptr().add(slot) };
-            // SAFETY: see above.
-            unsafe { *p = flag };
+            unsafe { *elem_mut(&mut flags, slot) = flag };
         }
     }
 
@@ -1133,11 +1154,10 @@ pub mod kernels {
         let mi = b * mat_stride as usize + row * nrows as usize + row;
         if mi < mat.len() {
             // SAFETY: `mi < mat.len()`, checked above.
-            let p = unsafe { mat.as_mut_ptr().add(mi) };
-            // SAFETY: in bounds by the check above. The destination is a
+            // In bounds by the check above. The destination is a
             // diagonal element, one per thread's own `(b, row)`, so no two
             // threads write the same slot.
-            unsafe { *p = value };
+            unsafe { *elem_mut(&mut mat, mi) = value };
         }
     }
 
@@ -1166,10 +1186,9 @@ pub mod kernels {
         let di = b * dest_stride as usize + dst_indices[j] as usize;
         if di < dest.len() {
             // SAFETY: `di < dest.len()`, checked above.
-            let p = unsafe { dest.as_mut_ptr().add(di) };
-            // SAFETY: in bounds by the check above, and distinct per thread for
+            // In bounds by the check above, and distinct per thread for
             // distinct `dst_indices` -- see `vec_scatter`.
-            unsafe { *p = value };
+            unsafe { *elem_mut(&mut dest, di) = value };
         }
     }
 
@@ -1290,14 +1309,11 @@ pub mod kernels {
             return;
         }
         let yv = y[broadcast_src(b, y_stride, y_nbatch, nbatch, row)];
-        let ptr = mat.as_mut_ptr();
         for k in 0..nc {
-            // SAFETY: `base + k * nrows < mat.len()` for `k < nc`, checked above.
-            let p = unsafe { ptr.add(base + k * stride) };
-            // SAFETY: `base` is unique to this thread's `(b, row)`, so the entries this thread
-            // updates are its own.
+            // SAFETY: `base + k * nrows < mat.len()` for `k < nc`, checked above, and `base` is
+            // unique to this thread's `(b, row)`, so the entries this thread updates are its own.
             // `(alpha * w[k]) * y`, the order the host backends round in
-            unsafe { *p += alpha * w[k] * yv };
+            unsafe { *elem_mut(&mut mat, base + k * stride) += alpha * w[k] * yv };
         }
     }
 
@@ -1336,13 +1352,10 @@ pub mod kernels {
         // Every access below is at `base + l * nrows` for `l < ncols`, in bounds by the check
         // above, and `base` is unique to this thread's `(b, row)`, so the columns this thread
         // reads and writes are its own.
-        let ptr = mat.as_mut_ptr();
         let mut old = [T::zero(); MAX_SMALL_COLS];
         for l in 0..ncols {
             // SAFETY: see above.
-            let p = unsafe { ptr.add(base + l * stride) };
-            // SAFETY: see above.
-            old[l] = unsafe { *p };
+            old[l] = unsafe { *elem_mut(&mut mat, base + l * stride) };
         }
         for j in 0..ncols {
             let mut acc = T::zero();
@@ -1350,9 +1363,7 @@ pub mod kernels {
                 acc += old[l] * rhs[j * ncols + l];
             }
             // SAFETY: see above.
-            let p = unsafe { ptr.add(base + j * stride) };
-            // SAFETY: see above.
-            unsafe { *p = acc };
+            unsafe { *elem_mut(&mut mat, base + j * stride) = acc };
         }
     }
 
@@ -1393,23 +1404,16 @@ pub mod kernels {
         }
         // Every access below is at `base + i * nrows` for `i <= order + 2`, in bounds by the
         // check above, with `base` unique to this thread's `(b, elem)`.
-        let ptr = diff.as_mut_ptr();
         // SAFETY: see above.
-        let p = unsafe { ptr.add(base + (order + 1) * stride) };
+        let mut carry = dv - unsafe { *elem_mut(&mut diff, base + (order + 1) * stride) };
         // SAFETY: see above.
-        let mut carry = dv - unsafe { *p };
-        // SAFETY: see above.
-        let p = unsafe { ptr.add(base + (order + 2) * stride) };
-        // SAFETY: see above.
-        unsafe { *p = carry };
+        unsafe { *elem_mut(&mut diff, base + (order + 2) * stride) = carry };
         let mut i = order + 1;
         loop {
             // SAFETY: see above.
-            let p = unsafe { ptr.add(base + i * stride) };
-            // SAFETY: see above.
-            carry += unsafe { *p };
-            // SAFETY: see above.
-            unsafe { *p = carry };
+            let p = unsafe { elem_mut(&mut diff, base + i * stride) };
+            carry += *p;
+            *p = carry;
             if i == 0 {
                 break;
             }
@@ -1459,11 +1463,9 @@ pub mod kernels {
         let smax: *mut T = shared_as(unsafe { SharedArray::as_raw_mut_ptr(&raw mut SMAX) });
 
         let tid = thread::threadIdx_x() as usize;
-        // SAFETY: `tid < BLOCK_SIZE`, the length of the shared array.
-        let mine = unsafe { smax.add(tid) };
-        // SAFETY: each thread writes only its own slot, and the barrier below
-        // separates it from any other thread's read.
-        unsafe { *mine = value };
+        // SAFETY: `tid < BLOCK_SIZE`, the length of the shared array; each thread writes only
+        // its own slot, and the barrier below separates it from any other thread's read.
+        unsafe { set_elem(smax, tid, value) };
         thread::sync_threads();
 
         let mut s = BLOCK_SIZE as usize / 2;
@@ -1472,13 +1474,11 @@ pub mod kernels {
                 // One owner per slot per round -- `tid` and `tid + s` (`< BLOCK_SIZE`),
                 // which no other active thread holds -- and barriers between rounds.
                 // SAFETY: see above.
-                let other = unsafe { smax.add(tid + s) };
+                let other = unsafe { elem(smax, tid + s) };
                 // SAFETY: see above.
-                let other = unsafe { *other };
-                // SAFETY: see above.
-                if other.is_nan() || unsafe { *mine } < other {
+                if other.is_nan() || unsafe { elem(smax, tid) } < other {
                     // SAFETY: see above.
-                    unsafe { *mine = other };
+                    unsafe { set_elem(smax, tid, other) };
                 }
             }
             thread::sync_threads();
@@ -1514,12 +1514,11 @@ pub mod kernels {
                 atomic_max_into(out, total);
             } else {
                 // SAFETY: `slot < partials.len()`, see below.
-                let p = unsafe { partials.as_mut_ptr().add(slot) };
-                // SAFETY: one slot per (lane, slice), thread 0 only, so no two
+                // One slot per (lane, slice), thread 0 only, so no two
                 // threads in the grid write the same element; `slot` is below
                 // `blocks_per_lane * nbatch`, which the launch contract checks
                 // `partials.len()` covers.
-                unsafe { *p = total };
+                unsafe { *elem_mut(partials, slot) = total };
             }
         }
     }
@@ -1542,21 +1541,18 @@ pub mod kernels {
         let sdata: *mut T = shared_as(unsafe { SharedArray::as_raw_mut_ptr(&raw mut SDATA) });
 
         let tid = thread::threadIdx_x() as usize;
-        // SAFETY: `tid < BLOCK_SIZE`, the length of the shared array.
-        let mine = unsafe { sdata.add(tid) };
-        // SAFETY: each thread writes only its own slot, and the barrier below
-        // separates it from the segment reads.
-        unsafe { *mine = term };
+        // SAFETY: `tid < BLOCK_SIZE`, the length of the shared array; each thread writes only
+        // its own slot, and the barrier below separates it from the segment reads.
+        unsafe { set_elem(sdata, tid, term) };
         thread::sync_threads();
 
         let mut sum = T::zero();
         if tid < cols && first + tid < nbatch as usize {
             let base = tid * nstates;
             for j in 0..nstates {
-                // SAFETY: `base + j < cols * nstates <= BLOCK_SIZE`.
-                let p = unsafe { sdata.add(base + j) };
-                // SAFETY: shared memory is read-only after the barrier.
-                sum += unsafe { *p };
+                // SAFETY: `base + j < cols * nstates <= BLOCK_SIZE`, and shared memory is
+                // read-only after the barrier.
+                sum += unsafe { elem(sdata, base + j) };
             }
         }
         sum
@@ -1579,11 +1575,9 @@ pub mod kernels {
 
         let warp_total = local.warp_reduce_sum();
         if lane == 0 {
-            // SAFETY: `w < WARPS_PER_BLOCK`, the length of the shared array.
-            let p = unsafe { swarp.add(w) };
-            // SAFETY: one slot per warp, written by its lane 0 only, and the
-            // barrier below separates it from warp 0's read.
-            unsafe { *p = warp_total };
+            // SAFETY: `w < WARPS_PER_BLOCK`, the length of the shared array; one slot per warp,
+            // written by its lane 0 only, and the barrier below separates it from warp 0's read.
+            unsafe { set_elem(swarp, w, warp_total) };
         }
         thread::sync_threads();
 
@@ -1592,10 +1586,8 @@ pub mod kernels {
             // The 32 - `WARPS_PER_BLOCK` lanes with no slot still join the shuffle, with the
             // identity.
             let slot = if lane < WARPS_PER_BLOCK {
-                // SAFETY: `lane` is in bounds under the guard.
-                let p = unsafe { swarp.add(lane) };
-                // SAFETY: read-only after the barrier.
-                unsafe { *p }
+                // SAFETY: `lane` is in bounds under the guard, and read-only after the barrier.
+                unsafe { elem(swarp, lane) }
             } else {
                 T::zero()
             };
@@ -1780,10 +1772,9 @@ pub mod kernels {
             let total = warp_reduce(acc, g);
             if lane == 0 && i < dest.len() {
                 // SAFETY: `i < dest.len()`, checked above.
-                let p = unsafe { dest.as_mut_ptr().add(i) };
-                // SAFETY: bounds checked. The slot is owned by this warp, and only its lane 0
+                // Bounds checked. The slot is owned by this warp, and only its lane 0
                 // writes, so no `get_mut` witness can express it.
-                unsafe { *p = total };
+                unsafe { *elem_mut(&mut dest, i) = total };
             }
             i += warps;
         }
@@ -1825,10 +1816,9 @@ pub mod kernels {
             let total = warp_reduce(acc, g);
             if lane == 0 && b < dest.len() {
                 // SAFETY: `b < dest.len()`, checked above.
-                let p = unsafe { dest.as_mut_ptr().add(b) };
-                // SAFETY: bounds checked. The slot is owned by this warp, and only its lane 0
+                // Bounds checked. The slot is owned by this warp, and only its lane 0
                 // writes it.
-                unsafe { *p = total };
+                unsafe { *elem_mut(&mut dest, b) = total };
             }
             b += warps;
         }
