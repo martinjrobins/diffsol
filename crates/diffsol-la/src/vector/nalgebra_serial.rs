@@ -723,7 +723,11 @@ impl<T: NalgebraScalar> Vector for NalgebraVec<T> {
         // (see lin_alg_ops component_mul_assign/nalgebra)
         if self.context.nbatch() == 1 {
             for i in 0..self.data.nrows() {
+                // SAFETY: `i < nrows` by the loop bound, and column 0 exists because
+                // `nbatch == 1` means there is one column
                 let lhs = unsafe { self.data.get_unchecked_mut((i, 0)) };
+                // SAFETY: the rows of `o` match (asserted above), and `o` has at least one
+                // column because it is broadcastable into `self`
                 let rhs = unsafe { *o.data.get_unchecked((i, 0)) };
                 *lhs *= rhs;
             }

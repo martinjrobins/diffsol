@@ -97,6 +97,7 @@ impl<T: FaerScalar> FaerVec<T> {
         for b in 0..self.data.ncols() {
             let column = self.data.rb().col(b);
             for i in 0..column.nrows() {
+                // SAFETY: `i < column.nrows()` by the loop bound
                 if unsafe { *column.get_unchecked(i) }.is_nan() {
                     eprintln!("{}: NaN at index {} of batch {}", label, i, b);
                     return true;

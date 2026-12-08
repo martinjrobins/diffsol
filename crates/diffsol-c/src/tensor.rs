@@ -591,10 +591,11 @@ impl RawLayout {
         if len == 0 {
             return &[];
         }
-        // SAFETY: the index is in range, and the layout rules make the `len` values of the column
-        // adjacent and aligned. The caller guarantees that they are valid values of type `T`
-        // during `'a`
-        unsafe { std::slice::from_raw_parts(self.ptr.add(offset) as *const T, len) }
+        // SAFETY: the caller guarantees the index is in range, so `offset` is in the data
+        let start = unsafe { self.ptr.add(offset) } as *const T;
+        // SAFETY: the layout rules make the `len` values of the column adjacent and aligned. The
+        // caller guarantees that they are valid values of type `T` during `'a`
+        unsafe { std::slice::from_raw_parts(start, len) }
     }
     /// The column `[:, index...]`, one slice of `shape[0]` values.
     ///

@@ -69,6 +69,8 @@ struct KluSymbolic {
 impl KluSymbolic {
     fn try_from_matrix(mat: &impl MatrixKLU, common: *mut klu_common) -> Result<Self, LaError> {
         let n = mat.nrows() as i64;
+        // SAFETY: the column pointers and row indices are the CSC arrays of `mat`, which has `n`
+        // columns. KLU only reads them during the call, and `common` is a valid `klu_common`
         let inner = unsafe {
             klu_analyze(
                 n,
@@ -86,6 +88,7 @@ impl KluSymbolic {
 
 impl Drop for KluSymbolic {
     fn drop(&mut self) {
+        // SAFETY: `inner` came from `klu_analyze` with `common`, and is freed only here
         unsafe {
             klu_free_symbolic(&mut self.inner, self.common);
         }
@@ -104,6 +107,8 @@ impl KluNumeric {
         row_indices: *mut KluIndextype,
         values: *mut f64,
     ) -> Result<Self, LaError> {
+        // SAFETY: the caller gives the CSC arrays of the matrix that `symbolic` analyzed. KLU only
+        // reads them during the call, and `symbolic.common` is a valid `klu_common`
         let inner = unsafe {
             klu_factor(
                 col_ptrs,
@@ -125,6 +130,7 @@ impl KluNumeric {
 
 impl Drop for KluNumeric {
     fn drop(&mut self) {
+        // SAFETY: `inner` came from `klu_factor` with `common`, and is freed only here
         unsafe {
             klu_free_numeric(&mut self.inner, self.common);
         }
@@ -139,6 +145,7 @@ struct KluCommon {
 impl Default for KluCommon {
     fn default() -> Self {
         let mut inner = klu_common::default();
+        // SAFETY: `inner` is a valid, writable `klu_common`
         unsafe { klu_defaults(&mut inner) };
         Self { inner }
     }
@@ -233,6 +240,9 @@ where
         x.context().assert_broadcastable_into(nlu, "klu_solve");
         let solve = if transpose { klu_tsolve } else { klu_solve };
         for batch in 0..x_nbatch {
+            // SAFETY: the symbolic and numeric objects are valid factorizations of the `n` by `n`
+            // matrix, and `x.values_mut_ptr(batch)` points to the `n` values of lane `batch` of
+            // `x`, which is mutably borrowed during the call
             unsafe {
                 solve(
                     klu_symbolic.inner,

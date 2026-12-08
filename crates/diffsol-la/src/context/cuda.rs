@@ -355,14 +355,18 @@ impl CudaContext {
             .context()
             .bind_to_thread()
             .expect("Failed to bind CUDA context");
-        result::launch_kernel(
-            f.cu_function(),
-            grid,
-            (CUDA_BLOCK_SIZE, 1, 1),
-            0,
-            self.stream.cu_stream(),
-            params,
-        )
+        // SAFETY: `f` is a kernel of this context, which is bound to this thread, and the
+        // caller guarantees that `params` matches the kernel parameters.
+        unsafe {
+            result::launch_kernel(
+                f.cu_function(),
+                grid,
+                (CUDA_BLOCK_SIZE, 1, 1),
+                0,
+                self.stream.cu_stream(),
+                params,
+            )
+        }
         .expect("Failed to launch kernel");
     }
 }
