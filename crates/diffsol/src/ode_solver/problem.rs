@@ -43,8 +43,10 @@ impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
 }
 
 impl<T: Scalar> InitialConditionSolverOptions<T> {
-    /// The backtracking line search for the initial condition solve, set from these options.
-    pub(crate) fn line_search<V: Vector<T = T>>(&self) -> BacktrackingLineSearch<V> {
+    /// Make a [BacktrackingLineSearch] from these options.
+    ///
+    /// The initial condition solver uses this line search.
+    pub fn line_search<V: Vector<T = T>>(&self) -> BacktrackingLineSearch<V> {
         let mut ls = BacktrackingLineSearch::default();
         ls.c = self.armijo_constant;
         ls.max_iter = self.max_linesearch_iterations;
