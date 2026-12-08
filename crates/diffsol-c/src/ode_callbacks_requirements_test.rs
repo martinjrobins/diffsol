@@ -384,6 +384,11 @@ const OPERATIONS: [Operation; 5] = [
 
 #[test]
 fn requirement_table_matches_the_callbacks_each_solve_calls() {
+    // Compile with `DIFFSOL_MIRI_FULL=1` to run this test under Miri.
+    if cfg!(miri) && option_env!("DIFFSOL_MIRI_FULL").is_none() {
+        eprintln!("skipped under Miri: set DIFFSOL_MIRI_FULL=1 to run it");
+        return;
+    }
     let models = [
         ("plain", model(false, false, false)),
         ("out", model(true, false, false)),

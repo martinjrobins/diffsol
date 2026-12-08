@@ -1,0 +1,69 @@
+# Check diffsol-la and diffsol-c for undefined behaviour with Miri.
+#
+# Miri is very slow, so this job runs on a schedule and not on each pull request. 
+# A reduced set of tests are run here (see `MIRI_REDUCED` in
+# crates/diffsol-c/tests/common/mod.rs). To run the full tests locally, see `just miri-full`.
+#
+# All the jobs use the Tree Borrows aliasing model, not the default Stacked Borrows, 
+# and strict provenance. Two sets of tests are run:
+# - tests: the (reduced) test suite of the crate.
+# - threads: the tests that use tensors from more than one thread, run with `-Zmiri-many-seeds`
+#   If it fails, Miri prints the seed: run again locally with `-Zmiri-seed=<seed>`.
+name: Miri
+
+on:
+  schedule:
+    # each Sunday at 02:00 UTC
+    - cron: "0 2 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+
+jobs:
+  miri:
+    name: Miri - ${{ matrix.crate }} - ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: diffsol-la
+            check: tests
+            features: ""
+            # TODO: remove when dyn-stack has a fix. The sparse LU of faer uses
+            # `dyn_stack::MemStack::collect` (dyn-stack 0.13.2), which is UB under Tree Borrows:
+            # https://codeberg.org/sarah-quinones/dyn-stack
+            filter: "-E 'not test(/^linear_solver::faer::sparse_lu::/)'"
+          - crate: diffsol-c
+            check: tests
+            features: "--no-default-features --features external-dynamic"
+          - crate: diffsol-c
+            check: threads
+            features: "--no-default-features --features external-dynamic"
+            miriflags: "-Zmiri-many-seeds=0..64"
+            filter: "-E 'test(/^tensor::tests::(tensors_move_to_other_threads|threads_)/)'"
+    env:
+      MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-tree-borrows ${{ matrix.miriflags }}"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly with Miri
+        run: |
+          rustup toolchain install nightly --component miri --no-self-update
+          rustup override set nightly
+          cargo miri setup
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-${{ matrix.crate }}
+      - uses: taiki-e/install-action@nextest
+      # nextest runs each test in its own process: the tests run in parallel, and UB in one
+      # test does not stop the other tests
+      - name: Run tests under Miri
+        run: >-
+          cargo miri nextest run -p ${{ matrix.crate }} ${{ matrix.features }}
+          --no-fail-fast ${{ matrix.filter }}
