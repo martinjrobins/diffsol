@@ -1,3 +1,5 @@
+//! The functions here take an `OdeWrapper` pointer as a shared reference: `OdeWrapper` is `Sync`
+//! and locks its own state, so calls from several threads never alias a `&mut`.
 use crate::c_api_utils::{valid_f64_ptr, DIFFSOL_BAD_ARG, DIFFSOL_ERR, DIFFSOL_OK};
 use crate::linear_solver_type_c::{linear_solver_from_i32, linear_solver_to_i32};
 use crate::matrix_type_c::matrix_type_from_i32;
@@ -207,9 +209,8 @@ pub unsafe extern "C" fn diffsol_ode_y0(
     // SAFETY: `valid_lanes_ptr` checked `params_ptr` above, the C caller guarantees the values,
     // and the view lives only during the call
     let params = unsafe { lanes_view(params_ptr, params_len, params_lanes) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.y0(params) {
         Ok(tensor) => {
@@ -267,9 +268,8 @@ pub unsafe extern "C" fn diffsol_ode_rhs(
     // SAFETY: `valid_lanes_ptr` checked `y_ptr` above, the C caller guarantees the values, and the
     // view lives only during the call
     let y = unsafe { lanes_view(y_ptr, y_len, y_lanes) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.rhs(params, t, y) {
         Ok(tensor) => {
@@ -335,9 +335,8 @@ pub unsafe extern "C" fn diffsol_ode_rhs_jac_mul(
     // SAFETY: `valid_lanes_ptr` checked `v_ptr` above, the C caller guarantees the values, and the
     // view lives only during the call
     let v = unsafe { lanes_view(v_ptr, v_len, v_lanes) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.rhs_jac_mul(params, t, y, v) {
         Ok(tensor) => {
@@ -386,9 +385,8 @@ pub unsafe extern "C" fn diffsol_ode_solve(
     // SAFETY: `valid_lanes_ptr` checked `params_ptr` above, the C caller guarantees the values,
     // and the view lives only during the call
     let params = unsafe { lanes_view(params_ptr, params_len, params_lanes) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.solve(params, final_time) {
         Ok(new_solution) => {
@@ -443,9 +441,8 @@ pub unsafe extern "C" fn diffsol_ode_solve_dense(
     // SAFETY: `valid_f64_ptr` checked `t_eval_ptr` above, the C caller guarantees the values, and
     // the view lives only during the call
     let t_eval = unsafe { times_view(t_eval_ptr, t_eval_len) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.solve_dense(params, t_eval) {
         Ok(new_solution) => {
@@ -500,9 +497,8 @@ pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
     // SAFETY: `valid_f64_ptr` checked `t_eval_ptr` above, the C caller guarantees the values, and
     // the view lives only during the call
     let t_eval = unsafe { times_view(t_eval_ptr, t_eval_len) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.solve_fwd_sens(params, t_eval) {
         Ok(new_solution) => {
@@ -563,9 +559,8 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
     // SAFETY: `valid_f64_ptr` checked `t_eval_ptr` above, the C caller guarantees the values, and
     // the view lives only during the call
     let t_eval = unsafe { times_view(t_eval_ptr, t_eval_len) };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.solve_vjp_fwd(params, t_eval) {
         Ok((solution, checkpoint)) => {
@@ -639,9 +634,8 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
             ScalarType::F64,
         )
     };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     // SAFETY: `checkpoint` is not null (checked above), and the `# Safety` contract says that it
     // is a valid pointer from `diffsol_ode_solve_vjp_fwd`
@@ -763,9 +757,8 @@ pub unsafe extern "C" fn diffsol_ode_set_ode_solver(ode: *mut OdeWrapper, value:
             return DIFFSOL_BAD_ARG;
         }
     };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_ode_solver(value) {
         Ok(()) => DIFFSOL_OK,
@@ -816,9 +809,8 @@ pub unsafe extern "C" fn diffsol_ode_set_linear_solver(ode: *mut OdeWrapper, val
             return DIFFSOL_BAD_ARG;
         }
     };
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_linear_solver(value) {
         Ok(()) => DIFFSOL_OK,
@@ -866,9 +858,8 @@ pub unsafe extern "C" fn diffsol_ode_set_rtol(ode: *mut OdeWrapper, value: f64) 
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_rtol(value) {
         Ok(()) => DIFFSOL_OK,
@@ -916,9 +907,8 @@ pub unsafe extern "C" fn diffsol_ode_set_atol(ode: *mut OdeWrapper, value: f64) 
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_atol(value) {
         Ok(()) => DIFFSOL_OK,
@@ -966,9 +956,8 @@ pub unsafe extern "C" fn diffsol_ode_set_t0(ode: *mut OdeWrapper, value: f64) ->
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_t0(value) {
         Ok(()) => DIFFSOL_OK,
@@ -1016,9 +1005,8 @@ pub unsafe extern "C" fn diffsol_ode_set_h0(ode: *mut OdeWrapper, value: f64) ->
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_h0(value) {
         Ok(()) => DIFFSOL_OK,
@@ -1070,9 +1058,8 @@ pub unsafe extern "C" fn diffsol_ode_set_integrate_out(ode: *mut OdeWrapper, val
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_integrate_out(value != 0) {
         Ok(()) => DIFFSOL_OK,
@@ -1148,9 +1135,8 @@ pub unsafe extern "C" fn diffsol_ode_set_sens_rtol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_sens_rtol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
@@ -1207,9 +1193,8 @@ pub unsafe extern "C" fn diffsol_ode_set_sens_atol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_sens_atol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
@@ -1266,9 +1251,8 @@ pub unsafe extern "C" fn diffsol_ode_set_out_rtol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_out_rtol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
@@ -1325,9 +1309,8 @@ pub unsafe extern "C" fn diffsol_ode_set_out_atol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_out_atol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
@@ -1384,9 +1367,8 @@ pub unsafe extern "C" fn diffsol_ode_set_param_rtol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_param_rtol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
@@ -1443,9 +1425,8 @@ pub unsafe extern "C" fn diffsol_ode_set_param_atol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
-    // valid pointer created by this library. A shared reference is enough: `OdeWrapper` is `Sync`
-    // and locks its own state, so calls from several threads do not alias a `&mut`
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
     let ode = unsafe { &*ode };
     match ode.set_param_atol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
