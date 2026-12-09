@@ -163,10 +163,11 @@ impl<T: NalgebraScalar> LinearSolver<NalgebraMat<T>> for ReusableLU<T> {
     >(
         &mut self,
         op: &C,
-    ) {
+    ) -> Result<(), LaError> {
         let lu = self.lu.as_mut().expect("Matrix not set");
         op.matrix_inplace(&mut lu.a);
         lu.factor();
+        Ok(())
     }
 
     fn set_sparsity<

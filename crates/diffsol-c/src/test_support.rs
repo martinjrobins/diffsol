@@ -1,10 +1,8 @@
 #![allow(clippy::missing_safety_doc, dead_code)]
 
-#[cfg(any(feature = "diffsl-external-f64", feature = "diffsl-external-dynamic"))]
 use std::ffi::CStr;
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
 use std::ffi::CString;
-#[cfg(any(feature = "diffsl-external-f64", feature = "diffsl-external-dynamic"))]
 use std::os::raw::c_char;
 #[cfg(feature = "diffsl-external-dynamic")]
 use std::path::PathBuf;
@@ -14,7 +12,6 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::error_c::diffsol_clear_last_error;
-#[cfg(any(feature = "diffsl-external-f64", feature = "diffsl-external-dynamic"))]
 use crate::error_c::{
     diffsol_error_code, diffsol_last_error_file, diffsol_last_error_line,
     diffsol_last_error_message,
@@ -433,13 +430,11 @@ pub(crate) unsafe fn ffi_read_tensor_list_matrices(
     tensors
 }
 
-#[cfg(any(feature = "diffsl-external-f64", feature = "diffsl-external-dynamic"))]
 pub(crate) unsafe fn c_string(ptr: *const c_char) -> String {
     assert!(!ptr.is_null(), "expected non-null C string");
     unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned()
 }
 
-#[cfg(any(feature = "diffsl-external-f64", feature = "diffsl-external-dynamic"))]
 pub(crate) unsafe fn assert_last_error_set() {
     assert_eq!(
         unsafe { diffsol_error_code() },
@@ -464,7 +459,6 @@ pub(crate) unsafe fn assert_last_error_set() {
     );
 }
 
-#[cfg(any(feature = "diffsl-external-f64", feature = "diffsl-external-dynamic"))]
 pub(crate) unsafe fn assert_last_error_contains(expected_substring: &str) {
     unsafe { assert_last_error_set() };
     let message_ptr = unsafe { diffsol_last_error_message() };

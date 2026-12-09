@@ -94,9 +94,20 @@ pub fn null_err_at<T>(ptr: *const T, msg: &str, file: &'static str, line: u32) -
     }
 }
 
+/// Return true if `ptr` can point to `len` values of `T`: it is not null unless `len` is zero, it
+/// is aligned for `T`, and `len` values fit in memory.
+#[inline]
+pub fn valid_slice_ptr<T>(ptr: *const T, len: usize) -> bool {
+    let fits = len
+        .checked_mul(std::mem::size_of::<T>())
+        .is_some_and(|bytes| bytes <= isize::MAX as usize);
+    (len == 0 || !ptr.is_null()) && ptr.is_aligned() && fits
+}
+
+/// [`valid_slice_ptr`] for `f64` values.
 #[inline]
 pub fn valid_f64_ptr(ptr: *const f64, len: usize) -> bool {
-    len == 0 || !ptr.is_null()
+    valid_slice_ptr(ptr, len)
 }
 
 #[macro_export]
@@ -127,8 +138,9 @@ macro_rules! c_getter_simple {
             #[doc = "Get a solver option value."]
             #[doc = ""]
             #[doc = "# Safety"]
-            #[doc = "`options` must be a valid pointer created by this library. `out_value` must"]
-            #[doc = "be a valid, writable pointer for a single output value."]
+            #[doc = "`options` must be null or a valid pointer created by this library that is not"]
+            #[doc = "freed. `out_value` must be null or valid and writable for one value. The"]
+            #[doc = "function rejects a null pointer: it sets the last error and returns an error value."]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<$prefix _get_ $field>](options: *const $opt_ty, out_value: *mut $out_ty) -> i32 {
                 if options.is_null() || out_value.is_null() {
@@ -137,10 +149,14 @@ macro_rules! c_getter_simple {
                         stringify!([<$prefix _get_ $field>])
                     ));
                 }
+                // SAFETY: `options` is not null (checked above), and the caller guarantees it
+                // is a valid pointer created by this library
                 let options = unsafe { &*options };
                 match options.[<get_ $field>]() {
                     Ok(value) => {
                         let mapped: $out_ty = $crate::c_api_utils::map_get::<_, $out_ty>(value);
+                        // SAFETY: `out_value` is not null (checked above), and the caller
+                        // guarantees it is valid and writable for one value
                         unsafe {
                             *out_value = mapped;
                         }
@@ -160,7 +176,9 @@ macro_rules! c_setter_simple {
             #[doc = "Set a solver option value."]
             #[doc = ""]
             #[doc = "# Safety"]
-            #[doc = "`options` must be a valid mutable pointer created by this library."]
+            #[doc = "`options` must be null or a valid pointer created by this library that is not"]
+            #[doc = "freed. The function rejects a null pointer: it sets the last error and returns an"]
+            #[doc = "error value."]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<$prefix _set_ $field>](options: *mut $opt_ty, value: $in_ty) -> i32 {
                 if options.is_null() {
@@ -169,7 +187,10 @@ macro_rules! c_setter_simple {
                         stringify!([<$prefix _set_ $field>])
                     ));
                 }
-                let options = unsafe { &mut *options };
+                // SAFETY: `options` is not null (checked above), and the caller guarantees it
+                // is a valid pointer created by this library. The setters take `&self` and lock
+                // the shared state, so a shared reference is enough
+                let options = unsafe { &*options };
                 let mapped = $crate::c_api_utils::map_set::<$in_ty, _>(value);
                 match options.[<set_ $field>](mapped) {
                     Ok(()) => $crate::c_api_utils::DIFFSOL_OK,
@@ -178,4 +199,22 @@ macro_rules! c_setter_simple {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_f64_ptr;
+
+    #[test]
+    fn valid_f64_ptr_checks_null_alignment_and_size() {
+        let values = [1.0f64, 2.0];
+        let ptr = values.as_ptr();
+        assert!(valid_f64_ptr(ptr, 2));
+        assert!(valid_f64_ptr(std::ptr::null(), 0));
+        assert!(!valid_f64_ptr(std::ptr::null(), 1));
+        let misaligned = (ptr as *const u8).wrapping_add(1) as *const f64;
+        assert!(!valid_f64_ptr(misaligned, 1));
+        assert!(!valid_f64_ptr(misaligned, 0));
+        assert!(!valid_f64_ptr(ptr, usize::MAX / 4));
+    }
 }

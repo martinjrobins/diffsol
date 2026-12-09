@@ -238,7 +238,7 @@ where
                 debug!("Step accepted with error norm = {:?}", error_norm);
                 break (factor, error_norm);
             }
-            h *= factor;
+            h = super::config::limit_timestep(h, factor, self.config.maximum_timestep)?;
             nattempts += 1;
             debug!(
                 "Step rejected with error norm = {:?}, reducing h to {:?}",
@@ -252,8 +252,13 @@ where
                 self.config.minimum_timestep,
             )?;
         };
+        let new_h = if fixed_step {
+            h
+        } else {
+            super::config::limit_timestep(h, factor, self.config.maximum_timestep)?
+        };
         self.rk.set_prev_error(error_norm);
-        self.rk.step_accepted(h, h * factor, false)
+        self.rk.step_accepted(h, new_h, false)
     }
 
     fn set_stop_time(&mut self, tstop: <Eqn as Op>::T) -> Result<(), DiffsolError> {

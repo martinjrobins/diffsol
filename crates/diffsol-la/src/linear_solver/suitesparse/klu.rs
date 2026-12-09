@@ -69,6 +69,8 @@ struct KluSymbolic {
 impl KluSymbolic {
     fn try_from_matrix(mat: &impl MatrixKLU, common: *mut klu_common) -> Result<Self, LaError> {
         let n = mat.nrows() as i64;
+        // SAFETY: the column pointers and row indices are the CSC arrays of `mat`, which has `n`
+        // columns. KLU only reads them during the call, and `common` is a valid `klu_common`
         let inner = unsafe {
             klu_analyze(
                 n,
@@ -86,6 +88,7 @@ impl KluSymbolic {
 
 impl Drop for KluSymbolic {
     fn drop(&mut self) {
+        // SAFETY: `inner` came from `klu_analyze` with `common`, and is freed only here
         unsafe {
             klu_free_symbolic(&mut self.inner, self.common);
         }
@@ -104,6 +107,8 @@ impl KluNumeric {
         row_indices: *mut KluIndextype,
         values: *mut f64,
     ) -> Result<Self, LaError> {
+        // SAFETY: the caller gives the CSC arrays of the matrix that `symbolic` analyzed. KLU only
+        // reads them during the call, and `symbolic.common` is a valid `klu_common`
         let inner = unsafe {
             klu_factor(
                 col_ptrs,
@@ -125,6 +130,7 @@ impl KluNumeric {
 
 impl Drop for KluNumeric {
     fn drop(&mut self) {
+        // SAFETY: `inner` came from `klu_factor` with `common`, and is freed only here
         unsafe {
             klu_free_numeric(&mut self.inner, self.common);
         }
@@ -139,6 +145,7 @@ struct KluCommon {
 impl Default for KluCommon {
     fn default() -> Self {
         let mut inner = klu_common::default();
+        // SAFETY: `inner` is a valid, writable `klu_common`
         unsafe { klu_defaults(&mut inner) };
         Self { inner }
     }
@@ -181,18 +188,36 @@ where
     M: MatrixKLU,
     M::V: VectorKLU,
 {
-    fn set_linearisation<C: LinearOp<T = M::T, V = M::V, M = M, C = M::C>>(&mut self, op: &C) {
+    fn set_linearisation<C: LinearOp<T = M::T, V = M::V, M = M, C = M::C>>(
+        &mut self,
+        op: &C,
+    ) -> Result<(), LaError> {
+        // drop the old factors first, so that after an error a solve does not use them
+        self.klu_numeric.clear();
         let matrix = self.matrix.as_mut().expect("Matrix not set");
         op.matrix_inplace(matrix);
-        let symbolic = self.klu_symbolic.as_mut().expect("Symbolic not set");
+        // `set_sparsity` stores no symbolic factors if the analysis failed
+        let Some(symbolic) = self.klu_symbolic.as_mut() else {
+            return Err(linear_solver_error!(KluFailedToAnalyze));
+        };
         let col_ptrs = matrix.column_pointers() as *mut KluIndextype;
         let row_indices = matrix.row_indices() as *mut KluIndextype;
-        self.klu_numeric = (0..matrix.nbatches())
-            .map(|batch| {
-                KluNumeric::try_from_raw(symbolic, col_ptrs, row_indices, matrix.values_ptr(batch))
-                    .expect("Failed to factorise matrix")
-            })
-            .collect();
+        for batch in 0..matrix.nbatches() {
+            match KluNumeric::try_from_raw(
+                symbolic,
+                col_ptrs,
+                row_indices,
+                matrix.values_ptr(batch),
+            ) {
+                Ok(numeric) => self.klu_numeric.push(numeric),
+                Err(e) => {
+                    // keep no partial factors: a solve would broadcast them over all batches
+                    self.klu_numeric.clear();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn solve_in_place(&self, x: &mut M::V) -> Result<(), LaError> {
@@ -207,6 +232,8 @@ where
         let ncols = op.ncols();
         let nrows = op.nrows();
         let matrix = C::M::new_from_sparsity(nrows, ncols, op.sparsity(), op.context().clone());
+        // the old factors belong to the old symbolic object, so never use them with the new one
+        self.klu_numeric.clear();
         let mut klu_common = self.klu_common.borrow_mut();
         self.klu_symbolic = KluSymbolic::try_from_matrix(&matrix, klu_common.as_mut()).ok();
         self.matrix = Some(matrix);
@@ -233,6 +260,9 @@ where
         x.context().assert_broadcastable_into(nlu, "klu_solve");
         let solve = if transpose { klu_tsolve } else { klu_solve };
         for batch in 0..x_nbatch {
+            // SAFETY: the symbolic and numeric objects are valid factorizations of the `n` by `n`
+            // matrix, and `x.values_mut_ptr(batch)` points to the `n` values of lane `batch` of
+            // `x`, which is mutably borrowed during the call
             unsafe {
                 solve(
                     klu_symbolic.inner,
@@ -258,13 +288,21 @@ mod tests {
         let mut s = KLU::<FaerSparseMat<f64>>::default();
         let op = crate::linear_solver::tests::diagonal_op::<FaerSparseMat<f64>>(2.0);
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let b = FaerVec::from_vec(vec![2.0, 4.0], Default::default());
         let x = s.solve(&b).unwrap();
         x.assert_eq_eps(
             &FaerVec::from_vec(vec![1.0, 2.0], Default::default()),
             100.0,
         );
+    }
+
+    #[test]
+    fn test_singular_klu() {
+        crate::linear_solver::tests::test_singular_lu_solve::<
+            FaerSparseMat<f64>,
+            KLU<FaerSparseMat<f64>>,
+        >();
     }
 
     #[test]
