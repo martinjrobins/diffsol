@@ -1674,12 +1674,18 @@ where
     }
 
     /// Set the relative tolerance for the ODE solver. The state variables will be controlled to this relative tolerance.
+    ///
+    /// The value must be finite and not negative. It can be zero only if no absolute tolerance is zero.
+    /// [`build`](Self::build) checks this.
     pub fn rtol(mut self, rtol: f64) -> Self {
         self.rtol = M::T::from_f64(rtol).unwrap();
         self
     }
 
     /// Set the absolute tolerance for the ODE solver. The state variables will be controlled to this absolute tolerance. Can be a single value (used for all states) or a vector (one per state).
+    ///
+    /// Each value must be finite and not negative. A value can be zero only if the relative
+    /// tolerance is not zero. [`build`](Self::build) checks this.
     pub fn atol<V>(mut self, atol: V) -> Self
     where
         V: IntoIterator<Item = f64>,
@@ -1732,19 +1738,77 @@ where
         }
     }
 
+    /// Check one pair of tolerances. Each value must be finite and not negative, and a zero
+    /// relative tolerance cannot go with a zero absolute tolerance, because that component would
+    /// then have a zero error weight.
+    fn validate_tolerances(
+        rtol: Option<M::T>,
+        atol: Option<&[M::T]>,
+        ty: &str,
+    ) -> Result<(), DiffsolError> {
+        let invalid = |what: &str, value: f64| {
+            Err(ode_solver_error!(
+                BuilderError,
+                format!(
+                    "Invalid {} {} tolerance {}: tolerances must be finite and not negative.",
+                    ty, what, value
+                )
+            ))
+        };
+        let rtol = rtol.map(|rtol| rtol.to_f64().unwrap());
+        if let Some(rtol) = rtol {
+            if !rtol.is_finite() || rtol < 0.0 {
+                return invalid("relative", rtol);
+            }
+        }
+        if let Some(atol) = atol {
+            for a in atol {
+                let a = a.to_f64().unwrap();
+                if !a.is_finite() || a < 0.0 {
+                    return invalid("absolute", a);
+                }
+            }
+            if rtol == Some(0.0) && atol.iter().any(|a| a.to_f64().unwrap() == 0.0) {
+                return Err(ode_solver_error!(
+                    BuilderError,
+                    format!(
+                        "Invalid {} tolerances: the relative tolerance and an absolute tolerance are both zero.",
+                        ty
+                    )
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn build_atols(
+        rtol: M::T,
         atol: Vec<M::T>,
+        sens_rtol: Option<M::T>,
         sens_atol: Option<Vec<M::T>>,
         param_scales: Option<Vec<M::T>>,
+        out_rtol: Option<M::T>,
         out_atol: Option<Vec<M::T>>,
+        param_rtol: Option<M::T>,
         param_atol: Option<Vec<M::T>>,
+        adjoint_rtol: Option<M::T>,
         adjoint_atol: Option<Vec<M::T>>,
         nstates: usize,
         nout: Option<usize>,
         nparam: usize,
         ctx: M::C,
     ) -> Result<(M::V, Option<M::V>, Option<M::V>, Option<M::V>, Option<M::V>), DiffsolError> {
+        Self::validate_tolerances(Some(rtol), Some(&atol), "state")?;
+        Self::validate_tolerances(sens_rtol, sens_atol.as_deref(), "sensitivity")?;
+        Self::validate_tolerances(out_rtol, out_atol.as_deref(), "output")?;
+        Self::validate_tolerances(param_rtol, param_atol.as_deref(), "parameter")?;
+        // the adjoint uses the state relative tolerance when it has none of its own
+        Self::validate_tolerances(
+            Some(adjoint_rtol.unwrap_or(rtol)),
+            adjoint_atol.as_deref(),
+            "adjoint",
+        )?;
         let atol = Self::build_atol(atol, nstates, "states", ctx.clone())?;
         let adjoint_atol = match adjoint_atol {
             Some(adjoint_atol) => Some(Self::build_atol(
@@ -1979,11 +2043,16 @@ where
         let ode_options = Self::build_ode_options::<M::T>(self.ode_options);
 
         let (atol, sens_atol, out_atol, param_atol, adjoint_atol) = Self::build_atols(
+            self.rtol,
             self.atol,
+            self.sens_rtol,
             self.sens_atol,
             self.param_scales,
+            self.out_rtol,
             self.out_atol,
+            self.param_rtol,
             self.param_atol,
+            self.adjoint_rtol,
             self.adjoint_atol,
             nstates,
             nout,
@@ -2060,11 +2129,16 @@ where
         let nstates = eqn.rhs().nstates();
         let nout = eqn.out().map(|out| out.nout());
         let (atol, sens_atol, out_atol, param_atol, adjoint_atol) = Self::build_atols(
+            self.rtol,
             self.atol,
+            self.sens_rtol,
             self.sens_atol,
             self.param_scales,
+            self.out_rtol,
             self.out_atol,
+            self.param_rtol,
             self.param_atol,
+            self.adjoint_rtol,
             self.adjoint_atol,
             nstates,
             nout,
@@ -2258,13 +2332,92 @@ mod tests {
     }
 
     #[test]
+    fn build_rejects_invalid_tolerances() {
+        type M = NalgebraMat<f64>;
+        let builder = || {
+            OdeBuilder::<M>::new()
+                .p([1.0])
+                .rhs(|x, p, _t, y| {
+                    y[0] = -p[0] * x[0];
+                    y[1] = -p[0] * x[1];
+                })
+                .init(
+                    |_p, _t, y| {
+                        y[0] = 1.0;
+                        y[1] = 1.0;
+                    },
+                    2,
+                )
+        };
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        let bad = [
+            ("rtol NaN", builder().rtol(nan).build()),
+            ("rtol inf", builder().rtol(inf).build()),
+            ("rtol negative", builder().rtol(-1.0).build()),
+            ("atol NaN", builder().atol([nan]).build()),
+            ("atol inf", builder().atol([inf]).build()),
+            ("atol negative", builder().atol([-1e-6]).build()),
+            (
+                "atol element negative",
+                builder().atol([1e-6, -1e-6]).build(),
+            ),
+            (
+                "rtol and atol zero",
+                builder().rtol(0.0).atol([0.0]).build(),
+            ),
+            (
+                "rtol and one atol zero",
+                builder().rtol(0.0).atol([1e-6, 0.0]).build(),
+            ),
+            ("sens_rtol NaN", builder().sens_rtol(nan).build()),
+            ("sens_atol negative", builder().sens_atol([-1.0]).build()),
+            (
+                "sens tolerances zero",
+                builder().sens_rtol(0.0).sens_atol([0.0]).build(),
+            ),
+            ("out_rtol inf", builder().out_rtol(inf).build()),
+            ("out_atol NaN", builder().out_atol([nan]).build()),
+            ("param_rtol negative", builder().param_rtol(-1.0).build()),
+            ("param_atol inf", builder().param_atol([inf]).build()),
+            ("adjoint_rtol NaN", builder().adjoint_rtol(nan).build()),
+            (
+                "adjoint_atol negative",
+                builder().adjoint_atol([-1.0]).build(),
+            ),
+            (
+                "adjoint atol zero with state rtol zero",
+                builder().rtol(0.0).atol([1e-6]).adjoint_atol([0.0]).build(),
+            ),
+        ];
+        for (name, result) in bad {
+            assert!(result.is_err(), "{name} must be rejected");
+        }
+
+        // a zero tolerance is allowed if the other tolerance of the pair is not zero
+        builder().rtol(0.0).atol([1e-6]).build().unwrap();
+        builder().rtol(1e-6).atol([0.0]).build().unwrap();
+        builder().rtol(1e-6).atol([1e-6, 0.0]).build().unwrap();
+        builder()
+            .adjoint_rtol(1e-6)
+            .adjoint_atol([0.0])
+            .build()
+            .unwrap();
+    }
+
+    #[test]
     fn build_sensitivity_atols_uses_parameter_scales() {
         type M = NalgebraMat<f64>;
         let ctx = Default::default();
         let (_, sens_atol, _, _, _) = OdeBuilder::<M>::build_atols(
+            1e-6,
             vec![1e-6],
+            None,
             Some(vec![8.0]),
             Some(vec![2.0, -4.0]),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2285,8 +2438,13 @@ mod tests {
     fn build_sensitivity_atols_defaults_parameter_scales_to_one() {
         type M = NalgebraMat<f64>;
         let (_, sens_atol, _, _, _) = OdeBuilder::<M>::build_atols(
+            1e-6,
             vec![1e-6],
+            None,
             Some(vec![8.0]),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2308,9 +2466,14 @@ mod tests {
         type M = NalgebraMat<f64>;
         for scales in [vec![0.0], vec![f64::INFINITY], vec![1.0, 2.0]] {
             let result = OdeBuilder::<M>::build_atols(
+                1e-6,
                 vec![1e-6],
+                None,
                 Some(vec![8.0]),
                 Some(scales),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
