@@ -347,7 +347,7 @@ where
             let mut bdf_callable = BdfCallable::new(&problem.eqn, problem.context().clone());
             bdf_callable.set_c(state.h, alpha[state.order]);
             nonlinear_solver.set_problem(&bdf_callable);
-            nonlinear_solver.reset_jacobian(&bdf_callable, &state.y, state.t);
+            nonlinear_solver.reset_jacobian(&bdf_callable, &state.y, state.t)?;
             Some(bdf_callable)
         } else {
             None
@@ -469,7 +469,7 @@ where
             bdf_callable.set_c(ret.state.h, ret.alpha[ret.state.order]);
             ret.nonlinear_solver.set_problem(&bdf_callable);
             ret.nonlinear_solver
-                .reset_jacobian(&bdf_callable, &ret.state.s, ret.state.t);
+                .reset_jacobian(&bdf_callable, &ret.state.s, ret.state.t)?;
             ret.statistics
                 .record_linear_solver_setup(SolverState::Checkpoint);
             Some(bdf_callable)
@@ -529,22 +529,24 @@ where
     /// Update the Newton matrix as the Jacobian update schedule says for `state`, with `c` the
     /// coefficient it is for. A refreshed Jacobian is evaluated at `at` (a state and time), or at
     /// the solver's state if `None`. Returns whether the matrix was updated.
+    /// If the factorisation fails, the error is returned and the Jacobian is left unset, so
+    /// that [Self::step] tries it again.
     fn _jacobian_updates_at(
         &mut self,
         c: Eqn::T,
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
-    ) -> bool {
+    ) -> Result<bool, DiffsolError> {
         let (y, t) = at.unwrap_or((&self.state.y, self.state.t));
         let did_update = if self.jacobian_update.check_rhs_jacobian_update(c, &state) {
             let did_reset = if let Some(op) = self.op.as_mut() {
                 op.set_jacobian_is_stale();
-                self.nonlinear_solver.reset_jacobian(op, y, t);
+                self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
             } else if let Some(s_op) = self.s_op.as_mut() {
                 s_op.set_jacobian_is_stale();
                 self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.state.s, self.state.t);
+                    .reset_jacobian(s_op, &self.state.s, self.state.t)?;
                 true
             } else {
                 false
@@ -555,11 +557,11 @@ where
             did_reset
         } else if self.jacobian_update.check_jacobian_update(c, &state) {
             let did_reset = if let Some(op) = self.op.as_mut() {
-                self.nonlinear_solver.reset_jacobian(op, y, t);
+                self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
             } else if let Some(s_op) = self.s_op.as_mut() {
                 self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.state.s, self.state.t);
+                    .reset_jacobian(s_op, &self.state.s, self.state.t)?;
                 true
             } else {
                 false
@@ -574,7 +576,7 @@ where
         if did_update {
             self.statistics.record_linear_solver_setup(state);
         }
-        did_update
+        Ok(did_update)
     }
 
     fn _update_step_size(&mut self, factor: Eqn::T, order: usize) -> Result<Eqn::T, DiffsolError> {
@@ -1215,8 +1217,9 @@ where
             self.u = Self::_compute_r(self.state.order, Eqn::T::one());
         }
 
-        // reinitialise jacobian updates as if a checkpoint was taken
-        self._jacobian_updates_at(
+        // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
+        // the next step
+        let _ = self._jacobian_updates_at(
             self.state.h * self.alpha[self.state.order],
             SolverState::Checkpoint,
             None,
@@ -1371,7 +1374,8 @@ where
 
     fn checkpoint(&mut self) -> Self::State {
         debug!("Taking checkpoint");
-        self._jacobian_updates_at(
+        // a failure resurfaces in the next step
+        let _ = self._jacobian_updates_at(
             self.state.h * self.alpha[self.state.order],
             SolverState::Checkpoint,
             None,
@@ -1430,7 +1434,7 @@ where
             if let Some(s_op) = self.s_op.as_mut() {
                 s_op.set_c(self.state.h, self.alpha[self.state.order]);
             }
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None);
+            self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
             self.prev_error_norm = None;
 
             // reinitialise tstop if needed
@@ -1447,7 +1451,15 @@ where
         // do the check now that h is known
         if std::mem::take(&mut self.jacobian_check_pending) {
             let c = self.state.h * self.alpha[self.state.order];
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None);
+            self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
+        }
+
+        // failed factorisations can be deferred (e.g. end of step or in set_state)
+        // this raises their errors here instead. Also guards against the jacobian
+        // not being set.
+        if !self.nonlinear_solver.is_jacobian_set() {
+            let c = self.state.h * self.alpha[self.state.order];
+            self._jacobian_updates_at(c, SolverState::Checkpoint, None)?;
         }
 
         self._predict_forward();
@@ -1530,7 +1542,7 @@ where
                         new_h * self.alpha[order],
                         SolverState::SecondConvergenceFail,
                         None,
-                    );
+                    )?;
 
                     // new prediction
                     self._predict_forward();
@@ -1544,7 +1556,7 @@ where
                         self.state.h * self.alpha[order],
                         SolverState::FirstConvergenceFail,
                         None,
-                    );
+                    )?;
                     convergence_fail = true;
                     // same prediction as last time
                 }
@@ -1602,7 +1614,7 @@ where
                     new_h * self.alpha[order],
                     SolverState::ErrorTestFail,
                     None,
-                );
+                )?;
 
                 // new prediction
                 self._predict_forward();
@@ -1787,7 +1799,9 @@ where
             self.jacobian_check_pending = true;
         } else {
             let c = self.state.h * self.alpha[self.state.order];
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None);
+            // the step is accepted, so do not return an error here: a failure leaves the
+            // Jacobian unset, and the start of the next step returns it
+            let _ = self._jacobian_updates_at(c, SolverState::StepSuccess, None);
         }
         self.jacobian_update.step();
 
@@ -1902,14 +1916,14 @@ where
         // update can change, so the retries after a failure are skipped.
         let mut rhs_jacobian_at_end = !self.nonlinear_solver.is_jacobian_set();
         if rhs_jacobian_at_end {
-            self._jacobian_updates_at(step_c, SolverState::Checkpoint, Some((&end.y, end.t)));
+            self._jacobian_updates_at(step_c, SolverState::Checkpoint, Some((&end.y, end.t)))?;
         }
         // the schedule's update at the end of a forward step, in reverse: at the start of the
         // step's pull back, update the matrix if due, and advance the schedule
         rhs_jacobian_at_end |= self
             .jacobian_update
             .check_rhs_jacobian_update(step_c, &SolverState::StepSuccess);
-        self._jacobian_updates_at(step_c, SolverState::StepSuccess, Some((&end.y, end.t)));
+        self._jacobian_updates_at(step_c, SolverState::StepSuccess, Some((&end.y, end.t)))?;
         self.jacobian_update.step();
 
         solve_with_jacobian_updates(
@@ -1930,7 +1944,7 @@ where
             },
             |s, state| {
                 if rhs_jacobian_at_end {
-                    return false;
+                    return Ok(false);
                 }
                 rhs_jacobian_at_end = s.jacobian_update.check_rhs_jacobian_update(step_c, &state);
                 s._jacobian_updates_at(step_c, state, Some((&end.y, end.t)))

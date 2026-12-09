@@ -180,6 +180,10 @@ where
     /// - `InternalTimestep`: The solver has taken a step forward in time, the internal state of the solver is at time self.state().t
     /// - `RootFound(t_root)`: The solver has found a root at time `t_root`. Note that the internal state of the solver is at the internal time step `self.state().t`, *not* at time `t_root`.
     /// - `TstopReached`: The solver has reached the stop time set by [Self::set_stop_time], the internal state of the solver is at time `tstop`, which is the same as `self.state().t`
+    ///
+    /// If this returns an error, the internal state of the solver (for example its step size)
+    /// may have changed and is not valid to step from. Before you call this method again, set a
+    /// valid state with [Self::set_state] or restore one from [Self::checkpoint].
     fn step(&mut self) -> Result<OdeSolverStopReason<Eqn::T>, DiffsolError>;
 
     /// Set a stop time for the solver. The solver will stop when the internal time reaches this time.
