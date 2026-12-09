@@ -347,7 +347,7 @@ where
             let mut bdf_callable = BdfCallable::new(&problem.eqn, problem.context().clone());
             bdf_callable.set_c(state.h, alpha[state.order]);
             nonlinear_solver.set_problem(&bdf_callable);
-            nonlinear_solver.reset_jacobian(&bdf_callable, &state.y, state.t);
+            nonlinear_solver.reset_jacobian(&bdf_callable, &state.y, state.t)?;
             Some(bdf_callable)
         } else {
             None
@@ -469,7 +469,7 @@ where
             bdf_callable.set_c(ret.state.h, ret.alpha[ret.state.order]);
             ret.nonlinear_solver.set_problem(&bdf_callable);
             ret.nonlinear_solver
-                .reset_jacobian(&bdf_callable, &ret.state.s, ret.state.t);
+                .reset_jacobian(&bdf_callable, &ret.state.s, ret.state.t)?;
             ret.statistics
                 .record_linear_solver_setup(SolverState::Checkpoint);
             Some(bdf_callable)
@@ -529,22 +529,24 @@ where
     /// Update the Newton matrix as the Jacobian update schedule says for `state`, with `c` the
     /// coefficient it is for. A refreshed Jacobian is evaluated at `at` (a state and time), or at
     /// the solver's state if `None`. Returns whether the matrix was updated.
+    /// If the factorisation fails, the error is returned and the Jacobian is left unset, so
+    /// that [Self::step] tries it again.
     fn _jacobian_updates_at(
         &mut self,
         c: Eqn::T,
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
-    ) -> bool {
+    ) -> Result<bool, DiffsolError> {
         let (y, t) = at.unwrap_or((&self.state.y, self.state.t));
         let did_update = if self.jacobian_update.check_rhs_jacobian_update(c, &state) {
             let did_reset = if let Some(op) = self.op.as_mut() {
                 op.set_jacobian_is_stale();
-                self.nonlinear_solver.reset_jacobian(op, y, t);
+                self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
             } else if let Some(s_op) = self.s_op.as_mut() {
                 s_op.set_jacobian_is_stale();
                 self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.state.s, self.state.t);
+                    .reset_jacobian(s_op, &self.state.s, self.state.t)?;
                 true
             } else {
                 false
@@ -555,11 +557,11 @@ where
             did_reset
         } else if self.jacobian_update.check_jacobian_update(c, &state) {
             let did_reset = if let Some(op) = self.op.as_mut() {
-                self.nonlinear_solver.reset_jacobian(op, y, t);
+                self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
             } else if let Some(s_op) = self.s_op.as_mut() {
                 self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.state.s, self.state.t);
+                    .reset_jacobian(s_op, &self.state.s, self.state.t)?;
                 true
             } else {
                 false
@@ -574,17 +576,40 @@ where
         if did_update {
             self.statistics.record_linear_solver_setup(state);
         }
-        did_update
+        Ok(did_update)
     }
 
-    fn _update_step_size(&mut self, factor: Eqn::T) -> Result<Eqn::T, DiffsolError> {
+    fn _update_step_size(&mut self, factor: Eqn::T, order: usize) -> Result<Eqn::T, DiffsolError> {
+        let new_h =
+            super::config::limit_timestep(self.state.h, factor, self.config.maximum_timestep)?;
+        let capped = new_h != factor * self.state.h;
+        let order_changed = order != self.state.order;
+        if order_changed {
+            self.state.order = order;
+            self.u = Self::_compute_r(order, Eqn::T::one());
+        }
+        if !capped || new_h != self.state.h || order_changed {
+            // Preserve the original factor when the cap does not change the proposal.
+            let factor = if capped { new_h / self.state.h } else { factor };
+            self._rescale_step_size(factor, new_h);
+        }
+        // if step size too small, then fail
+        if self.state.h.abs() < self.config.minimum_timestep {
+            return Err(DiffsolError::from(OdeSolverError::StepSizeTooSmall {
+                time: self.state.t.to_f64().unwrap(),
+            }));
+        }
+
+        Ok(new_h)
+    }
+
+    fn _rescale_step_size(&mut self, factor: Eqn::T, new_h: Eqn::T) {
         //If step size h is changed then also need to update the terms in
         //the first equation of page 9 of [1]:
         //
         //- constant c = h / (1-kappa) gamma_k term
         //- lu factorisation of (M - c * J) used in newton iteration (same equation)
 
-        let new_h = factor * self.state.h;
         self.n_equal_steps = 0;
 
         // update D using equations in section 3.2 of [1]
@@ -608,15 +633,6 @@ where
 
         self.state.h = new_h;
         self._set_c();
-
-        // if step size too small, then fail
-        if self.state.h.abs() < self.config.minimum_timestep {
-            return Err(DiffsolError::from(OdeSolverError::StepSizeTooSmall {
-                time: self.state.t.to_f64().unwrap(),
-            }));
-        }
-
-        Ok(new_h)
     }
 
     /// Set the BDF coefficient `c` of the operators for the current step size and order, which
@@ -805,8 +821,7 @@ where
         };
         if let Some(factor) = factor {
             let n_equal_steps = self.n_equal_steps;
-            // update step size ignoring the possible "step size too small" error
-            let _ = self._update_step_size(factor);
+            self._rescale_step_size(factor, factor * self.state.h);
             // landing on tstop is not a controller decision, so keep the equal-step count
             self.n_equal_steps = n_equal_steps;
         }
@@ -1202,8 +1217,9 @@ where
             self.u = Self::_compute_r(self.state.order, Eqn::T::one());
         }
 
-        // reinitialise jacobian updates as if a checkpoint was taken
-        self._jacobian_updates_at(
+        // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
+        // the next step
+        let _ = self._jacobian_updates_at(
             self.state.h * self.alpha[self.state.order],
             SolverState::Checkpoint,
             None,
@@ -1358,7 +1374,8 @@ where
 
     fn checkpoint(&mut self) -> Self::State {
         debug!("Taking checkpoint");
-        self._jacobian_updates_at(
+        // a failure resurfaces in the next step
+        let _ = self._jacobian_updates_at(
             self.state.h * self.alpha[self.state.order],
             SolverState::Checkpoint,
             None,
@@ -1417,7 +1434,7 @@ where
             if let Some(s_op) = self.s_op.as_mut() {
                 s_op.set_c(self.state.h, self.alpha[self.state.order]);
             }
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None);
+            self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
             self.prev_error_norm = None;
 
             // reinitialise tstop if needed
@@ -1434,7 +1451,15 @@ where
         // do the check now that h is known
         if std::mem::take(&mut self.jacobian_check_pending) {
             let c = self.state.h * self.alpha[self.state.order];
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None);
+            self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
+        }
+
+        // failed factorisations can be deferred (e.g. end of step or in set_state)
+        // this raises their errors here instead. Also guards against the jacobian
+        // not being set.
+        if !self.nonlinear_solver.is_jacobian_set() {
+            let c = self.state.h * self.alpha[self.state.order];
+            self._jacobian_updates_at(c, SolverState::Checkpoint, None)?;
         }
 
         self._predict_forward();
@@ -1505,8 +1530,10 @@ where
                     // newton iteration did not converge, but jacobian has already been
                     // evaluated so reduce step size by 0.3 (as per [1]) and try again
                     self.prev_error_norm = None;
-                    let new_h =
-                        self._update_step_size(<Eqn::T as FromPrimitive>::from_f64(0.3).unwrap())?;
+                    let new_h = self._update_step_size(
+                        <Eqn::T as FromPrimitive>::from_f64(0.3).unwrap(),
+                        order,
+                    )?;
                     debug!(
                         "Second convergence failure, reducing step size to {:.3e} and trying again",
                         new_h.to_f64().unwrap()
@@ -1515,7 +1542,7 @@ where
                         new_h * self.alpha[order],
                         SolverState::SecondConvergenceFail,
                         None,
-                    );
+                    )?;
 
                     // new prediction
                     self._predict_forward();
@@ -1529,7 +1556,7 @@ where
                         self.state.h * self.alpha[order],
                         SolverState::FirstConvergenceFail,
                         None,
-                    );
+                    )?;
                     convergence_fail = true;
                     // same prediction as last time
                 }
@@ -1582,12 +1609,12 @@ where
                     error_norm.to_f64().unwrap(),
                     factor.to_f64().unwrap()
                 );
-                let new_h = self._update_step_size(factor)?;
+                let new_h = self._update_step_size(factor, order)?;
                 self._jacobian_updates_at(
                     new_h * self.alpha[order],
                     SolverState::ErrorTestFail,
                     None,
-                );
+                )?;
 
                 // new prediction
                 self._predict_forward();
@@ -1709,20 +1736,11 @@ where
                 .unwrap()
                 .0;
 
-            // update order and update the U matrix
-            let order = {
-                let old_order = self.state.order;
-                let new_order = match max_index {
-                    0 => old_order - 1,
-                    1 => old_order,
-                    2 => old_order + 1,
-                    _ => unreachable!(),
-                };
-                self.state.order = new_order;
-                if max_index != 1 {
-                    self.u = Self::_compute_r(new_order, Eqn::T::one());
-                }
-                new_order
+            let order = match max_index {
+                0 => self.state.order - 1,
+                1 => self.state.order,
+                2 => self.state.order + 1,
+                _ => unreachable!(),
             };
 
             let mut factor = safety * factors[max_index];
@@ -1740,7 +1758,7 @@ where
                 // the rescale is done even if the new step size is too small, so the step record
                 // must still end with it
                 let new_h = self
-                    ._update_step_size(factor)
+                    ._update_step_size(factor, order)
                     .inspect_err(|_| self.record_h_end())?;
                 debug!(
                     "Changing step size to {:.6} and order to {}",
@@ -1781,7 +1799,9 @@ where
             self.jacobian_check_pending = true;
         } else {
             let c = self.state.h * self.alpha[self.state.order];
-            self._jacobian_updates_at(c, SolverState::StepSuccess, None);
+            // the step is accepted, so do not return an error here: a failure leaves the
+            // Jacobian unset, and the start of the next step returns it
+            let _ = self._jacobian_updates_at(c, SolverState::StepSuccess, None);
         }
         self.jacobian_update.step();
 
@@ -1896,14 +1916,14 @@ where
         // update can change, so the retries after a failure are skipped.
         let mut rhs_jacobian_at_end = !self.nonlinear_solver.is_jacobian_set();
         if rhs_jacobian_at_end {
-            self._jacobian_updates_at(step_c, SolverState::Checkpoint, Some((&end.y, end.t)));
+            self._jacobian_updates_at(step_c, SolverState::Checkpoint, Some((&end.y, end.t)))?;
         }
         // the schedule's update at the end of a forward step, in reverse: at the start of the
         // step's pull back, update the matrix if due, and advance the schedule
         rhs_jacobian_at_end |= self
             .jacobian_update
             .check_rhs_jacobian_update(step_c, &SolverState::StepSuccess);
-        self._jacobian_updates_at(step_c, SolverState::StepSuccess, Some((&end.y, end.t)));
+        self._jacobian_updates_at(step_c, SolverState::StepSuccess, Some((&end.y, end.t)))?;
         self.jacobian_update.step();
 
         solve_with_jacobian_updates(
@@ -1924,7 +1944,7 @@ where
             },
             |s, state| {
                 if rhs_jacobian_at_end {
-                    return false;
+                    return Ok(false);
                 }
                 rhs_jacobian_at_end = s.jacobian_update.check_rhs_jacobian_update(step_c, &state);
                 s._jacobian_updates_at(step_c, state, Some((&end.y, end.t)))

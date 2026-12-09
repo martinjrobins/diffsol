@@ -478,7 +478,7 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 let m_dd = MatrixOp::new(m_dd);
                 let mut solver = <Eqn::M as DefaultSolver>::LS::default();
                 solver.set_problem(&m_dd);
-                LinearSolver::set_linearisation(&mut solver, &m_dd, &lambda_d, t0);
+                LinearSolver::set_linearisation(&mut solver, &m_dd, &lambda_d, t0)?;
                 LaLinearSolver::solve_transpose_in_place(&solver, &mut lambda_d)?;
 
                 // -f_dv^T lambda_d, in the algebraic rows of -f_y^T (lambda_d, 0)
@@ -494,7 +494,7 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 let f_av = MatrixOp::new(f_av);
                 let mut solver = <Eqn::M as DefaultSolver>::LS::default();
                 solver.set_problem(&f_av);
-                LinearSolver::set_linearisation(&mut solver, &f_av, &lambda_a, t0);
+                LinearSolver::set_linearisation(&mut solver, &f_av, &lambda_a, t0)?;
                 LaLinearSolver::solve_transpose_in_place(&solver, &mut lambda_a)?;
                 lambda_a.scatter(&algebraic, &mut lambda);
                 // y_a is solved for, so its initial value does not matter

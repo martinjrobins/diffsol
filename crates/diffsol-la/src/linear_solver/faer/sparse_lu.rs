@@ -22,6 +22,9 @@ struct SparseLu<T: FaerScalar> {
     a: FaerSparseMat<T>,
     symbolic: SymbolicLu<IndexType>,
     numeric: Vec<NumericLu<IndexType, T>>,
+    /// `true` only if the last [`SparseLu::factor`] succeeded for all batches; otherwise
+    /// `numeric` may not hold valid factors and a solve must not read them.
+    factored: bool,
     factor_scratch: MemBuffer,
     solve_scratch: RefCell<MemBuffer>,
 }
@@ -44,6 +47,7 @@ impl<T: FaerScalar> SparseLu<T> {
             numeric: (0..a.data.len()).map(|_| NumericLu::new()).collect(),
             a,
             symbolic,
+            factored: false,
             factor_scratch,
             solve_scratch,
         }
@@ -53,9 +57,13 @@ impl<T: FaerScalar> SparseLu<T> {
         self.numeric.len()
     }
 
-    fn factor(&mut self) {
+    /// Factorise each batch of `a`. Returns an error if faer cannot factorise a batch, for
+    /// example if the matrix is structurally singular.
+    fn factor(&mut self) -> Result<(), LaError> {
+        self.factored = false;
         let par = self.a.context.par;
-        for (numeric, block) in self.numeric.iter_mut().zip(self.a.data.iter()) {
+        for (batch, (numeric, block)) in self.numeric.iter_mut().zip(self.a.data.iter()).enumerate()
+        {
             self.symbolic
                 .factorize_numeric_lu(
                     numeric,
@@ -64,8 +72,12 @@ impl<T: FaerScalar> SparseLu<T> {
                     MemStack::new(&mut self.factor_scratch),
                     Default::default(),
                 )
-                .expect("Failed to factorise matrix");
+                .map_err(|e| {
+                    linear_solver_error!(LuFactorisationFailed, format!("batch {batch}: {e}"))
+                })?;
         }
+        self.factored = true;
+        Ok(())
     }
 
     fn solve_block(&self, batch: usize, rhs: faer::MatMut<'_, T>, par: faer::Par, transpose: bool) {
@@ -108,10 +120,10 @@ impl<T: FaerScalar> LinearSolver<FaerSparseMat<T>> for FaerSparseLU<T> {
     >(
         &mut self,
         op: &C,
-    ) {
+    ) -> Result<(), LaError> {
         let lu = self.lu.as_mut().expect("Matrix not set");
         op.matrix_inplace(&mut lu.a);
-        lu.factor();
+        lu.factor()
     }
 
     fn solve_in_place(&self, x: &mut FaerVec<T>) -> Result<(), LaError> {
@@ -135,7 +147,7 @@ impl<T: FaerScalar> LinearSolver<FaerSparseMat<T>> for FaerSparseLU<T> {
 
 impl<T: FaerScalar> FaerSparseLU<T> {
     fn solve_in_place_impl(&self, x: &mut FaerVec<T>, transpose: bool) -> Result<(), LaError> {
-        let Some(lu) = self.lu.as_ref() else {
+        let Some(lu) = self.lu.as_ref().filter(|lu| lu.factored) else {
             return Err(linear_solver_error!(LuNotInitialized));
         };
         x.context
@@ -170,4 +182,11 @@ mod tests {
         FaerSparseLU<f32>,
         FaerContext::with_nbatch(2)
     );
+
+    #[test]
+    fn test_singular_sparse_lu() {
+        use crate::linear_solver::tests::test_singular_lu_solve;
+        test_singular_lu_solve::<FaerSparseMat<f64>, FaerSparseLU<f64>>();
+        test_singular_lu_solve::<FaerSparseMat<f32>, FaerSparseLU<f32>>();
+    }
 }

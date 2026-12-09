@@ -111,7 +111,7 @@ impl<T: FaerScalar> LinearSolver<FaerMat<T>> for LU<T> {
     fn set_linearisation<C: LinearOp<T = T, V = FaerVec<T>, M = FaerMat<T>, C = FaerContext>>(
         &mut self,
         op: &C,
-    ) {
+    ) -> Result<(), LaError> {
         let matrix = self.matrix.as_mut().expect("Matrix not set");
         op.matrix_inplace(matrix);
         let nc = matrix.ncols();
@@ -119,6 +119,7 @@ impl<T: FaerScalar> LinearSolver<FaerMat<T>> for LU<T> {
         self.lu = (0..matrix.context.nbatch())
             .map(|b| PackedLu::new(matrix.data.rb().subcols(b * nc, nc), par))
             .collect();
+        Ok(())
     }
 
     fn solve_in_place(&self, x: &mut FaerVec<T>) -> Result<(), LaError> {
