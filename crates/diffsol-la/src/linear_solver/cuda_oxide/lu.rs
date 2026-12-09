@@ -67,11 +67,13 @@ impl<T: ScalarCuda> Default for OxideLU<T> {
     fn default() -> Self {
         let handle = {
             let mut handle = MaybeUninit::uninit();
-            // SAFETY: `handle` is a valid out-pointer; the status is checked.
-            unsafe {
-                check(cusolverDnCreate(handle.as_mut_ptr()), "cusolverDnCreate");
-                handle.assume_init()
-            }
+            // SAFETY: `handle` is a valid out-pointer.
+            check(
+                unsafe { cusolverDnCreate(handle.as_mut_ptr()) },
+                "cusolverDnCreate",
+            );
+            // SAFETY: `check` panics unless `cusolverDnCreate` succeeded, so it wrote the handle.
+            unsafe { handle.assume_init() }
         };
         Self {
             matrix: None,
@@ -282,12 +284,12 @@ impl<T: ScalarCuda> OxideLU<T> {
                         n,
                         transpose,
                         nrhs,
-                        a.add(lu_b * nrows * ncols),
+                        a.wrapping_add(lu_b * nrows * ncols),
                         lda,
-                        piv.add(lu_b * nrows),
-                        xp.add(b * x_nstates),
+                        piv.wrapping_add(lu_b * nrows),
+                        xp.wrapping_add(b * x_nstates),
                         n,
-                        info.add(lu_b),
+                        info.wrapping_add(lu_b),
                     ),
                     "getrs",
                 );
@@ -412,11 +414,11 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
                             self.handle,
                             m,
                             n,
-                            a.add(b * nrows * ncols),
+                            a.wrapping_add(b * nrows * ncols),
                             lda,
                             ws,
-                            piv.add(b * nrows),
-                            info.add(b),
+                            piv.wrapping_add(b * nrows),
+                            info.wrapping_add(b),
                         ),
                         "getrf",
                     );

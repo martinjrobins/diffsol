@@ -77,8 +77,8 @@ pub(crate) fn alloc_zeros<T: ScalarCuda>(ctx: &CudaContext, len: usize) -> CudaS
 /// # Safety
 /// The caller must write every element before any read.
 pub(crate) unsafe fn alloc_lanes<T: ScalarCuda>(ctx: &CudaContext, nstates: usize) -> CudaSlice<T> {
-    ctx.stream
-        .alloc::<T>(nstates * ctx.nbatch())
+    // SAFETY: the caller guarantees that every element is written before any read
+    unsafe { ctx.stream.alloc::<T>(nstates * ctx.nbatch()) }
         .expect("Failed to allocate device memory")
 }
 
@@ -471,16 +471,17 @@ where
         }
     }
 
-    // SAFETY: `out` is one `u64` cell and `readback_ptr` one pinned `u64`; the event completes
-    // the copy before the read.
-    let value = unsafe {
-        let dst = std::slice::from_raw_parts_mut(scratch.readback_ptr, 1);
-        result::memcpy_dtoh_async(dst, out, stream.cu_stream())
-            .and_then(|()| scratch.done.record(stream))
-            .and_then(|()| scratch.done.synchronize())
-            .expect("Failed to copy reduction output");
-        std::ptr::read_volatile(scratch.readback_ptr)
-    };
+    // SAFETY: `readback_ptr` is one pinned `u64` that `scratch` owns, and `scratch` is locked,
+    // so nothing else uses it.
+    let dst = unsafe { std::slice::from_raw_parts_mut(scratch.readback_ptr, 1) };
+    // SAFETY: `out` is one `u64` cell, and the event below completes the copy into `dst` before
+    // the read.
+    unsafe { result::memcpy_dtoh_async(dst, out, stream.cu_stream()) }
+        .and_then(|()| scratch.done.record(stream))
+        .and_then(|()| scratch.done.synchronize())
+        .expect("Failed to copy reduction output");
+    // SAFETY: the copy into the pinned cell is complete (the event synchronized above).
+    let value = unsafe { std::ptr::read_volatile(scratch.readback_ptr) };
     f64::from_bits(value)
 }
 

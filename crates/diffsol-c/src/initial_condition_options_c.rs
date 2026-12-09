@@ -12,6 +12,8 @@ pub unsafe extern "C" fn diffsol_ic_options_free(options: *mut InitialConditionS
         c_invalid_arg!("ic options is null");
         return;
     }
+    // SAFETY: `options` is not null, and the caller guarantees it came from `Box::into_raw` in
+    // this library and was not freed before
     unsafe {
         drop(Box::from_raw(options));
     }
