@@ -595,7 +595,11 @@ where
                         return Err(self.rk.last_solve_fail(nonlinear_failures + 1));
                     } else {
                         // newton iteration did not converge and jacobian has been updated, so we reduce step size and try again
-                        h *= Eqn::T::from_f64(0.3).unwrap();
+                        h = super::config::limit_timestep(
+                            h,
+                            Eqn::T::from_f64(0.3).unwrap(),
+                            self.config.maximum_timestep,
+                        )?;
                         debug!(
                             "Second convergence failure, reducing step size to {:.3e} and trying again",
                             h.to_f64().unwrap()
@@ -659,7 +663,7 @@ where
                 debug!("Step accepted with error norm {}", error_norm,);
                 break (factor, error_norm);
             }
-            h *= factor;
+            h = super::config::limit_timestep(h, factor, self.config.maximum_timestep)?;
             debug!(
                 "Step rejected with error norm {}, reducing step size to {} and trying again",
                 error_norm, h,
@@ -679,8 +683,12 @@ where
         };
 
         // accept the step
-        let new_h = h * factor;
-        if factor != Eqn::T::one() {
+        let new_h = if fixed_step {
+            h
+        } else {
+            super::config::limit_timestep(h, factor, self.config.maximum_timestep)?
+        };
+        if new_h != h || (factor != Eqn::T::one() && new_h == h * factor) {
             self.reset_etas_timestep_change();
         }
 
