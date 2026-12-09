@@ -579,14 +579,37 @@ where
         Ok(did_update)
     }
 
-    fn _update_step_size(&mut self, factor: Eqn::T) -> Result<Eqn::T, DiffsolError> {
+    fn _update_step_size(&mut self, factor: Eqn::T, order: usize) -> Result<Eqn::T, DiffsolError> {
+        let new_h =
+            super::config::limit_timestep(self.state.h, factor, self.config.maximum_timestep)?;
+        let capped = new_h != factor * self.state.h;
+        let order_changed = order != self.state.order;
+        if order_changed {
+            self.state.order = order;
+            self.u = Self::_compute_r(order, Eqn::T::one());
+        }
+        if !capped || new_h != self.state.h || order_changed {
+            // Preserve the original factor when the cap does not change the proposal.
+            let factor = if capped { new_h / self.state.h } else { factor };
+            self._rescale_step_size(factor, new_h);
+        }
+        // if step size too small, then fail
+        if self.state.h.abs() < self.config.minimum_timestep {
+            return Err(DiffsolError::from(OdeSolverError::StepSizeTooSmall {
+                time: self.state.t.to_f64().unwrap(),
+            }));
+        }
+
+        Ok(new_h)
+    }
+
+    fn _rescale_step_size(&mut self, factor: Eqn::T, new_h: Eqn::T) {
         //If step size h is changed then also need to update the terms in
         //the first equation of page 9 of [1]:
         //
         //- constant c = h / (1-kappa) gamma_k term
         //- lu factorisation of (M - c * J) used in newton iteration (same equation)
 
-        let new_h = factor * self.state.h;
         self.n_equal_steps = 0;
 
         // update D using equations in section 3.2 of [1]
@@ -610,15 +633,6 @@ where
 
         self.state.h = new_h;
         self._set_c();
-
-        // if step size too small, then fail
-        if self.state.h.abs() < self.config.minimum_timestep {
-            return Err(DiffsolError::from(OdeSolverError::StepSizeTooSmall {
-                time: self.state.t.to_f64().unwrap(),
-            }));
-        }
-
-        Ok(new_h)
     }
 
     /// Set the BDF coefficient `c` of the operators for the current step size and order, which
@@ -807,8 +821,7 @@ where
         };
         if let Some(factor) = factor {
             let n_equal_steps = self.n_equal_steps;
-            // update step size ignoring the possible "step size too small" error
-            let _ = self._update_step_size(factor);
+            self._rescale_step_size(factor, factor * self.state.h);
             // landing on tstop is not a controller decision, so keep the equal-step count
             self.n_equal_steps = n_equal_steps;
         }
@@ -1517,8 +1530,10 @@ where
                     // newton iteration did not converge, but jacobian has already been
                     // evaluated so reduce step size by 0.3 (as per [1]) and try again
                     self.prev_error_norm = None;
-                    let new_h =
-                        self._update_step_size(<Eqn::T as FromPrimitive>::from_f64(0.3).unwrap())?;
+                    let new_h = self._update_step_size(
+                        <Eqn::T as FromPrimitive>::from_f64(0.3).unwrap(),
+                        order,
+                    )?;
                     debug!(
                         "Second convergence failure, reducing step size to {:.3e} and trying again",
                         new_h.to_f64().unwrap()
@@ -1594,7 +1609,7 @@ where
                     error_norm.to_f64().unwrap(),
                     factor.to_f64().unwrap()
                 );
-                let new_h = self._update_step_size(factor)?;
+                let new_h = self._update_step_size(factor, order)?;
                 self._jacobian_updates_at(
                     new_h * self.alpha[order],
                     SolverState::ErrorTestFail,
@@ -1721,20 +1736,11 @@ where
                 .unwrap()
                 .0;
 
-            // update order and update the U matrix
-            let order = {
-                let old_order = self.state.order;
-                let new_order = match max_index {
-                    0 => old_order - 1,
-                    1 => old_order,
-                    2 => old_order + 1,
-                    _ => unreachable!(),
-                };
-                self.state.order = new_order;
-                if max_index != 1 {
-                    self.u = Self::_compute_r(new_order, Eqn::T::one());
-                }
-                new_order
+            let order = match max_index {
+                0 => self.state.order - 1,
+                1 => self.state.order,
+                2 => self.state.order + 1,
+                _ => unreachable!(),
             };
 
             let mut factor = safety * factors[max_index];
@@ -1752,7 +1758,7 @@ where
                 // the rescale is done even if the new step size is too small, so the step record
                 // must still end with it
                 let new_h = self
-                    ._update_step_size(factor)
+                    ._update_step_size(factor, order)
                     .inspect_err(|_| self.record_h_end())?;
                 debug!(
                     "Changing step size to {:.6} and order to {}",
