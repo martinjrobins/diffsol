@@ -21,7 +21,7 @@ mod tests {
         let op = diagonal_op_n::<M>(n, 2.0, ctx);
         let mut s = LS::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let b = ctx.vector_from_element::<FaerVec<f64>>(n, 1.0);
         let x = s.solve(&b).unwrap();
         let a = M::from_diagonal(&b);

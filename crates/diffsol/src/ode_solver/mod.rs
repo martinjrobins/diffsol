@@ -1018,6 +1018,39 @@ pub(crate) mod tests {
         check(problem.tsit45().unwrap());
     }
 
+    #[test]
+    fn max_timestep_caps_adaptive_steps() {
+        use crate::ode_equations::test_models::exponential_decay::exponential_decay_problem;
+
+        fn check<'a, Eqn: OdeEquations<T = f64> + 'a>(
+            mut solver: impl OdeSolverMethod<'a, Eqn>,
+            direction: f64,
+        ) {
+            let cap = *solver.config().as_base_ref().maximum_timestep;
+            for _ in 0..12 {
+                assert!(solver.state().h.abs() <= cap);
+                let t = solver.state().t;
+                solver.step().unwrap();
+                let dt = direction * (solver.state().t - t);
+                assert!(dt > 0.0 && dt <= cap * (1.0 + 1e-10));
+            }
+
+            let stop_step = 2.0 * cap * direction;
+            *solver.state_mut().h = 2.0 * stop_step;
+            solver.set_stop_time(solver.state().t + stop_step).unwrap();
+            assert!((solver.state().h / stop_step - 1.0).abs() < 1e-12);
+        }
+
+        for direction in [1.0, -1.0] {
+            let (mut problem, _) = exponential_decay_problem::<NalgebraMat<f64>>(false);
+            problem.h0 = direction;
+            problem.ode_options.max_timestep = 0.001;
+            check(problem.bdf::<NalgebraLU<f64>>().unwrap(), direction);
+            check(problem.tr_bdf2::<NalgebraLU<f64>>().unwrap(), direction);
+            check(problem.tsit45().unwrap(), direction);
+        }
+    }
+
     pub fn test_config<'a, Eqn: OdeEquations + 'a, Method: OdeSolverMethod<'a, Eqn>>(
         mut s: Method,
     ) {
@@ -2086,6 +2119,7 @@ pub(crate) mod tests {
         let (mut problem, _soln) = exponential_decay_problem::<M>(false);
         problem.h0 = h;
         problem.ode_options.fixed_step = true;
+        problem.ode_options.max_timestep = h / 2.0;
 
         let mut tsit45 = problem.tsit45().unwrap();
         tsit45.step().unwrap();

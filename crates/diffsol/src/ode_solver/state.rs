@@ -183,7 +183,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut result = Ok(());
         debug!("Setting consistent initial conditions at t = {}", self.t);
         for _ in 0..ode_problem.ic_options.max_linear_solver_setups {
-            root_solver.reset_jacobian(&f, &y_tmp, *self.t);
+            root_solver.reset_jacobian(&f, &y_tmp, *self.t)?;
             result = root_solver.solve_in_place(&f, &mut y_tmp, *self.t, &yerr, &mut convergence);
             match &result {
                 Ok(()) => break,
@@ -254,7 +254,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut yerr = y.clone();
         let mut result = Ok(());
         for _ in 0..ode_problem.ic_options.max_linear_solver_setups {
-            root_solver.reset_jacobian(&f, &y, *self.t);
+            root_solver.reset_jacobian(&f, &y, *self.t)?;
             result = root_solver.solve_in_place(&f, &mut y, *self.t, &yerr, &mut convergence);
             match &result {
                 Ok(()) => break,
@@ -805,6 +805,16 @@ impl<V: Vector> StateRefMut<'_, V> {
             *self.h = -*self.h;
         }
     }
+
+    pub(crate) fn cap_initial_step_size(
+        &mut self,
+        options: &crate::OdeSolverOptions<V::T>,
+    ) -> Result<(), DiffsolError> {
+        if !options.fixed_step {
+            *self.h = super::config::limit_timestep(*self.h, V::T::one(), options.max_timestep)?;
+        }
+        Ok(())
+    }
 }
 
 /// State for the ODE solver, containing:
@@ -907,6 +917,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     {
         let mut ret = Self::new_without_initialise(ode_problem)?;
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
@@ -934,6 +946,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             ret.as_mut().set_consistent(ode_problem, &mut root_solver)?;
         }
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
@@ -956,6 +970,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             .rhs()
             .call_inplace(state.s, *state.t, state.ds);
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
@@ -994,6 +1010,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             )?;
         }
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 

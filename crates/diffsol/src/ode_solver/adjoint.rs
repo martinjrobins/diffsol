@@ -713,7 +713,7 @@ where
                 &rhs_jac_aa.block,
                 &self.tmp_algebraic,
                 Eqn::T::zero(),
-            );
+            )?;
         };
 
         // if there is a mass matrix, setup the solver for M_dd*^-1
@@ -725,7 +725,7 @@ where
                 &mass_dd.block,
                 &self.tmp_differential,
                 Eqn::T::zero(),
-            );
+            )?;
         }
 
         // tmp_nout = all
