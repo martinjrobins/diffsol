@@ -356,7 +356,6 @@ pub mod ode_solver;
 /// - [Closure] for wrapping user-provided closures
 /// - [LinearClosure] for linear operators
 /// - [ConstantClosure] for constants
-/// - [MatrixOp] for explicit matrix operators
 pub mod op;
 
 /// Scalar types and traits.
@@ -468,7 +467,7 @@ pub use op::stoch::{StochOp, StochOpKind};
 pub use op::{
     closure::Closure, closure_with_adjoint::ClosureWithAdjoint, constant_closure::ConstantClosure,
     constant_closure_with_adjoint::ConstantClosureWithAdjoint, linear_closure::LinearClosure,
-    matrix::MatrixOp, unit::UnitCallable, BuilderOp, Op, ParameterisedOp,
+    unit::UnitCallable, BuilderOp, Op, ParameterisedOp,
 };
 #[cfg(feature = "autodiff")]
 pub use op::{

@@ -12,6 +12,8 @@ pub struct InitialConditionSolverOptionsSnapshot {
     pub max_linear_solver_setups: usize,
     pub step_reduction_factor: f64,
     pub armijo_constant: f64,
+    #[serde(default)]
+    pub set_alg_dv: bool,
 }
 
 impl InitialConditionSolverOptionsSnapshot {
@@ -23,6 +25,7 @@ impl InitialConditionSolverOptionsSnapshot {
             max_linear_solver_setups: solve.ic_max_linear_solver_setups(),
             step_reduction_factor: solve.ic_step_reduction_factor(),
             armijo_constant: solve.ic_armijo_constant(),
+            set_alg_dv: solve.ic_set_alg_dv(),
         }
     }
 
@@ -33,6 +36,7 @@ impl InitialConditionSolverOptionsSnapshot {
         solve.set_ic_max_linear_solver_setups(self.max_linear_solver_setups);
         solve.set_ic_step_reduction_factor(self.step_reduction_factor);
         solve.set_ic_armijo_constant(self.armijo_constant);
+        solve.set_ic_set_alg_dv(self.set_alg_dv);
     }
 }
 
@@ -96,6 +100,15 @@ impl InitialConditionSolverOptions {
         self.guard()?.solve.set_ic_armijo_constant(value);
         Ok(())
     }
+    /// If true, the consistent initialisation also calculates the time derivative of the
+    /// algebraic states. If false, it is set to zero (default: false).
+    pub fn get_set_alg_dv(&self) -> Result<bool, DiffsolRtError> {
+        Ok(self.guard()?.solve.ic_set_alg_dv())
+    }
+    pub fn set_set_alg_dv(&self, value: bool) -> Result<(), DiffsolRtError> {
+        self.guard()?.solve.set_ic_set_alg_dv(value);
+        Ok(())
+    }
 }
 
 impl Serialize for InitialConditionSolverOptions {
@@ -146,6 +159,8 @@ mod tests {
             options.set_max_linear_solver_setups(19).unwrap();
             options.set_step_reduction_factor(0.5).unwrap();
             options.set_armijo_constant(1e-4).unwrap();
+            assert!(!options.get_set_alg_dv().unwrap());
+            options.set_set_alg_dv(true).unwrap();
 
             assert!(options.get_use_linesearch().unwrap());
             assert_eq!(options.get_max_linesearch_iterations().unwrap(), 13);
@@ -153,6 +168,7 @@ mod tests {
             assert_eq!(options.get_max_linear_solver_setups().unwrap(), 19);
             assert_eq!(options.get_step_reduction_factor().unwrap(), 0.5);
             assert_eq!(options.get_armijo_constant().unwrap(), 1e-4);
+            assert!(options.get_set_alg_dv().unwrap());
 
             let value = serde_json::to_value(&options).unwrap();
             assert_eq!(value["use_linesearch"], true);
@@ -161,6 +177,7 @@ mod tests {
             assert_eq!(value["max_linear_solver_setups"], 19);
             assert_eq!(value["step_reduction_factor"], 0.5);
             assert_eq!(value["armijo_constant"], 1e-4);
+            assert_eq!(value["set_alg_dv"], true);
         }
     }
 }

@@ -291,6 +291,67 @@ pub fn exponential_decay_problem_with_mass<M: Matrix + 'static>(
     (problem, soln)
 }
 
+// mass matrix M = diag(2, 1, 1, ...)
+fn exponential_decay_mass_non_unit<M: Matrix>(
+    x: &[M::T],
+    p: &[M::T],
+    t: M::T,
+    beta: M::T,
+    y: &mut [M::T],
+) {
+    exponential_decay_mass::<M>(x, p, t, beta, y);
+    y[0] += x[0];
+}
+
+/// Exponential decay `M dy/dt = -a y` with sensitivities, and a mass matrix
+/// `M = diag(2, 1)` that is not singular and not the identity (p = [a, y0]).
+#[allow(clippy::type_complexity)]
+pub fn exponential_decay_problem_sens_with_non_unit_mass<M: Matrix + 'static>() -> (
+    OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>>,
+    OdeSolverSolution<M::V>,
+) {
+    let k = 0.1;
+    let y0 = 1.0;
+    let problem = OdeBuilder::<M>::new()
+        .p([k, y0])
+        .sens_rtol(1e-6)
+        .sens_atol([1e-6, 1e-6])
+        .rhs_sens_implicit(
+            exponential_decay::<M>,
+            exponential_decay_jacobian::<M>,
+            exponential_decay_sens_batched::<M>,
+        )
+        .init_sens(
+            exponential_decay_init::<M>,
+            exponential_decay_init_sens_batched::<M>,
+            2,
+        )
+        .mass(exponential_decay_mass_non_unit::<M>)
+        .build()
+        .unwrap();
+    // y_0 = y0 exp(-a t / 2), y_1 = y0 exp(-a t)
+    let mut soln = OdeSolverSolution::default();
+    for i in 0..10 {
+        let t = i as f64;
+        let rates = [k / 2.0, k];
+        let v = |f: &dyn Fn(f64) -> f64| {
+            M::V::from_vec(
+                rates
+                    .iter()
+                    .map(|&r| M::T::from_f64(f(r)).unwrap())
+                    .collect(),
+                problem.context().clone(),
+            )
+        };
+        let y = v(&|r| y0 * (-r * t).exp());
+        // d/da: y0 * (-t * r / a) * exp(-r t)
+        let ypk = v(&|r| y0 * (-t * r / k) * (-r * t).exp());
+        let ypy0 = v(&|r| (-r * t).exp());
+        soln.push_sens(y, M::T::from_f64(t).unwrap(), &[ypk, ypy0]);
+    }
+    (problem, soln)
+}
+
 #[allow(clippy::type_complexity)]
 pub fn exponential_decay_problem_with_root<M: Matrix + 'static>(
     use_coloring: bool,

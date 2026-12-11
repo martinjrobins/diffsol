@@ -246,6 +246,7 @@ pub mod error_c;
 ///   [InitialConditionSolverOptions::get_max_linear_solver_setups].
 /// - Step control: [InitialConditionSolverOptions::get_step_reduction_factor],
 ///   [InitialConditionSolverOptions::get_armijo_constant].
+/// - Derivative of the algebraic states: [InitialConditionSolverOptions::get_set_alg_dv].
 ///
 /// Also includes [InitialConditionSolverOptionsSnapshot], a serializable snapshot used
 /// for serde round-tripping of solver configuration.

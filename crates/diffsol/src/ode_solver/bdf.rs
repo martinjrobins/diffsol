@@ -2413,7 +2413,7 @@ mod test {
         number_of_calls: 170
         number_of_jac_muls: 2
         number_of_matrix_evals: 1
-        number_of_jac_adj_muls: 129
+        number_of_jac_adj_muls: 128
         "###);
     }
 
@@ -2466,7 +2466,7 @@ mod test {
         number_of_calls: 531
         number_of_jac_muls: 2
         number_of_matrix_evals: 1
-        number_of_jac_adj_muls: 639
+        number_of_jac_adj_muls: 638
         "###);
     }
 
@@ -2548,6 +2548,11 @@ mod test {
             // [1, 1, 1] is a constant solution of the adjoint, as the states sum to a constant
             state.as_mut().s.set_index(1, lambda0);
             state.as_mut().sg.fill(lambda0);
+            // the change to s makes ds inconsistent
+            state
+                .as_mut()
+                .set_consistent_augmented::<LS, _, _>(&problem, &mut adjoint_eqn)
+                .unwrap();
             let adjoint = problem
                 .bdf_solver_adjoint_from_state::<LS, _>(state, adjoint_eqn)
                 .unwrap();
@@ -2674,10 +2679,10 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 159
-        number_of_jac_muls: 15
-        number_of_matrix_evals: 5
-        number_of_jac_adj_muls: 105
+        number_of_calls: 146
+        number_of_jac_muls: 9
+        number_of_matrix_evals: 3
+        number_of_jac_adj_muls: 101
         "###);
     }
 
@@ -2715,10 +2720,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 295
-        number_of_jac_muls: 12
-        number_of_matrix_evals: 4
-        number_of_jac_adj_muls: 400
+        number_of_calls: 294
+        number_of_jac_muls: 9
+        number_of_matrix_evals: 3
+        number_of_jac_adj_muls: 396
         "###);
     }
 
@@ -2790,7 +2795,7 @@ mod test {
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
         number_of_calls: 67
-        number_of_jac_muls: 74
+        number_of_jac_muls: 75
         number_of_matrix_evals: 3
         number_of_jac_adj_muls: 0
         "###);
@@ -2919,7 +2924,7 @@ mod test {
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
         number_of_calls: 527
-        number_of_jac_muls: 680
+        number_of_jac_muls: 681
         number_of_matrix_evals: 21
         number_of_jac_adj_muls: 0
         "###);

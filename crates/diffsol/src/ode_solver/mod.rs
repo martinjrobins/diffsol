@@ -1480,6 +1480,26 @@ pub(crate) mod tests {
         );
     }
 
+    /// Make an adjoint state consistent after a change to it, with the default linear solver.
+    pub fn make_adjoint_state_consistent<'a, Eqn, S>(
+        problem: &OdeSolverProblem<Eqn>,
+        state: &mut S::State,
+        adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
+    ) where
+        Eqn: OdeEquationsImplicitAdjoint + 'a,
+        Eqn::M: DefaultSolver,
+        S: OdeSolverMethod<'a, Eqn>,
+    {
+        state
+            .as_mut()
+            .set_consistent::<<Eqn::M as DefaultSolver>::LS, _>(problem)
+            .unwrap();
+        state
+            .as_mut()
+            .set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(problem, adjoint_eqn)
+            .unwrap();
+    }
+
     pub fn test_solve_adjoint_with_single_reset_root<
         'a,
         Eqn,
@@ -1568,6 +1588,12 @@ pub(crate) mod tests {
                 problem.integrate_out,
             )
             .unwrap();
+        // the reset changes the state, so make it consistent again
+        make_adjoint_state_consistent(
+            problem,
+            &mut missing_metadata_adjoint_state,
+            &mut missing_metadata_adjoint_eqn,
+        );
         let missing_metadata_adjoint =
             build_adjoint_from_state(missing_metadata_adjoint_state, missing_metadata_adjoint_eqn)
                 .unwrap();
@@ -1580,6 +1606,39 @@ pub(crate) mod tests {
             format!("{missing_metadata_err:?}").contains("Missing reset root metadata"),
             "expected missing reset metadata error, got {missing_metadata_err:?}",
         );
+
+        // the solver-level adjoint reset changes s, so it must also make ds consistent
+        {
+            let reset_checkpointers = adjoint_checkpointers.clone();
+            let fwd_state_minus = reset_checkpointers[0].last_checkpoint().clone();
+            let fwd_state_plus = reset_checkpointers[1].first_checkpoint().clone();
+            let reset_root_idx = reset_checkpointers[0].terminal_reset_root_idx().unwrap();
+            let reset_solver = use_replay_solver.then(|| post_reset_solver.clone());
+            let mut reset_adjoint_eqn = problem
+                .adjoint_equations(reset_checkpointers, reset_solver, None)
+                .unwrap();
+            let reset_adjoint_state = build_adjoint_state(&mut reset_adjoint_eqn).unwrap();
+            let mut reset_adjoint =
+                build_adjoint_from_state(reset_adjoint_state, reset_adjoint_eqn).unwrap();
+            let s_before = reset_adjoint.state().s.clone();
+            reset_adjoint
+                .apply_reset_with_adjoint(
+                    reset_root_idx,
+                    fwd_state_minus.as_ref(),
+                    fwd_state_plus.as_ref(),
+                )
+                .unwrap();
+            let (state, adjoint_eqn) = reset_adjoint.state_and_augmented_eqn_mut().unwrap();
+            assert_ne!(
+                state.s.clone_as_vec(),
+                s_before.clone_as_vec(),
+                "the reset should change s"
+            );
+            let expected_ds = adjoint_eqn.rhs().call(state.s, *state.t);
+            state
+                .ds
+                .assert_eq_st(&expected_ds, Eqn::T::from_f64(1e-12).unwrap());
+        }
 
         // now build the correct adjoint and check that it produces the correct gradient
         let adjoint_solver = use_replay_solver.then_some(post_reset_solver);
@@ -1596,6 +1655,8 @@ pub(crate) mod tests {
                 problem.integrate_out,
             )
             .unwrap();
+        // the reset changes the state, so make it consistent again
+        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap();
 
@@ -1716,6 +1777,8 @@ pub(crate) mod tests {
                 problem.integrate_out,
             )
             .unwrap();
+        // the reset changes the state, so make it consistent again
+        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint
             .solve_adjoint_backwards_pass(times, dgdu_refs.as_slice())
@@ -1849,6 +1912,8 @@ pub(crate) mod tests {
                 problem.integrate_out,
             )
             .unwrap();
+        // the reset changes the state, so make it consistent again
+        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap();
 
@@ -1991,6 +2056,8 @@ pub(crate) mod tests {
                 problem.integrate_out,
             )
             .unwrap();
+        // the reset changes the state, so make it consistent again
+        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint
             .solve_adjoint_backwards_pass(times, dgdu_eval_refs.as_slice())

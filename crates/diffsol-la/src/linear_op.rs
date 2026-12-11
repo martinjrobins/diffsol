@@ -1,4 +1,4 @@
-use crate::{Context, IndexType, Matrix, Scalar, Vector};
+use crate::{matrix::sparsity::MatrixSparsityRef, Context, IndexType, Matrix, Scalar, Vector};
 
 /// A linear operator `A` for use with the [crate::LinearSolver] trait.
 ///
@@ -33,5 +33,36 @@ pub trait LinearOp {
     /// The sparsity pattern of the operator's matrix, or `None` if dense.
     fn sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
         None
+    }
+}
+
+/// A [LinearOp] for a fixed matrix `A`, so that a linear solver can factorise a matrix that is
+/// already assembled (see [crate::LinearSolver::set_matrix]).
+pub struct MatrixLinearOp<'a, M: Matrix>(pub &'a M);
+
+impl<M: Matrix> LinearOp for MatrixLinearOp<'_, M> {
+    type T = M::T;
+    type V = M::V;
+    type M = M;
+    type C = M::C;
+
+    fn nrows(&self) -> IndexType {
+        self.0.nrows()
+    }
+
+    fn ncols(&self) -> IndexType {
+        self.0.ncols()
+    }
+
+    fn context(&self) -> &Self::C {
+        self.0.context()
+    }
+
+    fn matrix_inplace(&self, y: &mut Self::M) {
+        y.copy_from(self.0);
+    }
+
+    fn sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+        self.0.sparsity().map(|s| s.to_owned())
     }
 }

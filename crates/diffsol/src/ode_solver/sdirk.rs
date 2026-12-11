@@ -1118,7 +1118,7 @@ mod test {
         number_of_calls: 430
         number_of_jac_muls: 10
         number_of_matrix_evals: 5
-        number_of_jac_adj_muls: 138
+        number_of_jac_adj_muls: 137
         "###);
     }
 
@@ -1137,10 +1137,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 511
-        number_of_jac_muls: 12
-        number_of_matrix_evals: 4
-        number_of_jac_adj_muls: 629
+        number_of_calls: 510
+        number_of_jac_muls: 9
+        number_of_matrix_evals: 3
+        number_of_jac_adj_muls: 625
         "###);
     }
 
@@ -1157,10 +1157,10 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 375
-        number_of_jac_muls: 30
-        number_of_matrix_evals: 10
-        number_of_jac_adj_muls: 117
+        number_of_calls: 300
+        number_of_jac_muls: 21
+        number_of_matrix_evals: 7
+        number_of_jac_adj_muls: 121
         "###);
     }
 
@@ -1209,7 +1209,7 @@ mod test {
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
         number_of_calls: 1548
-        number_of_jac_muls: 1508
+        number_of_jac_muls: 1509
         number_of_matrix_evals: 13
         number_of_jac_adj_muls: 0
         "###);
@@ -1259,7 +1259,7 @@ mod test {
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
         number_of_calls: 1939
-        number_of_jac_muls: 1969
+        number_of_jac_muls: 1970
         number_of_matrix_evals: 18
         number_of_jac_adj_muls: 0
         "###);

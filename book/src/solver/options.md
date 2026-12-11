@@ -16,7 +16,7 @@ The tolerances are not in these options. See [Tolerances](../specify/tolerances.
 These are the main fields of `OdeSolverOptions`. The API documentation describes all the fields, including the step-size controller.
 
 | Field | Default | Description |
-|---|---|---|
+| --- | --- | --- |
 | `max_number_timesteps` | 5000 | The maximum number of steps. All the `solve*` calls with the same solver share this limit. |
 | `min_timestep` | machine epsilon | The minimum step size. |
 | `max_error_test_failures` | 40 | The maximum number of rejected attempts in one step. |
@@ -32,16 +32,17 @@ These are the main fields of `OdeSolverOptions`. The API documentation describes
 
 ## Initial condition options
 
-If the problem has a singular mass matrix, the implicit solvers solve for the algebraic variables when you create the solver (see [Initialisation](./initialisation.md)). `ic_options` controls this Newton solve:
+If the problem has a singular mass matrix, the implicit solvers solve for the algebraic variables when you create the solver (see [Initialisation](./initialisation.md)). `ic_options` controls this Newton solve, and the calculation of the time derivative of the algebraic variables:
 
 | Field | Default | Description |
-|---|---|---|
+| --- | --- | --- |
 | `use_linesearch` | `true` | Use a backtracking line search. |
 | `max_linesearch_iterations` | 10 | The maximum number of line-search iterations. |
 | `max_newton_iterations` | 10 | The maximum number of Newton iterations. |
 | `max_linear_solver_setups` | 4 | The maximum number of setups of the linear solver. |
 | `step_reduction_factor` | 0.5 | The factor that decreases the step in the line search. |
 | `armijo_constant` | 1e-4 | The Armijo constant of the line search. |
+| `set_alg_dv` | `false` | Also calculate the time derivative of the algebraic variables (`dy` and `ds`). If `false`, they are set to zero. |
 
 If this solve does not converge, the solver constructor returns an `InitialConditionDidNotConverge` error.
 
