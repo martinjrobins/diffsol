@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.3...diffsol-v0.21.0) - 2026-12-12
+
+### Added
+
+- *(diffsol)* [**breaking**] consistantly set dy, ds, dg in IC and resets ([#498](https://github.com/martinjrobins/diffsol/pull/498))
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+- *(diffsol, diffsol-c)* validate tolerances each >= 0, either > 0, and finite ([#496](https://github.com/martinjrobins/diffsol/pull/496))
+- add maximum adaptive timestep ([#442](https://github.com/martinjrobins/diffsol/pull/442))
+- *(diffsol)* make BacktrackingLineSearch::line_search pub ([#494](https://github.com/martinjrobins/diffsol/pull/494))
+- *(diffsol-la)* [**breaking**] un-deprecate cuda backend and align to cuda-oxide kernels ([#477](https://github.com/martinjrobins/diffsol/pull/477))
+
+### Fixed
+
+- *(diffsol-la)* [**breaking**] return on error on linear solver factorisation failure ([#483](https://github.com/martinjrobins/diffsol/pull/483))
+
 ## [0.20.3](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.2...diffsol-v0.20.3) - 2026-12-01
 
 ### Fixed

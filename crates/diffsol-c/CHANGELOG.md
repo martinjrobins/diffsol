@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.2...diffsol-c-v0.11.0) - 2026-12-12
+
+### Added
+
+- *(diffsol)* [**breaking**] consistantly set dy, ds, dg in IC and resets ([#498](https://github.com/martinjrobins/diffsol/pull/498))
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+- *(diffsol, diffsol-c)* validate tolerances each >= 0, either > 0, and finite ([#496](https://github.com/martinjrobins/diffsol/pull/496))
+- *(diffsol-c, diffsol-la)* run weekly miri UB test ([#489](https://github.com/martinjrobins/diffsol/pull/489))
+
 ## [0.10.2](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.1...diffsol-c-v0.10.2) - 2026-12-01
 
 ### Added

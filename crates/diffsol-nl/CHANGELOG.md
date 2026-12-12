@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/martinjrobins/diffsol/compare/diffsol-nl-v0.4.0...diffsol-nl-v0.5.0) - 2026-12-12
+
+### Added
+
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+
+### Fixed
+
+- *(diffsol-la)* [**breaking**] return on error on linear solver factorisation failure ([#483](https://github.com/martinjrobins/diffsol/pull/483))
+
 ## [0.4.0](https://github.com/martinjrobins/diffsol/compare/diffsol-nl-v0.3.0...diffsol-nl-v0.4.0) - 2026-11-07
 
 ### Added
