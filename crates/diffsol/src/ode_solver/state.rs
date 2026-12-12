@@ -127,24 +127,6 @@ fn check_root_flow<V: Vector>(
     Ok(())
 }
 
-/// Build the matrix of the linear system for a consistent time derivative of the state:
-/// ```text
-/// A = [ M_UL  M_UR ]   (the differential rows of the mass matrix)
-///     [ J_LL  J_LR ]   (the algebraic rows of the rhs Jacobian)
-/// ```
-/// where `L` holds the `algebraic_indices` and `U` holds the other indices. The differential
-/// rows of `A dy = b` are `M dy = f`, and the algebraic rows are the time derivative of the
-/// algebraic constraints, `g_y dy = -g_t`.
-fn consistent_derivative_matrix<M: Matrix>(
-    mass: &M,
-    jac: &M,
-    algebraic_indices: &<M::V as Vector>::Index,
-) -> M {
-    let [(m_ul, _), (m_ur, _), _, _] = mass.split(algebraic_indices);
-    let [_, _, (j_ll, _), (j_lr, _)] = jac.split(algebraic_indices);
-    M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices)
-}
-
 /// Solve for the consistent time derivative `dx` of the state `x` of `eqn` (the main or the
 /// augmented equations): with a Newton solve, make the algebraic part of `x` satisfy the
 /// algebraic constraints, and get the derivative of the differential part in `dx`. On entry,
@@ -247,9 +229,17 @@ where
     Ok(())
 }
 
-/// Solve `A dx = b` in place in `dx` (see [consistent_derivative_matrix]). On entry, the
-/// differential rows of `dx` hold the rhs. `neg_alg_term` holds the negative time derivative of
-/// the algebraic rows of the rhs at constant `x` in its algebraic rows.
+/// Solve `A dx = b` in place in `dx` for a consistent time derivative of the state, where
+/// ```text
+/// A = [ M_UL  M_UR ]   (the differential rows of the mass matrix)
+///     [ J_LL  J_LR ]   (the algebraic rows of the rhs Jacobian)
+/// ```
+/// and `L` holds the `algebraic_indices` and `U` holds the other indices. The differential
+/// rows of `A dx = b` are `M dx = f`, and the algebraic rows are the time derivative of the
+/// algebraic constraints, `g_x dx = -g_t`.
+///
+/// On entry, the differential rows of `dx` hold the rhs. `neg_alg_term` holds the negative time
+/// derivative of the algebraic rows of the rhs at constant `x` in its algebraic rows.
 fn solve_consistent_derivative<LS: LinearSolver<M>, M: Matrix>(
     mass: &M,
     jac: &M,
@@ -258,7 +248,9 @@ fn solve_consistent_derivative<LS: LinearSolver<M>, M: Matrix>(
     dx: &mut M::V,
 ) -> Result<(), DiffsolError> {
     dx.copy_from_indices(neg_alg_term, algebraic_indices);
-    let a = consistent_derivative_matrix(mass, jac, algebraic_indices);
+    let [(m_ul, _), (m_ur, _), _, _] = mass.split(algebraic_indices);
+    let [_, _, (j_ll, _), (j_lr, _)] = jac.split(algebraic_indices);
+    let a = M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices);
     Ok(solve_with_matrix::<LS, _>(&a, dx, false)?)
 }
 
@@ -328,6 +320,16 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
         self.set_consistent_out(ode_problem);
         Ok(())
+    }
+
+    /// Set `dy = f(y, t)` and, if the problem integrates the output, `dg`. This is
+    /// [Self::set_consistent] for a problem with no mass matrix, without a linear solver type.
+    pub(crate) fn set_consistent_without_mass<Eqn>(&mut self, ode_problem: &OdeSolverProblem<Eqn>)
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+    {
+        ode_problem.eqn.rhs().call_inplace(self.y, *self.t, self.dy);
+        self.set_consistent_out(ode_problem);
     }
 
     /// Set `dg` to the output at the current `y`, if the problem integrates the output.
@@ -418,10 +420,23 @@ impl<V: Vector> StateRefMut<'_, V> {
         Ok(())
     }
 
+    /// Set `ds = r(s, t)` and, if the augmented equations have an output, `dsg`. This is
+    /// [Self::set_consistent_augmented] for augmented equations with no mass matrix, without a
+    /// linear solver type.
+    pub(crate) fn set_consistent_augmented_without_mass<Eqn, AugmentedEqn>(
+        &mut self,
+        augmented_eqn: &mut AugmentedEqn,
+    ) where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    {
+        self.set_augmented_rhs(augmented_eqn);
+        self.set_consistent_augmented_out(augmented_eqn);
+    }
+
     /// Update the augmented equations for the current `(y, dy, t)` and set `ds = r(s, t)`, the
-    /// augmented rhs at the current `s`. This is the consistent `ds` if the augmented equations
-    /// have no mass matrix.
-    pub(crate) fn set_augmented_rhs<Eqn, AugmentedEqn>(&mut self, augmented_eqn: &mut AugmentedEqn)
+    /// augmented rhs at the current `s`.
+    fn set_augmented_rhs<Eqn, AugmentedEqn>(&mut self, augmented_eqn: &mut AugmentedEqn)
     where
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
@@ -433,10 +448,8 @@ impl<V: Vector> StateRefMut<'_, V> {
 
     /// Set `dsg` to the output of the augmented equations at the current `s`, if they have an
     /// output.
-    pub(crate) fn set_consistent_augmented_out<Eqn, AugmentedEqn>(
-        &mut self,
-        augmented_eqn: &AugmentedEqn,
-    ) where
+    fn set_consistent_augmented_out<Eqn, AugmentedEqn>(&mut self, augmented_eqn: &AugmentedEqn)
+    where
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
     {
@@ -472,9 +485,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         reset.call_inplace(self.y, *self.t, &mut y_out);
         self.y.copy_from(&y_out);
 
-        rhs.call_inplace(self.y, *self.t, &mut y_out);
-        self.dy.copy_from(&y_out);
-        self.set_consistent_out(problem);
+        self.set_consistent_without_mass(problem);
         Ok(())
     }
 
@@ -529,8 +540,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         self.reset_with_sens(problem, root_idx, |state| state.apply_reset::<Eqn>(problem))?;
         // the reset changes s, so ds = f_y s + f_p and dsg are calculated again
         let mut augmented_eqn = SensEquations::new(problem)?;
-        self.set_augmented_rhs(&mut augmented_eqn);
-        self.set_consistent_augmented_out(&augmented_eqn);
+        self.set_consistent_augmented_without_mass(&mut augmented_eqn);
         Ok(())
     }
 
@@ -1172,36 +1182,28 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let t = ode_problem.t0;
         let h = ode_problem.h0;
         let y = ode_problem.eqn.init().call(t);
-        let dy = ode_problem.eqn.rhs().call(&y, t);
-        let empty = || V::zeros(0, y.context().clone());
-        let (s, ds) = (empty(), empty());
-        let (dg, g) = if ode_problem.integrate_out {
-            if let Some(out) = ode_problem.eqn.out() {
-                (out.call(&y, t), V::zeros(out.nout(), y.context().clone()))
-            } else {
-                // If no explicit output is defined, default output is identity on state.
-                (y.clone(), V::zeros(y.len(), y.context().clone()))
-            }
+        let zeros = |n| V::zeros(n, y.context().clone());
+        // with no output function the integrated output is the identity on the state
+        let nout = if ode_problem.integrate_out {
+            ode_problem.eqn.out().map_or(y.len(), |out| out.nout())
         } else {
-            (
-                V::zeros(0, y.context().clone()),
-                V::zeros(0, y.context().clone()),
-            )
+            0
         };
-        let (sg, dsg) = (empty(), empty());
         let state = StateCommon {
+            dy: zeros(y.len()),
+            g: zeros(nout),
+            dg: zeros(nout),
+            s: zeros(0),
+            ds: zeros(0),
+            sg: zeros(0),
+            dsg: zeros(0),
             y,
-            dy,
-            g,
-            dg,
-            s,
-            ds,
-            sg,
-            dsg,
             t,
             h,
         };
-        Ok(Self::new_from_common(state))
+        let mut state = Self::new_from_common(state);
+        state.as_mut().set_consistent_without_mass(ode_problem);
+        Ok(state)
     }
 
     /// Create a new solver state with augmented equations (sensitivities) from an ODE problem, without making the augmented state consistent.
@@ -1217,9 +1219,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
     {
-        let mut state = Self::new_without_initialise(ode_problem)?.into_common();
-        Self::initialise_augmented_state(augmented_eqn, ode_problem, &mut state)?;
-        Ok(Self::new_from_common(state))
+        let state = Self::new_without_initialise(ode_problem)?.into_common();
+        Ok(Self::initialise_augmented_state(augmented_eqn, state))
     }
 
     /// Create a new solver state with augmented equations from an ODE problem, evaluating the
@@ -1236,41 +1237,33 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     {
         let mut state = Self::new_without_initialise(ode_problem)?.into_common();
         state.t = t;
-        Self::initialise_augmented_state(augmented_eqn, ode_problem, &mut state)?;
-        Ok(Self::new_from_common(state))
+        Ok(Self::initialise_augmented_state(augmented_eqn, state))
     }
 
+    /// Allocate the augmented part of `state`, set `s` from the augmented initial operator, and
+    /// set `ds` and `dsg` as if the augmented equations have no mass matrix.
     fn initialise_augmented_state<Eqn, AugmentedEqn>(
         augmented_eqn: &mut AugmentedEqn,
-        _ode_problem: &OdeSolverProblem<Eqn>,
-        state: &mut StateCommon<V>,
-    ) -> Result<(), DiffsolError>
+        mut state: StateCommon<V>,
+    ) -> Self
     where
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
     {
         let nstates = augmented_eqn.rhs().nstates();
+        let nout = augmented_eqn.out().map_or(0, |out| out.nout());
         let aug_ctx = augmented_eqn.aug_context().clone();
         // all channels at once: the augmented init operator writes every batch lane
-        let mut s = V::zeros(nstates, aug_ctx.clone());
-        augmented_eqn.init().call_inplace(state.t, &mut s);
-        // ds as if the mass matrix is the identity
-        augmented_eqn.update_rhs_out_state(&state.y, &state.dy, state.t);
-        let mut ds = V::zeros(nstates, aug_ctx.clone());
-        augmented_eqn.rhs().call_inplace(&s, state.t, &mut ds);
-        state.ds = ds;
-        let (dsg, sg) = if let Some(out) = augmented_eqn.out() {
-            let mut dsg = V::zeros(out.nout(), aug_ctx.clone());
-            out.call_inplace(&s, state.t, &mut dsg);
-            let sg = V::zeros(out.nout(), aug_ctx.clone());
-            (dsg, sg)
-        } else {
-            (V::zeros(0, aug_ctx.clone()), V::zeros(0, aug_ctx))
-        };
-        state.s = s;
-        state.sg = sg;
-        state.dsg = dsg;
-        Ok(())
+        state.s = V::zeros(nstates, aug_ctx.clone());
+        augmented_eqn.init().call_inplace(state.t, &mut state.s);
+        state.ds = V::zeros(nstates, aug_ctx.clone());
+        state.sg = V::zeros(nout, aug_ctx.clone());
+        state.dsg = V::zeros(nout, aug_ctx);
+        let mut state = Self::new_from_common(state);
+        state
+            .as_mut()
+            .set_consistent_augmented_without_mass(augmented_eqn);
+        state
     }
 
     /// Set the step size of a new state made from `ode_problem`. With a fixed step size this is

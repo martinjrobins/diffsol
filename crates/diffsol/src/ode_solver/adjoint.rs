@@ -39,8 +39,7 @@ where
         )?;
         // the reset changes s; with no mass matrix (a mass matrix is not supported for the
         // reset) the consistent ds is the adjoint rhs at the new s
-        state.set_augmented_rhs(adj_eqn);
-        state.set_consistent_augmented_out(adj_eqn);
+        state.set_consistent_augmented_without_mass(adj_eqn);
         Ok(())
     }
 
