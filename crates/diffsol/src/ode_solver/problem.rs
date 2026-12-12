@@ -4,10 +4,10 @@ use std::{cell::RefCell, rc::Rc};
 use crate::{
     error::DiffsolError, vector::Vector, AdjointContext, AdjointEquations, AugmentedOdeEquations,
     AugmentedOdeEquationsImplicit, BacktrackingLineSearch, Bdf, BdfState, CheckpointingPath,
-    Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixRef,
-    NewtonNonlinearSolver, NoLineSearch, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState,
-    RkState, Scalar, Sdirk, SensEquations, Tableau, VectorRef,
+    Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixRef, OdeEquations,
+    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
+    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState, RkState, Scalar, Sdirk,
+    SensEquations, Tableau, VectorRef,
 };
 
 /// Options for the initial condition solver used to find consistent initial conditions
@@ -27,6 +27,9 @@ pub struct InitialConditionSolverOptions<T: Scalar> {
     pub step_reduction_factor: T,
     /// Armijo constant for the linesearch (default: 1e-4)
     pub armijo_constant: T,
+    /// also calculate the consistent time derivative of the algebraic states (and of the
+    /// algebraic part of the sensitivities). If false, it is set to zero (default: false)
+    pub set_alg_dv: bool,
 }
 
 impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
@@ -38,6 +41,7 @@ impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
             max_newton_iterations: 10,
             step_reduction_factor: T::from_f64(0.5).unwrap(),
             armijo_constant: T::from_f64(1e-4).unwrap(),
+            set_alg_dv: false,
         }
     }
 }
@@ -776,15 +780,16 @@ where
     {
         let h = augmented_eqn.last_h();
         let t = augmented_eqn.last_t();
-        let mut newton_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
         let mut state = BdfState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        if let Some(h) = h {
-            *state.as_mut().h = -h;
+        // no forward step -> use the negative of the problem's initial step size
+        *state.as_mut().h = -h.unwrap_or(self.h0);
+        // with no mass matrix the new state is already consistent
+        if self.eqn.mass().is_some() {
+            state.as_mut().set_consistent::<LS, _>(self)?;
+            state
+                .as_mut()
+                .set_consistent_augmented::<LS, _, _>(self, augmented_eqn)?;
         }
-        state.as_mut().set_consistent(self, &mut newton_solver)?;
-        state
-            .as_mut()
-            .set_consistent_augmented(self, augmented_eqn, &mut newton_solver)?;
         let h = state.h;
         let atol = &self.atol;
         let rtol = self.rtol;
@@ -800,6 +805,11 @@ where
 
     /// Create a new BDF solver instance for the backwards solve for the adjoint equations, using
     /// a caller-supplied state.
+    ///
+    /// The state must be consistent with the equations, as for [Self::bdf_solver]. A state from
+    /// [Self::bdf_state_adjoint] is consistent. If you change the state (for example with
+    /// [crate::StateRefMut::apply_reset_with_adjoint]), call [crate::StateRefMut::set_consistent]
+    /// and then [crate::StateRefMut::set_consistent_augmented] with `augmented_eqn` first.
     #[allow(clippy::type_complexity)]
     pub fn bdf_solver_adjoint_from_state<
         'a,
@@ -808,7 +818,7 @@ where
     >(
         &'a self,
         state: BdfState<Eqn::V>,
-        mut augmented_eqn: AdjointEquations<'a, Eqn, S>,
+        augmented_eqn: AdjointEquations<'a, Eqn, S>,
     ) -> Result<
         Bdf<'a, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, AdjointEquations<'a, Eqn, S>>,
         DiffsolError,
@@ -816,12 +826,6 @@ where
     where
         Eqn: OdeEquationsImplicitAdjoint,
     {
-        let mut newton_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-        let mut state = state;
-        state.as_mut().set_consistent(self, &mut newton_solver)?;
-        state
-            .as_mut()
-            .set_consistent_augmented(self, &mut augmented_eqn, &mut newton_solver)?;
         Bdf::new_augmented(state, self, augmented_eqn, LS::default())
     }
 
@@ -1040,14 +1044,15 @@ where
         let t = augmented_eqn.last_t();
         let h = augmented_eqn.last_h();
         let mut state = RkState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        if let Some(h) = h {
-            *state.as_mut().h = -h;
+        // no forward step -> use the negative of the problem's initial step size
+        *state.as_mut().h = -h.unwrap_or(self.h0);
+        // with no mass matrix the new state is already consistent
+        if self.eqn.mass().is_some() {
+            state.as_mut().set_consistent::<LS, _>(self)?;
+            state
+                .as_mut()
+                .set_consistent_augmented::<LS, _, _>(self, augmented_eqn)?;
         }
-        let mut newton_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-        state.as_mut().set_consistent(self, &mut newton_solver)?;
-        state
-            .as_mut()
-            .set_consistent_augmented(self, augmented_eqn, &mut newton_solver)?;
         let h = state.h;
         let atol = &self.atol;
         let rtol = self.rtol;
@@ -1067,17 +1072,12 @@ where
     >(
         &'a self,
         tableau: Tableau<Eqn::T>,
-        mut state: RkState<Eqn::V, DM>,
-        mut augmented_eqn: AdjointEquations<'a, Eqn, S>,
+        state: RkState<Eqn::V, DM>,
+        augmented_eqn: AdjointEquations<'a, Eqn, S>,
     ) -> Result<Sdirk<'a, Eqn, LS, DM, AdjointEquations<'a, Eqn, S>>, DiffsolError>
     where
         Eqn: OdeEquationsImplicitAdjoint,
     {
-        let mut newton_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-        state.as_mut().set_consistent(self, &mut newton_solver)?;
-        state
-            .as_mut()
-            .set_consistent_augmented(self, &mut augmented_eqn, &mut newton_solver)?;
         Sdirk::new_augmented(self, state, tableau, LS::default(), augmented_eqn)
     }
 
@@ -1205,9 +1205,8 @@ where
         let t = augmented_eqn.last_t();
         let h = augmented_eqn.last_h();
         let mut state = RkState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        if let Some(h) = h {
-            *state.as_mut().h = -h;
-        }
+        // no forward step -> use the negative of the problem's initial step size
+        *state.as_mut().h = -h.unwrap_or(self.h0);
 
         let h = state.h;
         let atol = &self.atol;

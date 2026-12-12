@@ -2,8 +2,9 @@ use crate::{
     op::{constant_op::ConstantOpSensAdjoint, linear_op::LinearOpTranspose, ParameterisedOp},
     ConstantOp, ConstantOpSens, LinearOp, Matrix, NonLinearOp, NonLinearOpAdjoint,
     NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpTimePartial, Op,
-    StochOp, UnitCallable, Vector, VectorViewMut,
+    Scalar, StochOp, UnitCallable, Vector, VectorViewMut,
 };
+use num_traits::{One, Signed, Zero};
 use serde::Serialize;
 
 pub mod adjoint_equations;
@@ -76,6 +77,56 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
     fn out_rtol(&self) -> Option<Eqn::T>;
     fn out_atol(&self) -> Option<&Eqn::V>;
     fn integrate_main_eqn(&self) -> bool;
+
+    /// Calculate the total time derivative of the augmented rhs along the trajectory of the main
+    /// equations, `w = (d/dy rhs) dy + d/dt rhs`, with the augmented state `s` held constant.
+    /// The augmented rhs at `(s, t)` is also stored in `r`.
+    ///
+    /// [NonLinearOpTimePartial::time_derive_inplace] on [OdeEquations::rhs] is not sufficient
+    /// for all implementations: the sensitivity rhs holds `y` constant (it is set by
+    /// [Self::update_rhs_out_state]), but the adjoint rhs interpolates `y` at each `t`. The
+    /// default implementation moves `y` along `dy` and `t` together, which is correct for both.
+    /// It uses a second-order one-sided finite difference,
+    /// `w = (-3 r(t) + 4 r(t + e) - r(t + 2e)) / 2e`, in the direction of the sign of `h`, so that
+    /// an implementation that interpolates the forward solution is not evaluated outside the time
+    /// interval of the forward solve. The step is `e = (1 + |t|) * EPSILON^(1/3)`, which balances
+    /// the truncation and round-off errors of this formula.
+    ///
+    /// On return, the equations are updated for `(y, dy, t)` again.
+    #[allow(clippy::too_many_arguments)]
+    fn rhs_total_time_derivative(
+        &mut self,
+        y: &Eqn::V,
+        dy: &Eqn::V,
+        s: &Eqn::V,
+        t: Eqn::T,
+        h: Eqn::T,
+        w: &mut Eqn::V,
+        r: &mut Eqn::V,
+    ) {
+        let mut eps = (Eqn::T::one() + t.abs()) * Eqn::T::EPSILON.cbrt();
+        if h < Eqn::T::zero() {
+            eps = -eps;
+        }
+        let two = Eqn::T::one() + Eqn::T::one();
+        // r(t + 2e) in r, then r(t + e) in w
+        let mut y_eps = y.clone();
+        y_eps.axpy(two * eps, dy, Eqn::T::one());
+        self.update_rhs_out_state(&y_eps, dy, t + two * eps);
+        self.rhs().call_inplace(s, t + two * eps, r);
+        let r_2e = r.clone();
+        y_eps.axpy(-eps, dy, Eqn::T::one());
+        self.update_rhs_out_state(&y_eps, dy, t + eps);
+        self.rhs().call_inplace(s, t + eps, w);
+        // r(t) in r
+        self.update_rhs_out_state(y, dy, t);
+        self.rhs().call_inplace(s, t, r);
+        // w = (4 r(t + e) - r(t + 2e) - 3 r(t)) / 2e
+        *w *= crate::scale(two + two);
+        *w -= &r_2e;
+        w.axpy(-(two + Eqn::T::one()), r, Eqn::T::one());
+        *w *= crate::scale(Eqn::T::one() / (two * eps));
+    }
 }
 
 /// Copy augmented channel `i` out of `src`, which holds one channel per batch lane (see

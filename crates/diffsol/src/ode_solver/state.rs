@@ -14,7 +14,7 @@ use crate::{
     OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations,
     Vector, VectorIndex, VectorView,
 };
-use crate::{non_linear_solver_error, NoLineSearch};
+use crate::{linear_solver::solve_with_matrix, non_linear_solver_error, NoLineSearch};
 
 /// Zeros of `v`'s length with `ndirections` lanes for each of its lanes, lane
 /// `b * ndirections + k` holding direction `k` of batch `b`: one vector of a state from
@@ -127,154 +127,341 @@ fn check_root_flow<V: Vector>(
     Ok(())
 }
 
+/// Solve for the consistent time derivative `dx` of the state `x` of `eqn` (the main or the
+/// augmented equations): with a Newton solve, make the algebraic part of `x` satisfy the
+/// algebraic constraints, and get the derivative of the differential part in `dx`. On entry,
+/// `dx` is the start value for the derivative of the differential part.
+///
+/// The Newton solver uses a new linear solver of type `LS`, and a line search if
+/// [crate::InitialConditionSolverOptions::use_linesearch] is set in the problem's `ic_options`.
+fn solve_algebraic_states<LS, E, Eqn>(
+    ode_problem: &OdeSolverProblem<Eqn>,
+    eqn: &E,
+    algebraic_indices: &<E::V as Vector>::Index,
+    t: E::T,
+    x: &mut E::V,
+    dx: &mut E::V,
+) -> Result<(), DiffsolError>
+where
+    E: OdeEquationsImplicit,
+    Eqn: OdeEquations<T = E::T, V = E::V, C = E::C>,
+    LS: LinearSolver<E::M>,
+{
+    let ic_options = &ode_problem.ic_options;
+    if ic_options.use_linesearch {
+        let mut root_solver = NewtonNonlinearSolver::new(LS::default(), ic_options.line_search());
+        newton_solve_algebraic_states(
+            ode_problem,
+            eqn,
+            &mut root_solver,
+            algebraic_indices,
+            t,
+            x,
+            dx,
+        )
+    } else {
+        let mut root_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
+        newton_solve_algebraic_states(
+            ode_problem,
+            eqn,
+            &mut root_solver,
+            algebraic_indices,
+            t,
+            x,
+            dx,
+        )
+    }
+}
+
+/// The Newton solve of [solve_algebraic_states], with `root_solver`.
+fn newton_solve_algebraic_states<E, Eqn, S>(
+    ode_problem: &OdeSolverProblem<Eqn>,
+    eqn: &E,
+    root_solver: &mut S,
+    algebraic_indices: &<E::V as Vector>::Index,
+    t: E::T,
+    x: &mut E::V,
+    dx: &mut E::V,
+) -> Result<(), DiffsolError>
+where
+    E: OdeEquationsImplicit,
+    Eqn: OdeEquations<T = E::T, V = E::V, C = E::C>,
+    S: NonLinearSolver<E::M>,
+{
+    debug!(
+        "Solving for {} algebraic variables (zero diagonal in mass matrix) out of {} total states at t = {}",
+        algebraic_indices.len(),
+        x.len(),
+        t
+    );
+    let f = InitOp::new(eqn, t, x, algebraic_indices.clone());
+    root_solver.set_problem(&f);
+    let mut w = dx.clone();
+    w.copy_from_indices(x, algebraic_indices);
+    let mut werr = w.clone();
+    let mut convergence = Convergence::with_tolerance(
+        ode_problem.rtol,
+        &ode_problem.atol,
+        ode_problem.ode_options.nonlinear_solver_tolerance,
+    );
+    convergence.set_max_iter(ode_problem.ic_options.max_newton_iterations);
+    // after a failed Newton solve, calculate the Jacobian again at the last iterate
+    let mut result = Ok(());
+    for _ in 0..ode_problem.ic_options.max_linear_solver_setups {
+        root_solver.reset_jacobian(&f, &w, t)?;
+        result = root_solver.solve_in_place(&f, &mut w, t, &werr, &mut convergence);
+        match &result {
+            Ok(()) => break,
+            Err(DiffsolError::NonLinearSolverError(
+                NonLinearSolverError::NewtonMaxIterations
+                | NonLinearSolverError::NewtonDiverged
+                | NonLinearSolverError::LinesearchFailedMaxIterations
+                | NonLinearSolverError::LinesearchFailedMinStep,
+            )) => (),
+            e => e.clone()?,
+        }
+        werr.copy_from(&w);
+    }
+    if result.is_err() {
+        return Err(non_linear_solver_error!(InitialConditionDidNotConverge));
+    }
+    f.scatter_soln(&w, x, dx);
+    Ok(())
+}
+
+/// Solve `A dx = b` in place in `dx` for a consistent time derivative of the state, where
+/// ```text
+/// A = [ M_UL  M_UR ]   (the differential rows of the mass matrix)
+///     [ J_LL  J_LR ]   (the algebraic rows of the rhs Jacobian)
+/// ```
+/// and `L` holds the `algebraic_indices` and `U` holds the other indices. The differential
+/// rows of `A dx = b` are `M dx = f`, and the algebraic rows are the time derivative of the
+/// algebraic constraints, `g_x dx = -g_t`.
+///
+/// On entry, the differential rows of `dx` hold the rhs. `neg_alg_term` holds the negative time
+/// derivative of the algebraic rows of the rhs at constant `x` in its algebraic rows.
+fn solve_consistent_derivative<LS: LinearSolver<M>, M: Matrix>(
+    mass: &M,
+    jac: &M,
+    algebraic_indices: &<M::V as Vector>::Index,
+    neg_alg_term: &M::V,
+    dx: &mut M::V,
+) -> Result<(), DiffsolError> {
+    dx.copy_from_indices(neg_alg_term, algebraic_indices);
+    let [(m_ul, _), (m_ur, _), _, _] = mass.split(algebraic_indices);
+    let [_, _, (j_ll, _), (j_lr, _)] = jac.split(algebraic_indices);
+    let a = M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices);
+    Ok(solve_with_matrix::<LS, _>(&a, dx, false)?)
+}
+
 impl<V: Vector> StateRefMut<'_, V> {
-    /// Calculate a consistent state and time derivative of the state, based on the equations of the problem.
-    pub fn set_consistent<Eqn, S>(
+    /// Make the state `y` and its time derivative `dy` consistent with the equations of the
+    /// problem at the current time `t`:
+    ///
+    /// - With no mass matrix, `dy = f(y, t)`.
+    /// - With a mass matrix `M` that has no zero diagonal entries, `dy` is the solution of
+    ///   `M dy = f(y, t)`.
+    /// - With algebraic states `v` (the zero diagonal entries of `M`), a Newton solve makes `v`
+    ///   satisfy the algebraic constraints `g(t, u, v) = 0` and gives the
+    ///   derivative `du` of the differential states. The differential states `u` do not change.
+    ///   If [crate::InitialConditionSolverOptions::set_alg_dv] is set in the problem's
+    ///   `ic_options`, `dy` is then the solution of `A dy = (f_u; -g_t)`, where `A`
+    ///   has the differential rows of `M` and the algebraic rows of the rhs Jacobian. This gives
+    ///   the consistent `dv`. Otherwise `dv = 0`.
+    ///
+    /// If the problem integrates the output, `dg` is set to the output at the new `y`.
+    ///
+    /// Linear solves use a new linear solver of type `LS`. The Newton solve uses the settings in
+    /// the problem's `ic_options` (see [crate::InitialConditionSolverOptions]).
+    pub fn set_consistent<LS, Eqn>(
         &mut self,
         ode_problem: &OdeSolverProblem<Eqn>,
-        root_solver: &mut S,
     ) -> Result<(), DiffsolError>
     where
         Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
-        S: NonLinearSolver<Eqn::M>,
+        LS: LinearSolver<Eqn::M>,
     {
-        if ode_problem.eqn.mass().is_none() {
-            return Ok(());
-        }
-        let (algebraic_indices, _) = ode_problem
-            .eqn
-            .mass()
-            .unwrap()
-            .matrix(*self.t)
-            .partition_indices_by_zero_diagonal();
-        if algebraic_indices.is_empty() {
-            return Ok(());
-        }
-
-        // equations are:
-        // h(t, u, v, du) = 0
-        // g(t, u, v) = 0
-        // first we solve for du, v
-
-        debug!(
-            "Setting consistent initial conditions: checking mass matrix for algebraic constraints"
-        );
-
-        let f = InitOp::new(&ode_problem.eqn, *self.t, self.y, algebraic_indices.clone());
-
-        debug!(
-            "Found {} algebraic variables (zero diagonal in mass matrix) out of {} total states",
-            algebraic_indices.len(),
-            self.y.len()
-        );
-
-        let rtol = ode_problem.rtol;
-        let atol = &ode_problem.atol;
-        root_solver.set_problem(&f);
-        let mut y_tmp = self.dy.clone();
-        y_tmp.copy_from_indices(self.y, &f.algebraic_indices);
-        let mut yerr = y_tmp.clone();
-        let mut convergence = Convergence::with_tolerance(
-            rtol,
-            atol,
-            ode_problem.ode_options.nonlinear_solver_tolerance,
-        );
-        convergence.set_max_iter(ode_problem.ic_options.max_newton_iterations);
-        let mut result = Ok(());
-        debug!("Setting consistent initial conditions at t = {}", self.t);
-        for _ in 0..ode_problem.ic_options.max_linear_solver_setups {
-            root_solver.reset_jacobian(&f, &y_tmp, *self.t)?;
-            result = root_solver.solve_in_place(&f, &mut y_tmp, *self.t, &yerr, &mut convergence);
-            match &result {
-                Ok(()) => break,
-                Err(DiffsolError::NonLinearSolverError(
-                    NonLinearSolverError::NewtonMaxIterations
-                    | NonLinearSolverError::NewtonDiverged
-                    | NonLinearSolverError::LinesearchFailedMaxIterations
-                    | NonLinearSolverError::LinesearchFailedMinStep,
-                )) => (),
-                e => e.clone()?,
+        let t = *self.t;
+        let eqn = &ode_problem.eqn;
+        if let Some(mass) = eqn.mass().map(|m| m.matrix(t)) {
+            let (algebraic_indices, _) = mass.partition_indices_by_zero_diagonal();
+            if algebraic_indices.is_empty() {
+                eqn.rhs().call_inplace(self.y, t, self.dy);
+                solve_with_matrix::<LS, _>(&mass, self.dy, false)?;
+            } else {
+                solve_algebraic_states::<LS, _, _>(
+                    ode_problem,
+                    eqn,
+                    &algebraic_indices,
+                    t,
+                    self.y,
+                    self.dy,
+                )?;
+                if ode_problem.ic_options.set_alg_dv {
+                    let jac = eqn.rhs().jacobian(self.y, t);
+                    let mut neg_g_t = V::zeros(self.y.len(), self.y.context().clone());
+                    eqn.rhs().time_derive_inplace(self.y, t, &mut neg_g_t);
+                    neg_g_t *= scale(-V::T::one());
+                    eqn.rhs().call_inplace(self.y, t, self.dy);
+                    solve_consistent_derivative::<LS, _>(
+                        &mass,
+                        &jac,
+                        &algebraic_indices,
+                        &neg_g_t,
+                        self.dy,
+                    )?;
+                } else {
+                    // dv is not solved for, so we set it to zero
+                    self.dy.assign_at_indices(&algebraic_indices, V::T::zero());
+                }
             }
-            yerr.copy_from(&y_tmp);
+        } else {
+            eqn.rhs().call_inplace(self.y, t, self.dy);
         }
-        if result.is_err() {
-            return Err(non_linear_solver_error!(InitialConditionDidNotConverge));
-        }
-        f.scatter_soln(&y_tmp, self.y, self.dy);
-        // dv is not solved for, so we set it to zero, it will be solved for in the first step of the solver
-        self.dy
-            .assign_at_indices(&algebraic_indices, Eqn::T::zero());
+        self.set_consistent_out(ode_problem);
         Ok(())
     }
 
-    /// Calculate the initial sensitivity vectors and their time derivatives, based on the equations of the problem.
-    /// Note that this function assumes that the state is already consistent with the algebraic constraints
-    /// (either via [Self::set_consistent] or by setting the state up manually).
-    pub fn set_consistent_augmented<Eqn, AugmentedEqn, S>(
+    /// Set `dy = f(y, t)` and, if the problem integrates the output, `dg`. This is
+    /// [Self::set_consistent] for a problem with no mass matrix, without a linear solver type.
+    pub(crate) fn set_consistent_without_mass<Eqn>(&mut self, ode_problem: &OdeSolverProblem<Eqn>)
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+    {
+        ode_problem.eqn.rhs().call_inplace(self.y, *self.t, self.dy);
+        self.set_consistent_out(ode_problem);
+    }
+
+    /// Set `dg` to the output at the current `y`, if the problem integrates the output.
+    fn set_consistent_out<Eqn>(&mut self, ode_problem: &OdeSolverProblem<Eqn>)
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+    {
+        if !ode_problem.integrate_out {
+            return;
+        }
+        match ode_problem.eqn.out() {
+            Some(out) => out.call_inplace(self.y, *self.t, self.dg),
+            // with no output function the output is the identity on the state
+            None => self.dg.copy_from(self.y),
+        }
+    }
+
+    /// Make the augmented state `s` (for example the sensitivities) and its time derivative `ds`
+    /// consistent with the augmented equations at the current time `t`. This function assumes
+    /// that `y` and `dy` are already consistent (for example from [Self::set_consistent]).
+    ///
+    /// The rules are the same as for [Self::set_consistent], with the augmented rhs `r(s, t)`
+    /// (`f_y s + f_p` for forward sensitivities) and the mass matrix of the augmented equations
+    /// (`M` for forward sensitivities, `M^T` for the adjoint equations):
+    ///
+    /// - With no mass matrix, `ds = r(s, t)`.
+    /// - With a mass matrix that has no zero diagonal entries, `M ds = r(s, t)`.
+    /// - With algebraic states, a Newton solve gives the algebraic part `s_v` and the derivative
+    ///   `ds_u` of the differential part. If `ic_options.set_alg_dv` is set, `ds` is then the solution of
+    ///   `A ds = (r_u; -w)`, where `w` is the time derivative of the algebraic rows of the
+    ///   augmented rhs along the main trajectory (at constant `s`). This needs a consistent `dv`,
+    ///   so call [Self::set_consistent] with the same problem first. Otherwise `ds_v = 0`.
+    ///
+    /// All augmented channels are solved at once. If the augmented equations have an output,
+    /// `dsg` is set to the output at the new `s`. The linear and Newton solvers are as for
+    /// [Self::set_consistent].
+    pub fn set_consistent_augmented<LS, Eqn, AugmentedEqn>(
         &mut self,
         ode_problem: &OdeSolverProblem<Eqn>,
         augmented_eqn: &mut AugmentedEqn,
-        root_solver: &mut S,
     ) -> Result<(), DiffsolError>
     where
         Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
-        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn> + std::fmt::Debug,
-        S: NonLinearSolver<AugmentedEqn::M>,
+        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        LS: LinearSolver<Eqn::M>,
     {
-        augmented_eqn.update_rhs_out_state(self.y, self.dy, *self.t);
-        augmented_eqn.rhs().call_inplace(self.s, *self.t, self.ds);
+        let t = *self.t;
+        self.set_augmented_rhs(augmented_eqn);
 
-        if ode_problem.eqn.mass().is_none() {
-            return Ok(());
-        }
-
-        let (algebraic_indices, _) = ode_problem
-            .eqn
-            .mass()
-            .unwrap()
-            .matrix(*self.t)
-            .partition_indices_by_zero_diagonal();
-        if algebraic_indices.is_empty() {
-            return Ok(());
-        }
-
-        let mut convergence = Convergence::with_tolerance(
-            ode_problem.rtol,
-            &ode_problem.atol,
-            ode_problem.ode_options.nonlinear_solver_tolerance,
-        );
-        convergence.set_max_iter(ode_problem.ic_options.max_newton_iterations);
-
-        // every augmented channel at once: the Jacobian is shared by all channels and the
-        // solution holds one channel per batch lane
-        let f = InitOp::new(augmented_eqn, *self.t, self.s, algebraic_indices.clone());
-        root_solver.set_problem(&f);
-        let mut y = self.ds.clone();
-        y.copy_from_indices(self.s, &f.algebraic_indices);
-        let mut yerr = y.clone();
-        let mut result = Ok(());
-        for _ in 0..ode_problem.ic_options.max_linear_solver_setups {
-            root_solver.reset_jacobian(&f, &y, *self.t)?;
-            result = root_solver.solve_in_place(&f, &mut y, *self.t, &yerr, &mut convergence);
-            match &result {
-                Ok(()) => break,
-                Err(DiffsolError::NonLinearSolverError(
-                    NonLinearSolverError::NewtonMaxIterations,
-                )) => (),
-                e => e.clone()?,
+        let mass = augmented_eqn.mass().map(|m| m.matrix(t));
+        if let Some(mass) = mass {
+            let (algebraic_indices, _) = mass.partition_indices_by_zero_diagonal();
+            if algebraic_indices.is_empty() {
+                solve_with_matrix::<LS, _>(&mass, self.ds, false)?;
+            } else {
+                // every augmented channel at once: the Jacobian is shared by all channels and
+                // the solution holds one channel per batch lane
+                solve_algebraic_states::<LS, _, _>(
+                    ode_problem,
+                    &*augmented_eqn,
+                    &algebraic_indices,
+                    t,
+                    self.s,
+                    self.ds,
+                )?;
+                if ode_problem.ic_options.set_alg_dv {
+                    let jac = augmented_eqn.rhs().jacobian(self.s, t);
+                    let mut neg_w = V::zeros(self.ds.len(), self.ds.context().clone());
+                    augmented_eqn.rhs_total_time_derivative(
+                        self.y, self.dy, self.s, t, *self.h, &mut neg_w, self.ds,
+                    );
+                    neg_w *= scale(-V::T::one());
+                    solve_consistent_derivative::<LS, _>(
+                        &mass,
+                        &jac,
+                        &algebraic_indices,
+                        &neg_w,
+                        self.ds,
+                    )?;
+                } else {
+                    // ds_v is not solved for, so we set it to zero
+                    self.ds.assign_at_indices(&algebraic_indices, V::T::zero());
+                }
             }
-            yerr.copy_from(&y);
         }
-        if result.is_err() {
-            return Err(non_linear_solver_error!(InitialConditionDidNotConverge));
-        }
-        f.scatter_soln(&y, self.s, self.ds);
+
+        self.set_consistent_augmented_out(augmented_eqn);
         Ok(())
+    }
+
+    /// Set `ds = r(s, t)` and, if the augmented equations have an output, `dsg`. This is
+    /// [Self::set_consistent_augmented] for augmented equations with no mass matrix, without a
+    /// linear solver type.
+    pub(crate) fn set_consistent_augmented_without_mass<Eqn, AugmentedEqn>(
+        &mut self,
+        augmented_eqn: &mut AugmentedEqn,
+    ) where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    {
+        self.set_augmented_rhs(augmented_eqn);
+        self.set_consistent_augmented_out(augmented_eqn);
+    }
+
+    /// Update the augmented equations for the current `(y, dy, t)` and set `ds = r(s, t)`, the
+    /// augmented rhs at the current `s`.
+    fn set_augmented_rhs<Eqn, AugmentedEqn>(&mut self, augmented_eqn: &mut AugmentedEqn)
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    {
+        let t = *self.t;
+        augmented_eqn.update_rhs_out_state(self.y, self.dy, t);
+        augmented_eqn.rhs().call_inplace(self.s, t, self.ds);
+    }
+
+    /// Set `dsg` to the output of the augmented equations at the current `s`, if they have an
+    /// output.
+    fn set_consistent_augmented_out<Eqn, AugmentedEqn>(&mut self, augmented_eqn: &AugmentedEqn)
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    {
+        if let Some(out) = augmented_eqn.out() {
+            out.call_inplace(self.s, *self.t, self.dsg);
+        }
     }
 
     /// Apply the equation set's reset operator to the current state in-place (no mass matrix).
     ///
-    /// Applies `op(y, t)` to update `y`, then recomputes `dy = rhs(y, t)`.
+    /// Applies `op(y, t)` to update `y`, then recomputes `dy = rhs(y, t)` and, if the problem
+    /// integrates the output, `dg`.
     /// Only valid for equations without a mass matrix. If a mass matrix is present use
     /// [`Self::apply_reset_with_mass`] instead.
     pub fn apply_reset<Eqn>(&mut self, problem: &OdeSolverProblem<Eqn>) -> Result<(), DiffsolError>
@@ -298,18 +485,15 @@ impl<V: Vector> StateRefMut<'_, V> {
         reset.call_inplace(self.y, *self.t, &mut y_out);
         self.y.copy_from(&y_out);
 
-        rhs.call_inplace(self.y, *self.t, &mut y_out);
-        self.dy.copy_from(&y_out);
+        self.set_consistent_without_mass(problem);
         Ok(())
     }
 
     /// Apply the equation set's reset operator to the current state in-place (with mass matrix
     /// support).
     ///
-    /// Applies `op(y, t)` to update `y`, then recomputes `dy`. If the equations have no mass
-    /// matrix, `dy` is set directly from `rhs(y, t)`. If a mass matrix is present,
-    /// [`Self::set_consistent`] is called after the reset to ensure `y` and `dy` satisfy the
-    /// algebraic constraints.
+    /// Applies `op(y, t)` to update `y`, then calls [`Self::set_consistent`] to make `y` and
+    /// `dy` consistent with the equations (for example `dy = rhs(y, t)` with no mass matrix).
     pub fn apply_reset_with_mass<LS, Eqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
@@ -329,18 +513,14 @@ impl<V: Vector> StateRefMut<'_, V> {
         reset.call_inplace(self.y, *self.t, &mut y_out);
         self.y.copy_from(&y_out);
 
-        if eqn.mass().is_some() {
-            let mut root_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-            self.set_consistent(problem, &mut root_solver)?;
-        } else {
-            rhs.call_inplace(self.y, *self.t, &mut y_out);
-            self.dy.copy_from(&y_out);
-        }
-        Ok(())
+        self.set_consistent::<LS, _>(problem)
     }
 
     /// Apply a reset operator to the current state and propagate sensitivities through a
     /// time-dependent root-triggered event correction (no mass matrix).
+    ///
+    /// After the reset, `dy`, `ds` and the output derivatives `dg` and `dsg` are calculated again
+    /// for the new `y` and `s`.
     ///
     /// If a mass matrix is present use [`Self::apply_reset_with_sens_mass`] instead.
     pub fn apply_reset_with_sens<Eqn>(
@@ -357,14 +537,19 @@ impl<V: Vector> StateRefMut<'_, V> {
                 "apply_reset_with_sens cannot be used with a mass matrix; use apply_reset_with_sens_mass instead"
             ));
         }
-        self.reset_with_sens(problem, root_idx, |state| state.apply_reset::<Eqn>(problem))
+        self.reset_with_sens(problem, root_idx, |state| state.apply_reset::<Eqn>(problem))?;
+        // the reset changes s, so ds = f_y s + f_p and dsg are calculated again
+        let mut augmented_eqn = SensEquations::new(problem)?;
+        self.set_consistent_augmented_without_mass(&mut augmented_eqn);
+        Ok(())
     }
 
     /// Apply a reset operator to the current state and propagate sensitivities through a
     /// time-dependent root-triggered event correction, with mass-matrix support.
     ///
-    /// Like [`Self::apply_reset_with_sens`] but also handles DAE problems with a mass matrix by
-    /// calling [`Self::set_consistent_augmented`] after the reset.
+    /// Like [`Self::apply_reset_with_sens`] but also handles DAE problems with a mass matrix:
+    /// after the reset it calls [`Self::set_consistent`] and
+    /// [`Self::set_consistent_augmented`].
     pub fn apply_reset_with_sens_mass<LS, Eqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
@@ -377,12 +562,9 @@ impl<V: Vector> StateRefMut<'_, V> {
         self.reset_with_sens(problem, root_idx, |state| {
             state.apply_reset_with_mass::<LS, Eqn>(problem)
         })?;
-        if problem.eqn.mass().is_some() {
-            let mut augmented_eqn = SensEquations::new(problem)?;
-            let mut root_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-            self.set_consistent_augmented(problem, &mut augmented_eqn, &mut root_solver)?;
-        }
-        Ok(())
+        // the reset changes s, so ds and dsg are made consistent again
+        let mut augmented_eqn = SensEquations::new(problem)?;
+        self.set_consistent_augmented::<LS, _, _>(problem, &mut augmented_eqn)
     }
 
     /// The shared part of [`Self::apply_reset_with_sens`] and
@@ -510,6 +692,12 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// The `l^- - l^+` term is the running-cost jump contribution at the interior event.
     /// The forward state vectors in `self` are left untouched; `self.s` and `self.sg`
     /// are updated to the pre-event values.
+    ///
+    /// This function does not change `ds` and `dsg`. After the event, the adjoint equations of
+    /// the earlier segment apply, and these can be different from `eqn` (for example after a
+    /// change of model). Thus, to make the state consistent, call
+    /// [Self::set_consistent_augmented] with those adjoint equations after this function.
+    /// [crate::AdjointOdeSolverMethod::apply_reset_with_adjoint] does this for you.
     ///
     /// Note: mass matrix equations are not supported for this operation.
     pub fn apply_reset_with_adjoint<Eqn>(
@@ -922,8 +1110,12 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         Ok(ret)
     }
 
-    /// Create a new solver state from an ODE problem.
-    /// This function will make the state consistent with any algebraic constraints using a default nonlinear solver.
+    /// Create a new solver state from an ODE problem, consistent with the equations of the
+    /// problem: see [`StateRefMut::set_consistent`]. This takes the mass matrix into account
+    /// (`dy = M^-1 f` if `M` has no zero diagonal entries) and solves for the algebraic states,
+    /// using a default nonlinear solver. The `set_alg_dv` option in
+    /// [crate::InitialConditionSolverOptions] selects if the derivative of the algebraic states is
+    /// calculated as well.
     /// It will also set the initial step size based on the given solver.
     /// If you want to create a state without this default initialisation, use [Self::new_without_initialise] instead.
     /// You can then use [`StateRefMut::set_consistent`] and [StateRefMut::set_step_size] to set the state up if you need to.
@@ -936,14 +1128,9 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         LS: LinearSolver<Eqn::M>,
     {
         let mut ret = Self::new_without_initialise(ode_problem)?;
-        let ic_options = &ode_problem.ic_options;
-        if ic_options.use_linesearch {
-            let mut root_solver =
-                NewtonNonlinearSolver::new(LS::default(), ic_options.line_search());
-            ret.as_mut().set_consistent(ode_problem, &mut root_solver)?;
-        } else {
-            let mut root_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-            ret.as_mut().set_consistent(ode_problem, &mut root_solver)?;
+        // with no mass matrix the state from new_without_initialise is already consistent
+        if ode_problem.eqn.mass().is_some() {
+            ret.as_mut().set_consistent::<LS, _>(ode_problem)?;
         }
         ret.set_initial_step_size(ode_problem, solver_order);
         ret.as_mut()
@@ -952,7 +1139,11 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     }
 
     /// Create a new solver state from an ODE problem with sensitivity equations.
-    /// This will initialize the sensitivity vectors but will not make them consistent with algebraic constraints.
+    /// Like [Self::new_without_initialise_augmented], this assumes that the mass matrix is the
+    /// identity: it does not solve for the algebraic states, and `dy = f(y)`,
+    /// `ds = f_y s + f_p`. Use [Self::new_with_sensitivities_and_consistent] for a consistent
+    /// state.
+    /// It will also set the initial step size based on the given solver.
     fn new_with_sensitivities<Eqn>(
         ode_problem: &OdeSolverProblem<Eqn>,
         solver_order: usize,
@@ -962,20 +1153,15 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     {
         let mut augmented_eqn = SensEquations::new(ode_problem)?;
         let mut ret = Self::new_without_initialise_augmented(ode_problem, &mut augmented_eqn)?;
-
-        // eval the rhs since we're not calling set_consistent_augmented
-        let state = ret.as_mut();
-        augmented_eqn.update_rhs_out_state(state.y, state.dy, *state.t);
-        augmented_eqn
-            .rhs()
-            .call_inplace(state.s, *state.t, state.ds);
         ret.set_initial_step_size(ode_problem, solver_order);
         ret.as_mut()
             .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
-    /// Create a new solver state from an ODE problem with sensitivity equations, making both the main state and sensitivities consistent with algebraic constraints.
+    /// Create a new solver state from an ODE problem with sensitivity equations, making both the
+    /// main state and the sensitivities consistent with the equations of the problem: see
+    /// [`StateRefMut::set_consistent`] and [`StateRefMut::set_consistent_augmented`].
     fn new_with_sensitivities_and_consistent<LS, Eqn>(
         ode_problem: &OdeSolverProblem<Eqn>,
         solver_order: usize,
@@ -986,28 +1172,12 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     {
         let mut augmented_eqn = SensEquations::new(ode_problem)?;
         let mut ret = Self::new_without_initialise_augmented(ode_problem, &mut augmented_eqn)?;
-        // the sensitivities get their own root solver, so that the main solve does not change it
-        let ic_options = &ode_problem.ic_options;
-        if ic_options.use_linesearch {
-            let mut root_solver =
-                NewtonNonlinearSolver::new(LS::default(), ic_options.line_search());
-            ret.as_mut().set_consistent(ode_problem, &mut root_solver)?;
-            let mut root_solver_sens =
-                NewtonNonlinearSolver::new(LS::default(), ic_options.line_search());
-            ret.as_mut().set_consistent_augmented(
-                ode_problem,
-                &mut augmented_eqn,
-                &mut root_solver_sens,
-            )?;
-        } else {
-            let mut root_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-            ret.as_mut().set_consistent(ode_problem, &mut root_solver)?;
-            let mut root_solver_sens = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
-            ret.as_mut().set_consistent_augmented(
-                ode_problem,
-                &mut augmented_eqn,
-                &mut root_solver_sens,
-            )?;
+        // with no mass matrix the state from new_without_initialise_augmented is already
+        // consistent
+        if ode_problem.eqn.mass().is_some() {
+            ret.as_mut().set_consistent::<LS, _>(ode_problem)?;
+            ret.as_mut()
+                .set_consistent_augmented::<LS, _, _>(ode_problem, &mut augmented_eqn)?;
         }
         ret.set_initial_step_size(ode_problem, solver_order);
         ret.as_mut()
@@ -1017,6 +1187,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
 
     /// Create a new solver state from an ODE problem, without any initialisation apart from setting the initial time state vector y,
     /// the initial time derivative dy and if applicable the sensitivity vectors s.
+    /// The state assumes that the mass matrix is the identity: `dy = f(y)`, and the algebraic
+    /// states are not solved for. Use [`StateRefMut::set_consistent`] to make it consistent.
     /// This is useful if you want to set up the state yourself, or if you want to use a different nonlinear solver to make the state consistent,
     /// or if you want to set the step size yourself or based on the exact order of the solver.
     fn new_without_initialise<Eqn>(
@@ -1028,39 +1200,35 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let t = ode_problem.t0;
         let h = ode_problem.h0;
         let y = ode_problem.eqn.init().call(t);
-        let dy = ode_problem.eqn.rhs().call(&y, t);
-        let empty = || V::zeros(0, y.context().clone());
-        let (s, ds) = (empty(), empty());
-        let (dg, g) = if ode_problem.integrate_out {
-            if let Some(out) = ode_problem.eqn.out() {
-                (out.call(&y, t), V::zeros(out.nout(), y.context().clone()))
-            } else {
-                // If no explicit output is defined, default output is identity on state.
-                (y.clone(), V::zeros(y.len(), y.context().clone()))
-            }
+        let zeros = |n| V::zeros(n, y.context().clone());
+        // with no output function the integrated output is the identity on the state
+        let nout = if ode_problem.integrate_out {
+            ode_problem.eqn.out().map_or(y.len(), |out| out.nout())
         } else {
-            (
-                V::zeros(0, y.context().clone()),
-                V::zeros(0, y.context().clone()),
-            )
+            0
         };
-        let (sg, dsg) = (empty(), empty());
         let state = StateCommon {
+            dy: zeros(y.len()),
+            g: zeros(nout),
+            dg: zeros(nout),
+            s: zeros(0),
+            ds: zeros(0),
+            sg: zeros(0),
+            dsg: zeros(0),
             y,
-            dy,
-            g,
-            dg,
-            s,
-            ds,
-            sg,
-            dsg,
             t,
             h,
         };
-        Ok(Self::new_from_common(state))
+        let mut state = Self::new_from_common(state);
+        state.as_mut().set_consistent_without_mass(ode_problem);
+        Ok(state)
     }
 
     /// Create a new solver state with augmented equations (sensitivities) from an ODE problem, without making the augmented state consistent.
+    /// As [Self::new_without_initialise], this assumes that the mass matrix is the identity:
+    /// `s` is from the augmented initial operator, `ds` is the augmented rhs at `s` (for example
+    /// `f_y s + f_p`), and `dsg` is the augmented output at `s`.
+    /// Use [`StateRefMut::set_consistent_augmented`] to make it consistent.
     fn new_without_initialise_augmented<Eqn, AugmentedEqn>(
         ode_problem: &OdeSolverProblem<Eqn>,
         augmented_eqn: &mut AugmentedEqn,
@@ -1069,9 +1237,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
     {
-        let mut state = Self::new_without_initialise(ode_problem)?.into_common();
-        Self::initialise_augmented_state(augmented_eqn, ode_problem, &mut state)?;
-        Ok(Self::new_from_common(state))
+        let state = Self::new_without_initialise(ode_problem)?.into_common();
+        Ok(Self::initialise_augmented_state(augmented_eqn, state))
     }
 
     /// Create a new solver state with augmented equations from an ODE problem, evaluating the
@@ -1088,37 +1255,33 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     {
         let mut state = Self::new_without_initialise(ode_problem)?.into_common();
         state.t = t;
-        Self::initialise_augmented_state(augmented_eqn, ode_problem, &mut state)?;
-        Ok(Self::new_from_common(state))
+        Ok(Self::initialise_augmented_state(augmented_eqn, state))
     }
 
+    /// Allocate the augmented part of `state`, set `s` from the augmented initial operator, and
+    /// set `ds` and `dsg` as if the augmented equations have no mass matrix.
     fn initialise_augmented_state<Eqn, AugmentedEqn>(
         augmented_eqn: &mut AugmentedEqn,
-        _ode_problem: &OdeSolverProblem<Eqn>,
-        state: &mut StateCommon<V>,
-    ) -> Result<(), DiffsolError>
+        mut state: StateCommon<V>,
+    ) -> Self
     where
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
     {
         let nstates = augmented_eqn.rhs().nstates();
+        let nout = augmented_eqn.out().map_or(0, |out| out.nout());
         let aug_ctx = augmented_eqn.aug_context().clone();
         // all channels at once: the augmented init operator writes every batch lane
-        let mut s = V::zeros(nstates, aug_ctx.clone());
-        augmented_eqn.init().call_inplace(state.t, &mut s);
+        state.s = V::zeros(nstates, aug_ctx.clone());
+        augmented_eqn.init().call_inplace(state.t, &mut state.s);
         state.ds = V::zeros(nstates, aug_ctx.clone());
-        let (dsg, sg) = if let Some(out) = augmented_eqn.out() {
-            let mut dsg = V::zeros(out.nout(), aug_ctx.clone());
-            out.call_inplace(&s, state.t, &mut dsg);
-            let sg = V::zeros(out.nout(), aug_ctx.clone());
-            (dsg, sg)
-        } else {
-            (V::zeros(0, aug_ctx.clone()), V::zeros(0, aug_ctx))
-        };
-        state.s = s;
-        state.sg = sg;
-        state.dsg = dsg;
-        Ok(())
+        state.sg = V::zeros(nout, aug_ctx.clone());
+        state.dsg = V::zeros(nout, aug_ctx);
+        let mut state = Self::new_from_common(state);
+        state
+            .as_mut()
+            .set_consistent_augmented_without_mass(augmented_eqn);
+        state
     }
 
     /// Set the step size of a new state made from `ode_problem`. With a fixed step size this is
@@ -1170,6 +1333,7 @@ mod test {
         matrix::dense_nalgebra_serial::NalgebraMat,
         ode_equations::test_models::{
             exponential_decay::exponential_decay_problem,
+            exponential_decay::exponential_decay_problem_sens_with_non_unit_mass,
             exponential_decay::exponential_decay_with_constant_reset_problem_sens,
             exponential_decay::exponential_decay_with_reset_problem,
             exponential_decay::exponential_decay_with_reset_problem_sens,
@@ -1186,37 +1350,35 @@ mod test {
     };
     use num_traits::FromPrimitive;
 
-    #[test]
-    fn test_init_bdf_nalgebra() {
-        type M = crate::NalgebraMat<f64>;
-        type V = crate::NalgebraVec<f64>;
-        type LS = crate::NalgebraLU<f64>;
-        test_consistent_initialisation::<M, crate::BdfState<V>, LS>();
+    /// Run a generic state test for each matrix backend (nalgebra, faer sparse) and for
+    /// both `BdfState` and `RkState`.
+    macro_rules! consistency_tests {
+        ($name:ident) => {
+            mod $name {
+                #[test]
+                fn nalgebra() {
+                    type M = crate::NalgebraMat<f64>;
+                    type V = crate::NalgebraVec<f64>;
+                    type LS = crate::NalgebraLU<f64>;
+                    super::$name::<M, crate::BdfState<V>, LS>();
+                    super::$name::<M, crate::RkState<V>, LS>();
+                }
+
+                #[test]
+                fn faer_sparse() {
+                    type M = crate::FaerSparseMat<f64>;
+                    type V = crate::FaerVec<f64>;
+                    type LS = crate::FaerSparseLU<f64>;
+                    super::$name::<M, crate::BdfState<V>, LS>();
+                    super::$name::<M, crate::RkState<V>, LS>();
+                }
+            }
+        };
     }
 
-    #[test]
-    fn test_init_rk_nalgebra() {
-        type M = crate::NalgebraMat<f64>;
-        type V = crate::NalgebraVec<f64>;
-        type LS = crate::NalgebraLU<f64>;
-        test_consistent_initialisation::<M, crate::RkState<V>, LS>();
-    }
-
-    #[test]
-    fn test_init_bdf_faer_sparse() {
-        type M = crate::FaerSparseMat<f64>;
-        type V = crate::FaerVec<f64>;
-        type LS = crate::FaerSparseLU<f64>;
-        test_consistent_initialisation::<M, crate::BdfState<V>, LS>();
-    }
-
-    #[test]
-    fn test_init_rk_faer_sparse() {
-        type M = crate::FaerSparseMat<f64>;
-        type V = crate::FaerVec<f64>;
-        type LS = crate::FaerSparseLU<f64>;
-        test_consistent_initialisation::<M, crate::RkState<V>, LS>();
-    }
+    consistency_tests!(test_consistent_initialisation);
+    consistency_tests!(test_consistent_initialisation_from_distant_guess);
+    consistency_tests!(test_consistent_initialisation_after_a_failed_line_search);
 
     fn test_consistent_initialisation<M: Matrix, S: OdeSolverState<M::V>, LS: LinearSolver<M>>() {
         let (mut problem, soln) = exponential_decay_with_algebraic_problem_sens::<M>();
@@ -1254,20 +1416,149 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_init_from_distant_guess_nalgebra() {
-        type M = crate::NalgebraMat<f64>;
-        type V = crate::NalgebraVec<f64>;
-        type LS = crate::NalgebraLU<f64>;
-        test_consistent_initialisation_from_distant_guess::<M, crate::BdfState<V>, LS>();
+    consistency_tests!(set_consistent_without_mass_after_state_change);
+    consistency_tests!(consistent_with_non_unit_mass);
+    consistency_tests!(consistent_algebraic_derivatives);
+    consistency_tests!(consistent_algebraic_derivatives_time_dependent_mass);
+    consistency_tests!(new_without_initialise_augmented_sets_ds);
+
+    /// #481: with no mass matrix, set_consistent sets dy = f(y) after a change to y.
+    fn set_consistent_without_mass_after_state_change<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        let (problem, _soln) = exponential_decay_problem::<M>(false);
+        let mut s = S::new_without_initialise(&problem).unwrap();
+        s.as_mut().y.fill(M::T::from_f64(2.0).unwrap());
+        s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.2, -0.2], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
     }
 
-    #[test]
-    fn test_init_from_distant_guess_faer_sparse() {
-        type M = crate::FaerSparseMat<f64>;
-        type V = crate::FaerVec<f64>;
-        type LS = crate::FaerSparseLU<f64>;
-        test_consistent_initialisation_from_distant_guess::<M, crate::BdfState<V>, LS>();
+    /// #480: with a mass matrix M = diag(2, 1), dy = M^-1 f and ds = M^-1 (f_y s + f_p).
+    fn consistent_with_non_unit_mass<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        let (problem, _soln) = exponential_decay_problem_sens_with_non_unit_mass::<M>();
+        // f = -k y = (-0.1, -0.1)
+        let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
+        s.as_ref().y.assert_eq_st(
+            &M::V::from_vec(vec![1.0, 1.0], s.as_ref().y.context().clone()),
+            1e-6,
+        );
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.05, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
+
+        let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.05, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
+        // one channel per lane: s = dy0/dp = (dy0/dk, dy0/dy0) = ((0, 0), (1, 1))
+        s.as_ref().s.assert_eq_st(
+            &M::V::from_vec(vec![0.0, 0.0, 1.0, 1.0], s.as_ref().s.context().clone()),
+            1e-6,
+        );
+        // ds_k = M^-1 (-k s_k - y) = M^-1 (-1, -1), ds_y0 = M^-1 (-k s_y0) = M^-1 (-0.1, -0.1)
+        s.as_ref().ds.assert_eq_st(
+            &M::V::from_vec(
+                vec![-0.5, -1.0, -0.05, -0.1],
+                s.as_ref().ds.context().clone(),
+            ),
+            1e-6,
+        );
+    }
+
+    /// With algebraic states, dv and ds_v are zero unless set_alg_dv is set. For
+    /// `dy/dt = -k y`, `0 = z - y`: `dz = dy_1 = -k y_1` and `ds_z = ds_1 = -y_1` (s = 0).
+    fn consistent_algebraic_derivatives<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        let (mut problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
+        for set_alg_dv in [false, true] {
+            problem.ic_options.set_alg_dv = set_alg_dv;
+            let (dz, ds_z) = if set_alg_dv { (-0.1, -1.0) } else { (0.0, 0.0) };
+
+            let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
+            s.as_ref().y.assert_eq_st(
+                &M::V::from_vec(vec![1.0, 1.0, 1.0], s.as_ref().y.context().clone()),
+                1e-6,
+            );
+            s.as_ref().dy.assert_eq_st(
+                &M::V::from_vec(vec![-0.1, -0.1, dz], s.as_ref().dy.context().clone()),
+                1e-6,
+            );
+
+            let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
+            s.as_ref().dy.assert_eq_st(
+                &M::V::from_vec(vec![-0.1, -0.1, dz], s.as_ref().dy.context().clone()),
+                1e-6,
+            );
+            s.as_ref().s.assert_eq_st(
+                &M::V::from_vec(vec![0.0, 0.0, 0.0], s.as_ref().s.context().clone()),
+                1e-6,
+            );
+            s.as_ref().ds.assert_eq_st(
+                &M::V::from_vec(vec![-1.0, -1.0, ds_z], s.as_ref().ds.context().clone()),
+                1e-6,
+            );
+        }
+    }
+
+    /// M(t) = diag(t, 0), du/dt = -u + v - 1, 0 = u - v - v^3 at t = 2: u = 2, v = 1, du = -1 and
+    /// dv = g_u du / (1 + 3 v^2) = -0.25.
+    fn consistent_algebraic_derivatives_time_dependent_mass<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        let mut problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
+        for (set_alg_dv, dv) in [(false, 0.0), (true, -0.25)] {
+            problem.ic_options.set_alg_dv = set_alg_dv;
+            let mut s = S::new_without_initialise(&problem).unwrap();
+            *s.as_mut().t = M::T::from_f64(2.0).unwrap();
+            s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
+            s.as_ref().y.assert_eq_st(
+                &M::V::from_vec(vec![2.0, 1.0], s.as_ref().y.context().clone()),
+                1e-6,
+            );
+            s.as_ref().dy.assert_eq_st(
+                &M::V::from_vec(vec![-1.0, dv], s.as_ref().dy.context().clone()),
+                1e-6,
+            );
+        }
+    }
+
+    /// new_without_initialise_augmented assumes M = I: ds = f_y s + f_p.
+    #[allow(clippy::extra_unused_type_parameters)]
+    fn new_without_initialise_augmented_sets_ds<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        let (problem, _soln) = exponential_decay_problem_sens_with_non_unit_mass::<M>();
+        let s = S::new_with_sensitivities(&problem, 1).unwrap();
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.1, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
+        // one channel per lane: ds_k = (-1, -1), ds_y0 = (-0.1, -0.1)
+        s.as_ref().ds.assert_eq_st(
+            &M::V::from_vec(
+                vec![-1.0, -1.0, -0.1, -0.1],
+                s.as_ref().ds.context().clone(),
+            ),
+            1e-6,
+        );
     }
 
     fn test_consistent_initialisation_from_distant_guess<
@@ -1297,67 +1588,6 @@ mod test {
                 .dy
                 .assert_eq_norm(&dy_expect, &problem.atol, problem.rtol, tol);
         }
-    }
-
-    #[test]
-    fn test_init_away_from_t0_nalgebra() {
-        type M = crate::NalgebraMat<f64>;
-        type V = crate::NalgebraVec<f64>;
-        type LS = crate::NalgebraLU<f64>;
-        test_consistent_initialisation_away_from_t0::<M, crate::BdfState<V>, LS>();
-    }
-
-    #[test]
-    fn test_init_away_from_t0_faer_sparse() {
-        type M = crate::FaerSparseMat<f64>;
-        type V = crate::FaerVec<f64>;
-        type LS = crate::FaerSparseLU<f64>;
-        test_consistent_initialisation_away_from_t0::<M, crate::BdfState<V>, LS>();
-    }
-
-    fn test_consistent_initialisation_away_from_t0<
-        M: Matrix,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
-        let from = |values: [f64; 2]| {
-            M::V::from_vec(
-                values.map(|v| M::T::from_f64(v).unwrap()).to_vec(),
-                problem.context().clone(),
-            )
-        };
-
-        let mut s = S::new_without_initialise(&problem).unwrap();
-        *s.as_mut().t = M::T::from_f64(2.0).unwrap();
-        let mut root_solver = crate::NewtonNonlinearSolver::new(LS::default(), crate::NoLineSearch);
-        s.as_mut()
-            .set_consistent(&problem, &mut root_solver)
-            .unwrap();
-
-        let tol = M::T::from_f64(10.).unwrap();
-        s.as_ref()
-            .y
-            .assert_eq_norm(&from([2.0, 1.0]), &problem.atol, problem.rtol, tol);
-        s.as_ref()
-            .dy
-            .assert_eq_norm(&from([-1.0, 0.0]), &problem.atol, problem.rtol, tol);
-    }
-
-    #[test]
-    fn test_init_after_a_failed_line_search_nalgebra() {
-        type M = crate::NalgebraMat<f64>;
-        type V = crate::NalgebraVec<f64>;
-        type LS = crate::NalgebraLU<f64>;
-        test_consistent_initialisation_after_a_failed_line_search::<M, crate::BdfState<V>, LS>();
-    }
-
-    #[test]
-    fn test_init_after_a_failed_line_search_faer_sparse() {
-        type M = crate::FaerSparseMat<f64>;
-        type V = crate::FaerVec<f64>;
-        type LS = crate::FaerSparseLU<f64>;
-        test_consistent_initialisation_after_a_failed_line_search::<M, crate::BdfState<V>, LS>();
     }
 
     fn test_consistent_initialisation_after_a_failed_line_search<
@@ -1734,6 +1964,20 @@ mod test {
         assert_scalar_close(state.as_ref().dy[1], -0.04);
     }
 
+    /// apply_reset updates dg for the new y. With no output function, dg = y.
+    #[test]
+    fn apply_reset_updates_dg() {
+        let (mut problem, _soln) = exponential_decay_with_reset_problem::<TestMat>();
+        problem.integrate_out = true;
+        let mut state = TestState::new_without_initialise(&problem).unwrap();
+        state.as_mut().y.fill(0.6);
+        state.as_mut().apply_reset(&problem).unwrap();
+        for i in 0..2 {
+            assert_scalar_close(state.as_ref().y[i], 0.4);
+            assert_scalar_close(state.as_ref().dg[i], 0.4);
+        }
+    }
+
     #[test]
     fn state_ref_mut_apply_reset_rejects_missing_reset() {
         let problem = scalar_problem(0.25);
@@ -1800,38 +2044,51 @@ mod test {
         );
     }
 
+    /// Both sensitivity resets change y, dy, s and ds. For `dy/dt = -k y` with p = (k, y0):
+    /// ds_k = -k s_k - y and ds_y0 = -k s_y0.
     #[test]
     fn state_ref_mut_apply_reset_with_sens_updates_state_and_sensitivities() {
         let (problem, _soln) = exponential_decay_with_constant_reset_problem_sens::<TestMat>();
-        let mut state = TestState::new_with_sensitivities(&problem, 1).unwrap();
-
         let t_root = 10.0 * f64::ln(5.0 / 3.0);
-        {
-            let state_mut = state.as_mut();
-            *state_mut.t = t_root;
-            state_mut.y[0] = 0.6;
-            state_mut.y[1] = 0.6;
-            state_mut.dy[0] = -0.06;
-            state_mut.dy[1] = -0.06;
-            state_mut.s.get_batch_mut(0).set_index(0, -t_root * 0.6);
-            state_mut.s.get_batch_mut(0).set_index(1, -t_root * 0.6);
-            state_mut.s.get_batch_mut(1).set_index(0, 0.6);
-            state_mut.s.get_batch_mut(1).set_index(1, 0.6);
-        }
+        for with_mass_variant in [false, true] {
+            let mut state = TestState::new_with_sensitivities(&problem, 1).unwrap();
+            {
+                let state_mut = state.as_mut();
+                *state_mut.t = t_root;
+                state_mut.y[0] = 0.6;
+                state_mut.y[1] = 0.6;
+                state_mut.dy[0] = -0.06;
+                state_mut.dy[1] = -0.06;
+                state_mut.s.get_batch_mut(0).set_index(0, -t_root * 0.6);
+                state_mut.s.get_batch_mut(0).set_index(1, -t_root * 0.6);
+                state_mut.s.get_batch_mut(1).set_index(0, 0.6);
+                state_mut.s.get_batch_mut(1).set_index(1, 0.6);
+            }
 
-        state
-            .as_mut()
-            .apply_reset_with_sens_mass::<NalgebraLU<f64>, _>(&problem, 0)
-            .unwrap();
+            if with_mass_variant {
+                state
+                    .as_mut()
+                    .apply_reset_with_sens_mass::<NalgebraLU<f64>, _>(&problem, 0)
+                    .unwrap();
+            } else {
+                state
+                    .as_mut()
+                    .apply_reset_with_sens::<_>(&problem, 0)
+                    .unwrap();
+            }
 
-        for i in 0..2 {
-            assert_scalar_close(state.as_ref().y[i], 0.4);
-            assert_scalar_close(state.as_ref().dy[i], -0.04);
-            assert_scalar_close(
-                state.as_ref().s.get_batch(0).get_index(i),
-                -4.0 * f64::ln(5.0 / 3.0),
-            );
-            assert_scalar_close(state.as_ref().s.get_batch(1).get_index(i), 0.4);
+            let s_k = -4.0 * f64::ln(5.0 / 3.0);
+            for i in 0..2 {
+                assert_scalar_close(state.as_ref().y[i], 0.4);
+                assert_scalar_close(state.as_ref().dy[i], -0.04);
+                assert_scalar_close(state.as_ref().s.get_batch(0).get_index(i), s_k);
+                assert_scalar_close(state.as_ref().s.get_batch(1).get_index(i), 0.4);
+                assert_scalar_close(
+                    state.as_ref().ds.get_batch(0).get_index(i),
+                    -0.1 * s_k - 0.4,
+                );
+                assert_scalar_close(state.as_ref().ds.get_batch(1).get_index(i), -0.04);
+            }
         }
     }
 

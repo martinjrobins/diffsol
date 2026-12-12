@@ -2,11 +2,12 @@ use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
     CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver,
-    Matrix, MatrixCommon, MatrixOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
+    Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
     OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar,
     StateRef, Vector, VectorIndex, VectorView, VectorViewMut,
 };
 
+use diffsol_la::{LinearSolver as LaLinearSolver, MatrixLinearOp};
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, SubAssign};
 
@@ -17,7 +18,8 @@ where
     Solver: OdeSolverMethod<'a, Eqn>,
 {
     /// Apply the problem reset correction to the adjoint state at a checkpoint
-    /// path boundary.
+    /// path boundary (see [crate::StateRefMut::apply_reset_with_adjoint]), then make `ds` and
+    /// `dsg` consistent with the solver's adjoint equations at the new `s`.
     fn apply_reset_with_adjoint(
         &mut self,
         root_idx: usize,
@@ -34,7 +36,11 @@ where
             fwd_state_minus,
             fwd_state_plus,
             integrate_out,
-        )
+        )?;
+        // the reset changes s; with no mass matrix (a mass matrix is not supported for the
+        // reset) the consistent ds is the adjoint rhs at the new s
+        state.set_consistent_augmented_without_mass(adj_eqn);
+        Ok(())
     }
 
     /// Set the absolute tolerance of the adjoint state, for its error control and nonlinear
@@ -344,13 +350,13 @@ where
 }
 
 struct BlockInfoSol<M: Matrix, LS: LinearSolver<M>> {
-    pub block: MatrixOp<M>,
+    pub block: M,
     pub src_indices: <M::V as Vector>::Index,
     pub solver: LS,
 }
 
 struct BlockInfo<M: Matrix> {
-    pub block: MatrixOp<M>,
+    pub block: M,
     pub src_indices: <M::V as Vector>::Index,
 }
 
@@ -616,11 +622,11 @@ where
             // setup mass solver
             let [(dd, dd_idx), _, _, _] = mass_matrix.split(&algebraic_indices);
             let mut mass_dd = BlockInfoSol {
-                block: MatrixOp::new(dd),
+                block: dd,
                 src_indices: dd_idx,
                 solver: LS::default(),
             };
-            mass_dd.solver.set_problem(&mass_dd.block);
+            mass_dd.solver.set_sparsity(&MatrixLinearOp(&mass_dd.block));
 
             // setup jacobian solver if there are algebraic indices
             let (rhs_jac_aa, rhs_jac_ad) = if algebraic_indices.len() > 0 {
@@ -629,13 +635,15 @@ where
                     .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))?;
                 let [_, (ad, ad_idx), _, (aa, aa_idx)] = jacobian.split(&algebraic_indices);
                 let mut rhs_jac_aa = BlockInfoSol {
-                    block: MatrixOp::new(aa),
+                    block: aa,
                     src_indices: aa_idx,
                     solver: LS::default(),
                 };
-                rhs_jac_aa.solver.set_problem(&rhs_jac_aa.block);
+                rhs_jac_aa
+                    .solver
+                    .set_sparsity(&MatrixLinearOp(&rhs_jac_aa.block));
                 let rhs_jac_ad = BlockInfo {
-                    block: MatrixOp::new(ad),
+                    block: ad,
                     src_indices: ad_idx,
                 };
                 (Some(rhs_jac_aa), Some(rhs_jac_ad))
@@ -700,31 +708,21 @@ where
         if let Some(rhs_jac_aa) = self.rhs_jac_aa.as_mut() {
             let jacobian = solver.jacobian().unwrap();
             let rhs_jac_ad = self.rhs_jac_ad.as_mut().unwrap();
-            rhs_jac_ad
-                .block
-                .m_mut()
-                .gather(&jacobian, &rhs_jac_ad.src_indices);
-            rhs_jac_aa
-                .block
-                .m_mut()
-                .gather(&jacobian, &rhs_jac_aa.src_indices);
-            crate::LinearSolver::set_linearisation(
+            rhs_jac_ad.block.gather(&jacobian, &rhs_jac_ad.src_indices);
+            rhs_jac_aa.block.gather(&jacobian, &rhs_jac_aa.src_indices);
+            LaLinearSolver::set_linearisation(
                 &mut rhs_jac_aa.solver,
-                &rhs_jac_aa.block,
-                &self.tmp_algebraic,
-                Eqn::T::zero(),
+                &MatrixLinearOp(&rhs_jac_aa.block),
             )?;
         };
 
         // if there is a mass matrix, setup the solver for M_dd*^-1
         if let Some(mass_dd) = self.mass_dd.as_mut() {
             let mass = solver.mass().unwrap();
-            mass_dd.block.m_mut().gather(&mass, &mass_dd.src_indices);
-            crate::LinearSolver::set_linearisation(
+            mass_dd.block.gather(&mass, &mass_dd.src_indices);
+            LaLinearSolver::set_linearisation(
                 &mut mass_dd.solver,
-                &mass_dd.block,
-                &self.tmp_differential,
-                Eqn::T::zero(),
+                &MatrixLinearOp(&mass_dd.block),
             )?;
         }
 
@@ -771,7 +769,7 @@ where
                 (out.as_ref(), sol_mdd_opt, sol_jaa_opt)
             {
                 let p = self.partition.as_ref().unwrap();
-                let rhs_jac_ad = self.rhs_jac_ad.as_ref().unwrap().block.m();
+                let rhs_jac_ad = &self.rhs_jac_ad.as_ref().unwrap().block;
                 apply_delta_g_out_mass_alg(
                     &mut buf, s_i, sg_i, out, &fwd_rhs, p, rhs_jac_ad, sol_mdd, sol_jaa, t,
                 )?;
@@ -781,7 +779,7 @@ where
                 apply_delta_g_out(&mut buf, s_i, sg_i, out, t);
             } else if let (Some(sol_mdd), Some(sol_jaa)) = (sol_mdd_opt, sol_jaa_opt) {
                 let p = self.partition.as_ref().unwrap();
-                let rhs_jac_ad = self.rhs_jac_ad.as_ref().unwrap().block.m();
+                let rhs_jac_ad = &self.rhs_jac_ad.as_ref().unwrap().block;
                 apply_delta_g_no_out_mass_alg(
                     &mut buf, s_i, sg_i, p, rhs_jac_ad, &fwd_rhs, sol_mdd, sol_jaa, t,
                 )?;

@@ -1895,6 +1895,7 @@ where
             max_newton_iterations: ic_options.max_newton_iterations,
             step_reduction_factor: T::from_f64(ic_options.step_reduction_factor).unwrap(),
             max_linear_solver_setups: ic_options.max_linear_solver_setups,
+            set_alg_dv: ic_options.set_alg_dv,
         }
     }
 

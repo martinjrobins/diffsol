@@ -160,7 +160,8 @@ pub(crate) trait Solve: Send {
         max_newton_iterations: usize,
         max_linear_solver_setups: usize,
         step_reduction_factor: f64,
-        armijo_constant: f64
+        armijo_constant: f64,
+        set_alg_dv: bool
     }
     generate_trait_ode_option_accessors! {
         max_number_timesteps: usize,
@@ -506,7 +507,8 @@ where
         max_newton_iterations: usize,
         max_linear_solver_setups: usize,
         step_reduction_factor: f64,
-        armijo_constant: f64
+        armijo_constant: f64,
+        set_alg_dv: bool
     }
 
     generate_ode_option_accessors! {

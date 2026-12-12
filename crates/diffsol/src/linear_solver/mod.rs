@@ -2,7 +2,7 @@ use crate::{LaError, Matrix, NonLinearOpJacobian};
 use diffsol_la::LinearSolver as LaLinearSolver;
 use num_traits::Zero;
 
-pub use diffsol_la::{FaerLU, FaerSparseLU, NalgebraLU};
+pub use diffsol_la::{solve_with_matrix, FaerLU, FaerSparseLU, MatrixLinearOp, NalgebraLU};
 
 #[cfg(feature = "suitesparse")]
 pub use diffsol_la::KLU;

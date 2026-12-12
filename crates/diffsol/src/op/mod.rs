@@ -27,7 +27,6 @@ pub mod linear_closure_autodiff;
 pub mod linear_closure_with_adjoint;
 pub mod linear_op;
 pub mod linearise;
-pub mod matrix;
 pub mod nonlinear_op;
 pub mod sdirk;
 pub mod stoch;

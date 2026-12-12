@@ -566,10 +566,10 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 445
+        number_of_calls: 335
         number_of_jac_muls: 8
         number_of_matrix_evals: 4
-        number_of_jac_adj_muls: 204
+        number_of_jac_adj_muls: 73
         "###);
     }
 
@@ -591,7 +591,7 @@ mod test {
         number_of_calls: 1094
         number_of_jac_muls: 0
         number_of_matrix_evals: 0
-        number_of_jac_adj_muls: 1242
+        number_of_jac_adj_muls: 1243
         "###);
     }
 

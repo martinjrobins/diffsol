@@ -37,14 +37,14 @@
 //! sensitivities out of error control (the default, see [crate::OdeBuilder::sens_rtol]) for the
 //! steps to be those of a run without them, as long as no sensitivity solve fails.
 
+use crate::linear_solver::solve_with_matrix;
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
-    DenseMatrix, LinearOp, LinearSolver, Matrix, MatrixCommon, MatrixOp, NonLinearOp,
-    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsImplicitAdjoint,
-    OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
+    DenseMatrix, LinearOp, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
+    NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsImplicitAdjoint, OdeSolverMethod,
+    OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
 };
-use diffsol_la::LinearSolver as LaLinearSolver;
 use num_traits::Zero;
 use std::ops::{AddAssign, SubAssign};
 
@@ -424,8 +424,8 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     /// Pull `cotangent`, a cotangent state at the problem's initial state `start`, back to the
     /// parameters, adding the result to `p_bar`: the derivative of the initial state with respect to
     /// the parameters, as the solvers' constructors compute it. That is `y` from the init
-    /// operator and `dy = f(y)`, or, with algebraic states, the consistent `y` and `dy` of
-    /// [crate::StateRefMut::set_consistent].
+    /// operator and `dy = f(y)` (or `M dy = f(y)` with a mass matrix), or, with algebraic
+    /// states, the consistent `y` and `dy` of [crate::StateRefMut::set_consistent].
     ///
     /// Use it to finish a reverse-mode pass that started at the problem's initial time: after
     /// pulling the cotangent back through every step with [Self::step_vjp], which leaves it
@@ -434,7 +434,8 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     /// [Self::solve_dense_vjp] calls it when its solve starts at the initial time. On return,
     /// `cotangent` is partly transformed and must not be reused.
     ///
-    /// Fails if `start` is not at the problem's initial time.
+    /// Fails if `start` is not at the problem's initial time, or if the problem has algebraic
+    /// states and [crate::InitialConditionSolverOptions::set_alg_dv] is set (not supported).
     fn initial_state_vjp(
         &self,
         start: &Self::State,
@@ -465,7 +466,19 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         });
         // lambda, the cotangent of the residual f(y) - M dy of the initialisation
         let lambda = match algebraic {
-            Some((mass, algebraic, differential)) if algebraic.len() > 0 => {
+            Some((mass, algebraic, _)) if algebraic.is_empty() => {
+                // M dy = f(y), so lambda = M^{-T} dy_bar
+                let mut lambda = cotangent.as_ref().dy.clone();
+                solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&mass, &mut lambda, true)?;
+                lambda
+            }
+            Some(_) if problem.ic_options.set_alg_dv => {
+                return Err(ode_solver_error!(
+                    Other,
+                    "initial_state_vjp does not support the set_alg_dv initial condition option"
+                ));
+            }
+            Some((mass, algebraic, differential)) => {
                 // the consistent initialisation solves for w = (dy_d, y_a) from
                 //   R(w) = (f_d(y) - M_dd dy_d, f_a(y)) = 0
                 // and sets dy_a = 0, so with J_w^T lambda = -w_bar, where
@@ -475,11 +488,7 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 let mut lambda_d = Eqn::V::zeros(differential.len(), ctx.clone());
                 lambda_d.gather(cotangent.as_ref().dy, &differential);
                 let [(m_dd, _), _, _, _] = mass.split(&algebraic);
-                let m_dd = MatrixOp::new(m_dd);
-                let mut solver = <Eqn::M as DefaultSolver>::LS::default();
-                solver.set_problem(&m_dd);
-                LinearSolver::set_linearisation(&mut solver, &m_dd, &lambda_d, t0)?;
-                LaLinearSolver::solve_transpose_in_place(&solver, &mut lambda_d)?;
+                solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&m_dd, &mut lambda_d, true)?;
 
                 // -f_dv^T lambda_d, in the algebraic rows of -f_y^T (lambda_d, 0)
                 let mut lambda = Eqn::V::zeros(rhs.nstates(), ctx.clone());
@@ -491,11 +500,7 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 y_bar_a.gather(cotangent.as_ref().y, &algebraic);
                 lambda_a.sub_assign(&y_bar_a);
                 let [_, _, _, (f_av, _)] = rhs.jacobian(y0, t0).split(&algebraic);
-                let f_av = MatrixOp::new(f_av);
-                let mut solver = <Eqn::M as DefaultSolver>::LS::default();
-                solver.set_problem(&f_av);
-                LinearSolver::set_linearisation(&mut solver, &f_av, &lambda_a, t0)?;
-                LaLinearSolver::solve_transpose_in_place(&solver, &mut lambda_a)?;
+                solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&f_av, &mut lambda_a, true)?;
                 lambda_a.scatter(&algebraic, &mut lambda);
                 // y_a is solved for, so its initial value does not matter
                 cotangent
@@ -1840,6 +1845,120 @@ mod tests {
                 })
                 .collect();
             assert_close(&p_bar, &V::from_vec(fd, Default::default()), 1.0);
+        }
+
+        /// As [initial_state_derivative], for an ODE with a mass matrix that is not singular
+        /// and not symmetric, where the initial `dy = M^-1 f(y)`:
+        /// `M = [2 1; 0 3]`, `f = (-p0 x0, p1 x0 - x1)`, from `x = (p0, 1)`.
+        #[test]
+        fn initial_state_derivative_non_unit_mass() {
+            use crate::{OdeBuilder, OdeSolverMethod, OdeSolverState};
+            let problem_at = |p: [f64; 2]| {
+                let problem = OdeBuilder::<M>::new()
+                    .p(p)
+                    .rhs_adjoint_implicit(
+                        |x: &[f64], p: &[f64], _t: f64, y: &mut [f64]| {
+                            y[0] = -p[0] * x[0];
+                            y[1] = p[1] * x[0] - x[1];
+                        },
+                        |_x: &[f64], p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = -p[0] * v[0];
+                            y[1] = p[1] * v[0] - v[1];
+                        },
+                        // -J^T v
+                        |_x: &[f64], p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = p[0] * v[0] - p[1] * v[1];
+                            y[1] = v[1];
+                        },
+                        // -f_p^T v
+                        |x: &[f64], _p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = x[0] * v[0];
+                            y[1] = -x[0] * v[1];
+                        },
+                    )
+                    .mass_adjoint(
+                        |x: &[f64], _p: &[f64], _t: f64, beta: f64, y: &mut [f64]| {
+                            y[0] = 2.0 * x[0] + x[1] + beta * y[0];
+                            y[1] = 3.0 * x[1] + beta * y[1];
+                        },
+                        |x: &[f64], _p: &[f64], _t: f64, beta: f64, y: &mut [f64]| {
+                            y[0] = 2.0 * x[0] + beta * y[0];
+                            y[1] = x[0] + 3.0 * x[1] + beta * y[1];
+                        },
+                    )
+                    .init_adjoint(
+                        |p: &[f64], _t: f64, y: &mut [f64]| {
+                            y[0] = p[0];
+                            y[1] = 1.0;
+                        },
+                        // -y0_p^T v
+                        |_p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = -v[0];
+                            y[1] = 0.0;
+                        },
+                        2,
+                    )
+                    .build()
+                    .unwrap();
+                with_tolerances(problem)
+            };
+            let p = [0.5, 2.0];
+            let (c_y, c_dy) = ([0.7, -1.3], [1.1, 0.4]);
+            let objective = |p: [f64; 2]| {
+                let state = problem_at(p).bdf_state::<LS>().unwrap();
+                let (y, dy) = (
+                    state.as_ref().y.clone_as_vec(),
+                    state.as_ref().dy.clone_as_vec(),
+                );
+                (0..2).map(|i| c_y[i] * y[i] + c_dy[i] * dy[i]).sum::<f64>()
+            };
+
+            let problem = problem_at(p);
+            let solver = problem.bdf::<LS>().unwrap();
+            let start = solver.state_clone();
+            // dy = M^-1 f: f = (-0.25, 1.0 - 1.0) = (-0.25, 0), so dy = (-0.125, 0)
+            assert_close(
+                start.as_ref().dy,
+                &V::from_vec(vec![-0.125, 0.0], Default::default()),
+                1.0,
+            );
+            let mut cot = start.zeros_like();
+            cot.as_mut()
+                .y
+                .copy_from(&V::from_vec(c_y.to_vec(), Default::default()));
+            cot.as_mut()
+                .dy
+                .copy_from(&V::from_vec(c_dy.to_vec(), Default::default()));
+            let mut p_bar = V::zeros(2, Default::default());
+            solver
+                .initial_state_vjp(&start, &mut cot, &mut p_bar)
+                .unwrap();
+
+            let eps = 1e-6;
+            let fd: Vec<f64> = (0..2)
+                .map(|k| {
+                    let (mut plus, mut minus) = (p, p);
+                    plus[k] += eps;
+                    minus[k] -= eps;
+                    (objective(plus) - objective(minus)) / (2.0 * eps)
+                })
+                .collect();
+            assert_close(&p_bar, &V::from_vec(fd, Default::default()), 1.0);
+        }
+
+        /// initial_state_vjp does not support the derivative of the algebraic states.
+        #[test]
+        fn initial_state_vjp_rejects_set_alg_dv() {
+            use crate::{OdeSolverMethod, OdeSolverState, Op};
+            let (mut problem, _) = robertson_adjoint::<M>();
+            problem.ic_options.set_alg_dv = true;
+            let solver = problem.bdf::<LS>().unwrap();
+            let start = solver.state_clone();
+            let mut cot = start.zeros_like();
+            let mut p_bar = V::zeros(problem.eqn.nparams(), Default::default());
+            assert!(solver
+                .initial_state_vjp(&start, &mut cot, &mut p_bar)
+                .is_err());
         }
 
         #[test]

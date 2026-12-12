@@ -1,4 +1,4 @@
-use crate::{error::LaError, LinearOp, Matrix};
+use crate::{error::LaError, LinearOp, Matrix, MatrixLinearOp};
 
 #[cfg(feature = "nalgebra")]
 pub mod nalgebra;
@@ -39,6 +39,19 @@ pub trait LinearSolver<M: Matrix>: Default {
     /// the sparsity pattern of the matrix to be solved.
     fn set_sparsity<C: LinearOp<V = M::V, T = M::T, M = M, C = M::C>>(&mut self, op: &C);
 
+    /// Set the sparsity of the problem from the matrix `a` and factorise it: the same as
+    /// [Self::set_sparsity] and then [Self::set_linearisation] with a [MatrixLinearOp].
+    ///
+    /// To factorise a new matrix with the same sparsity, call [Self::set_linearisation] with a
+    /// [MatrixLinearOp] only.
+    ///
+    /// Returns an error if the factorisation fails.
+    fn set_matrix(&mut self, a: &M) -> Result<(), LaError> {
+        let op = MatrixLinearOp(a);
+        self.set_sparsity(&op);
+        self.set_linearisation(&op)
+    }
+
     /// Solve the problem `Ax = b` and return the solution `x`.
     ///
     /// Returns an error if [Self::set_linearisation] has not been called previously.
@@ -54,6 +67,23 @@ pub trait LinearSolver<M: Matrix>: Default {
     ///
     /// Returns an error if [Self::set_linearisation] has not been called previously.
     fn solve_transpose_in_place(&self, b: &mut M::V) -> Result<(), LaError>;
+}
+
+/// Solve `a x = b` (or `a^T x = b` if `transpose`) in place in `b` with a new linear solver of
+/// type `LS` (see [LinearSolver::set_matrix]). `b` can have more batch lanes than `a`: the
+/// factorisation is broadcast over them.
+pub fn solve_with_matrix<LS: LinearSolver<M>, M: Matrix>(
+    a: &M,
+    b: &mut M::V,
+    transpose: bool,
+) -> Result<(), LaError> {
+    let mut solver = LS::default();
+    solver.set_matrix(a)?;
+    if transpose {
+        solver.solve_transpose_in_place(b)
+    } else {
+        solver.solve_in_place(b)
+    }
 }
 
 /// The shared [LinearSolver] tests for solver `$LS` on matrix `$M`, with `$ctx2` a context of
@@ -189,10 +219,8 @@ pub(crate) mod tests {
         let matrix =
             M::try_from_triplets(3, 3, indices, values.iter().map(|&v| f(v)).collect(), ctx2)
                 .unwrap();
-        let op = DiagonalOp { matrix };
         let mut s = LS::default();
-        s.set_sparsity(&op);
-        s.set_linearisation(&op).unwrap();
+        s.set_matrix(&matrix).unwrap();
         let rhs = |a: [f64; 3], b: [f64; 3]| {
             M::V::from_vec(
                 [a, a, b, b].iter().flatten().map(|&v| f(v)).collect(),
