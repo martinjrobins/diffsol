@@ -24,6 +24,8 @@ unsafe fn new_callbacks<T: CallbackScalar>(
         return ptr::null_mut();
     }
     // copy the descriptor: the caller's struct need not outlive this call
+    // SAFETY: `callbacks` is not null (checked above), and the caller guarantees it points to a
+    // valid descriptor
     let callbacks = unsafe { *callbacks };
     let Some((matrix_type, linear_solver, ode_solver)) =
         parse_ode_new_common_args(matrix_type, linear_solver, ode_solver)
@@ -86,6 +88,8 @@ pub unsafe extern "C" fn diffsol_ode_new_callbacks_f64(
     ode_solver: i32,
     nbatch: usize,
 ) -> *mut OdeWrapper {
+    // SAFETY: the caller guarantees the conditions of this function, which are the conditions
+    // of `new_callbacks`
     unsafe { new_callbacks(callbacks, matrix_type, linear_solver, ode_solver, nbatch) }
 }
 
@@ -105,5 +109,7 @@ pub unsafe extern "C" fn diffsol_ode_new_callbacks_f32(
     ode_solver: i32,
     nbatch: usize,
 ) -> *mut OdeWrapper {
+    // SAFETY: the caller guarantees the conditions of this function, which are the conditions
+    // of `new_callbacks`
     unsafe { new_callbacks(callbacks, matrix_type, linear_solver, ode_solver, nbatch) }
 }

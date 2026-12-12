@@ -208,7 +208,7 @@ where
     // after a failed Newton solve, calculate the Jacobian again at the last iterate
     let mut result = Ok(());
     for _ in 0..ode_problem.ic_options.max_linear_solver_setups {
-        root_solver.reset_jacobian(&f, &w, t);
+        root_solver.reset_jacobian(&f, &w, t)?;
         result = root_solver.solve_in_place(&f, &mut w, t, &werr, &mut convergence);
         match &result {
             Ok(()) => break,
@@ -993,6 +993,16 @@ impl<V: Vector> StateRefMut<'_, V> {
             *self.h = -*self.h;
         }
     }
+
+    pub(crate) fn cap_initial_step_size(
+        &mut self,
+        options: &crate::OdeSolverOptions<V::T>,
+    ) -> Result<(), DiffsolError> {
+        if !options.fixed_step {
+            *self.h = super::config::limit_timestep(*self.h, V::T::one(), options.max_timestep)?;
+        }
+        Ok(())
+    }
 }
 
 /// State for the ODE solver, containing:
@@ -1095,6 +1105,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     {
         let mut ret = Self::new_without_initialise(ode_problem)?;
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
@@ -1121,6 +1133,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             ret.as_mut().set_consistent::<LS, _>(ode_problem)?;
         }
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
@@ -1140,6 +1154,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let mut augmented_eqn = SensEquations::new(ode_problem)?;
         let mut ret = Self::new_without_initialise_augmented(ode_problem, &mut augmented_eqn)?;
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 
@@ -1164,6 +1180,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
                 .set_consistent_augmented::<LS, _, _>(ode_problem, &mut augmented_eqn)?;
         }
         ret.set_initial_step_size(ode_problem, solver_order);
+        ret.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
         Ok(ret)
     }
 

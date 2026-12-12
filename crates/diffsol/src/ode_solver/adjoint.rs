@@ -713,14 +713,17 @@ where
             LaLinearSolver::set_linearisation(
                 &mut rhs_jac_aa.solver,
                 &MatrixLinearOp(&rhs_jac_aa.block),
-            );
+            )?;
         };
 
         // if there is a mass matrix, setup the solver for M_dd*^-1
         if let Some(mass_dd) = self.mass_dd.as_mut() {
             let mass = solver.mass().unwrap();
             mass_dd.block.gather(&mass, &mass_dd.src_indices);
-            LaLinearSolver::set_linearisation(&mut mass_dd.solver, &MatrixLinearOp(&mass_dd.block));
+            LaLinearSolver::set_linearisation(
+                &mut mass_dd.solver,
+                &MatrixLinearOp(&mass_dd.block),
+            )?;
         }
 
         // tmp_nout = all

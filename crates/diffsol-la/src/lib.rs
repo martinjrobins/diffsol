@@ -7,6 +7,18 @@
 //! [nalgebra](https://nalgebra.org), [faer](https://github.com/sarah-ek/faer-rs),
 //! suitesparse (KLU), and CUDA.
 
+// Test code calls `unsafe` functions with pointers that the test makes itself. A SAFETY comment
+// on each call adds no value there, so these lints apply only to the library code.
+// `unsafe_op_in_unsafe_fn` stays on in the tests.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block,
+        clippy::missing_safety_doc
+    )
+)]
+
 /// Context objects for managing device resources for vectors and matrices (e.g. device streams, threading pools, etc.).
 ///
 /// This module provides context types that encapsulate information about where data is stored and computed

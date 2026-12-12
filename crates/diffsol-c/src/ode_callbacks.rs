@@ -437,6 +437,8 @@ impl<T> OdeCallbacksDesc<T> {
     /// Must be called at most once per `user_data`, and only if nothing else owns it.
     pub(crate) unsafe fn free_user_data(&self) {
         if let Some(free) = self.free_user_data {
+            // SAFETY: the caller guarantees this is the only call and nothing else owns
+            // `user_data`, and the C caller gave `free` to free it
             unsafe { free(self.user_data) };
         }
     }
@@ -482,21 +484,23 @@ macro_rules! solve_for_matrix_type {
     ($t:ty, $callbacks:expr, $matrix_type:expr, $nbatch:expr) => {{
         let callbacks = $callbacks;
         let nbatch = $nbatch;
-        // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
         match $matrix_type {
             MatrixType::NalgebraDense => {
+                // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
                 let eqn = unsafe {
                     OdeCallbacks::<diffsol::NalgebraMat<$t>>::new(callbacks, batch_context(nbatch)?)
                 };
                 Box::new(GenericSolve::from_eqn(eqn?)?) as Box<dyn Solve>
             }
             MatrixType::FaerDense => {
+                // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
                 let eqn = unsafe {
                     OdeCallbacks::<diffsol::FaerMat<$t>>::new(callbacks, batch_context(nbatch)?)
                 };
                 Box::new(GenericSolve::from_eqn(eqn?)?)
             }
             MatrixType::FaerSparse => {
+                // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
                 let eqn = unsafe {
                     OdeCallbacks::<diffsol::FaerSparseMat<$t>>::new(
                         callbacks,
@@ -772,14 +776,16 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         } else {
             (nlanes, 1)
         };
-        // SAFETY: each layout shows the data of a vector that stays borrowed until the callback
-        // returns. The inputs are only read, and `y` is mutably borrowed, so nothing else reads
-        // or writes its data during the call
-        let views = inputs.map(|v| unsafe {
-            TensorView::from_layout(v.tensor_layout().batch_lanes(ninner, nouter))
+        let views = inputs.map(|v| {
+            // SAFETY: each layout shows the data of a vector that stays borrowed until the
+            // callback returns. The inputs are only read, so nothing writes their data during
+            // the call
+            unsafe { TensorView::from_layout(v.tensor_layout().batch_lanes(ninner, nouter)) }
         });
         let code = {
             let y_layout = y.tensor_layout_mut().batch_lanes(ninner, nouter);
+            // SAFETY: the layout shows the data of `y`, which is mutably borrowed until the
+            // callback returns, so nothing else reads or writes its data during the call
             let mut y_view = unsafe { TensorViewMut::from_layout(y_layout) };
             // the view goes out of scope before `y` is used again
             call(f, views.each_ref().map(|v| v as *const _), &mut y_view)
@@ -795,14 +801,15 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         }
     }
 
-    // SAFETY (for each `unsafe` call below): the views have the layouts in the module
+    // Each `unsafe` call below is safe because the views have the layouts in the module
     // documentation, and `user_data` is the pointer the caller gave with the callbacks.
 
     /// Evaluate `y = f(x, p, t)` for all the lanes.
     fn eval(&self, name: &'static str, f: OdeCallbackFn<M::T>, x: &M::V, t: M::T, y: &mut M::V) {
         let ud = self.callbacks.user_data;
-        self.eval_lanes(name, f, [x, &self.p], y, |f, [x, p], y| unsafe {
-            f(x, p, t, y, ud)
+        self.eval_lanes(name, f, [x, &self.p], y, |f, [x, p], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(x, p, t, y, ud) }
         });
     }
 
@@ -817,15 +824,19 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         y: &mut M::V,
     ) {
         let ud = self.callbacks.user_data;
-        self.eval_lanes(name, f, [x, &self.p, v], y, |f, [x, p, v], y| unsafe {
-            f(x, p, t, v, y, ud)
+        self.eval_lanes(name, f, [x, &self.p, v], y, |f, [x, p, v], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(x, p, t, v, y, ud) }
         });
     }
 
     /// Evaluate `y = f(p, t)` for all the lanes.
     fn eval_init(&self, name: &'static str, f: OdeCallbackInitFn<M::T>, t: M::T, y: &mut M::V) {
         let ud = self.callbacks.user_data;
-        self.eval_lanes(name, f, [&self.p], y, |f, [p], y| unsafe { f(p, t, y, ud) });
+        self.eval_lanes(name, f, [&self.p], y, |f, [p], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(p, t, y, ud) }
+        });
     }
 
     /// Evaluate `y = f(p, t, v)` for all the lanes.
@@ -838,8 +849,9 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         y: &mut M::V,
     ) {
         let ud = self.callbacks.user_data;
-        self.eval_lanes(name, f, [&self.p, v], y, |f, [p, v], y| unsafe {
-            f(p, t, v, y, ud)
+        self.eval_lanes(name, f, [&self.p, v], y, |f, [p, v], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(p, t, v, y, ud) }
         });
     }
 
@@ -854,8 +866,9 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         y: &mut M::V,
     ) {
         let ud = self.callbacks.user_data;
-        self.eval_lanes(name, f, [v, &self.p], y, |f, [v, p], y| unsafe {
-            f(v, p, t, beta, y, ud)
+        self.eval_lanes(name, f, [v, &self.p], y, |f, [v, p], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(v, p, t, beta, y, ud) }
         });
     }
 
@@ -1385,8 +1398,14 @@ pub unsafe fn for_each_batch<T: crate::scalar_type::Scalar, const N: usize>(
     y: *mut TensorViewMut<'_>,
     mut f: impl FnMut([&[T]; N], &mut [T], usize),
 ) {
-    // SAFETY: the caller gives the views of the callback, which are valid during the call
-    let (inputs, y) = unsafe { (inputs.map(|v| &*v), &mut *y) };
+    let inputs = inputs.map(|v| {
+        // SAFETY: the caller gives the input views of the callback, which are valid during the
+        // call
+        unsafe { &*v }
+    });
+    // SAFETY: the caller gives the output view of the callback, which is valid during the call,
+    // and the library does not use it while the callback runs
+    let y = unsafe { &mut *y };
     let dtype = T::scalar_type();
     assert!(
         y.shape().len() == 3 && y.dtype() == dtype,

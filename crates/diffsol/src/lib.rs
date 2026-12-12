@@ -4,6 +4,17 @@
 //! solve ODEs with optional mass matrices, where the user can provide the equations either as
 //! closures or via strings in a domain-specific language.
 
+// Test code calls `unsafe` functions with pointers that the test makes itself. A SAFETY comment
+// on each call adds no value there, so these lints apply only to the library code.
+// `unsafe_op_in_unsafe_fn` stays on in the tests.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block,
+        clippy::missing_safety_doc
+    )
+)]
 #![cfg_attr(feature = "autodiff", feature(autodiff))]
 //!
 //! ## Solving ODEs

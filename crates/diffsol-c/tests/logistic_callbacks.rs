@@ -1,3 +1,10 @@
+// Test code: see the reason in `src/lib.rs`. `unsafe_op_in_unsafe_fn` stays on.
+#![allow(
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::missing_safety_doc
+)]
+
 //! The logistic model `dy/dt = r y (1 - y)`, `y(0) = 0.1`, `out = y`, defined with C callbacks
 //! (see `diffsol_c::ode_callbacks`) rather than DiffSL, solved through the runtime API.
 

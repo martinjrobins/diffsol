@@ -26,6 +26,8 @@ pub enum LinearSolverError {
     LuNotInitialized,
     #[error("LU solve failed")]
     LuSolveFailed,
+    #[error("LU factorisation failed: {0}")]
+    LuFactorisationFailed(String),
     #[error("Linear solver not setup")]
     LinearSolverNotSetup,
     #[error("Linear solver matrix not square")]

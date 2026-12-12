@@ -97,3 +97,6 @@ harness = false
 
 [package.metadata.docs.rs]
 features = ["diffsl-cranelift", "diffsl-external-dynamic"]
+
+[lints]
+workspace = true

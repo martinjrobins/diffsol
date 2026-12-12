@@ -19,6 +19,7 @@ These are the main fields of `OdeSolverOptions`. The API documentation describes
 | --- | --- | --- |
 | `max_number_timesteps` | 5000 | The maximum number of steps. All the `solve*` calls with the same solver share this limit. |
 | `min_timestep` | machine epsilon | The minimum step size. |
+| `max_timestep` | Infinity | The maximum adaptive step size. Fixed steps and stop-time adjustments are exempt. |
 | `max_error_test_failures` | 40 | The maximum number of rejected attempts in one step. |
 | `max_nonlinear_solver_failures` | 10 | The maximum number of Newton failures in one step (implicit solvers only). |
 | `max_nonlinear_solver_iterations` | 10 | The maximum number of Newton iterations in one nonlinear solve (implicit solvers only). |

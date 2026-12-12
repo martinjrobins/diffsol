@@ -70,12 +70,11 @@ pub(crate) fn with_blas<R>(
             let mut handle = MaybeUninit::uninit();
             // SAFETY: `handle` is a valid out-pointer, and the caller has made the context
             // current.
-            let handle = unsafe {
-                cublas::cublasCreate_v2(handle.as_mut_ptr())
-                    .result()
-                    .expect("Failed to create cuBLAS handle");
-                handle.assume_init()
-            };
+            unsafe { cublas::cublasCreate_v2(handle.as_mut_ptr()) }
+                .result()
+                .expect("Failed to create cuBLAS handle");
+            // SAFETY: `cublasCreate_v2` succeeded, so it wrote the handle.
+            let handle = unsafe { handle.assume_init() };
             BlasHandle {
                 handle,
                 stream: None,
@@ -120,24 +119,28 @@ unsafe fn gemv_strided_batched<T: ScalarCuda>(
     // cuBLAS has one entry point per scalar type
     macro_rules! gemv {
         ($f:ident, $t:ty) => {
-            cublas::$f(
-                handle,
-                cublas::cublasOperation_t::CUBLAS_OP_N,
-                nrows as c_int,
-                ncols as c_int,
-                &alpha as *const T as *const $t,
-                a as *const $t,
-                nrows as c_int,
-                stride_a,
-                x as *const $t,
-                1,
-                stride_x,
-                &beta as *const T as *const $t,
-                y as *mut $t,
-                1,
-                stride_y,
-                count as c_int,
-            )
+            // SAFETY: the caller guarantees the device pointers and their sizes. `alpha` and
+            // `beta` are host values that live during the call, and `T` is `$t`.
+            unsafe {
+                cublas::$f(
+                    handle,
+                    cublas::cublasOperation_t::CUBLAS_OP_N,
+                    nrows as c_int,
+                    ncols as c_int,
+                    &alpha as *const T as *const $t,
+                    a as *const $t,
+                    nrows as c_int,
+                    stride_a,
+                    x as *const $t,
+                    1,
+                    stride_x,
+                    &beta as *const T as *const $t,
+                    y as *mut $t,
+                    1,
+                    stride_y,
+                    count as c_int,
+                )
+            }
         };
     }
     match T::as_enum() {
@@ -172,26 +175,30 @@ unsafe fn gemm_strided_batched<T: ScalarCuda>(
 ) {
     macro_rules! gemm {
         ($f:ident, $t:ty) => {
-            cublas::$f(
-                handle,
-                cublas::cublasOperation_t::CUBLAS_OP_N,
-                cublas::cublasOperation_t::CUBLAS_OP_N,
-                nrows as c_int,
-                k as c_int,
-                ncols as c_int,
-                &alpha as *const T as *const $t,
-                a as *const $t,
-                nrows as c_int,
-                stride_a,
-                x as *const $t,
-                ncols as c_int,
-                stride_x,
-                &beta as *const T as *const $t,
-                y as *mut $t,
-                nrows as c_int,
-                stride_y,
-                count as c_int,
-            )
+            // SAFETY: the caller guarantees the device pointers and their sizes. `alpha` and
+            // `beta` are host values that live during the call, and `T` is `$t`.
+            unsafe {
+                cublas::$f(
+                    handle,
+                    cublas::cublasOperation_t::CUBLAS_OP_N,
+                    cublas::cublasOperation_t::CUBLAS_OP_N,
+                    nrows as c_int,
+                    k as c_int,
+                    ncols as c_int,
+                    &alpha as *const T as *const $t,
+                    a as *const $t,
+                    nrows as c_int,
+                    stride_a,
+                    x as *const $t,
+                    ncols as c_int,
+                    stride_x,
+                    &beta as *const T as *const $t,
+                    y as *mut $t,
+                    nrows as c_int,
+                    stride_y,
+                    count as c_int,
+                )
+            }
         };
     }
     match T::as_enum() {
@@ -317,37 +324,47 @@ impl GemvPlan {
                     // that one reads
                     let a_off = broadcast_batch(j, nbatch, y_nbatch) * batch_len;
                     let x_off = broadcast_batch(j, x_nbatch, y_nbatch) * ncols;
-                    gemv_strided_batched(
-                        handle,
-                        nrows,
-                        ncols,
-                        alpha,
-                        beta,
-                        a + a_off as u64 * elem,
-                        stride_a,
-                        x + x_off as u64 * elem,
-                        stride_x,
-                        y + (j * nrows) as u64 * elem,
-                        (k * nrows) as i64,
-                        count,
-                    );
+                    // SAFETY: the caller guarantees the pointers and sizes. Sub-batch `j` starts
+                    // at the lane it reads, and its strides stay in the `nbatch`, `x_nbatch` and
+                    // `y_nbatch` lanes of the operands.
+                    unsafe {
+                        gemv_strided_batched(
+                            handle,
+                            nrows,
+                            ncols,
+                            alpha,
+                            beta,
+                            a + a_off as u64 * elem,
+                            stride_a,
+                            x + x_off as u64 * elem,
+                            stride_x,
+                            y + (j * nrows) as u64 * elem,
+                            (k * nrows) as i64,
+                            count,
+                        )
+                    };
                 }
             }
-            GemvPlan::Gemm { k } => gemm_strided_batched(
-                handle,
-                nrows,
-                k,
-                ncols,
-                alpha,
-                beta,
-                a,
-                batch_len as i64,
-                x,
-                (k * ncols) as i64,
-                y,
-                (k * nrows) as i64,
-                nbatch,
-            ),
+            // SAFETY: the caller guarantees the pointers and sizes. This plan has
+            // `x_nbatch == y_nbatch == nbatch * k`, so each of the `nbatch` products reads `k`
+            // lanes of `x` and writes `k` lanes of `y`, all in bounds.
+            GemvPlan::Gemm { k } => unsafe {
+                gemm_strided_batched(
+                    handle,
+                    nrows,
+                    k,
+                    ncols,
+                    alpha,
+                    beta,
+                    a,
+                    batch_len as i64,
+                    x,
+                    (k * ncols) as i64,
+                    y,
+                    (k * nrows) as i64,
+                    nbatch,
+                )
+            },
         }
     }
 }
@@ -430,8 +447,16 @@ pub(crate) unsafe fn getrf_buffer_size<T: ScalarCuda>(
     lwork: &mut c_int,
 ) -> cusolverStatus_t {
     match T::as_enum() {
-        CudaType::F32 => cusolver::cusolverDnSgetrf_bufferSize(handle, m, n, a as _, lda, lwork),
-        CudaType::F64 => cusolver::cusolverDnDgetrf_bufferSize(handle, m, n, a as _, lda, lwork),
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F32 => unsafe {
+            cusolver::cusolverDnSgetrf_bufferSize(handle, m, n, a as _, lda, lwork)
+        },
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F64 => unsafe {
+            cusolver::cusolverDnDgetrf_bufferSize(handle, m, n, a as _, lda, lwork)
+        },
     }
 }
 
@@ -449,8 +474,16 @@ pub(crate) unsafe fn getrf<T: ScalarCuda>(
     info: *mut c_int,
 ) -> cusolverStatus_t {
     match T::as_enum() {
-        CudaType::F32 => cusolver::cusolverDnSgetrf(handle, m, n, a as _, lda, ws as _, piv, info),
-        CudaType::F64 => cusolver::cusolverDnDgetrf(handle, m, n, a as _, lda, ws as _, piv, info),
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F32 => unsafe {
+            cusolver::cusolverDnSgetrf(handle, m, n, a as _, lda, ws as _, piv, info)
+        },
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F64 => unsafe {
+            cusolver::cusolverDnDgetrf(handle, m, n, a as _, lda, ws as _, piv, info)
+        },
     }
 }
 
@@ -475,12 +508,16 @@ pub(crate) unsafe fn getrs<T: ScalarCuda>(
         cublasOperation_t::CUBLAS_OP_N
     };
     match T::as_enum() {
-        CudaType::F32 => {
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F32 => unsafe {
             cusolver::cusolverDnSgetrs(handle, op, n, nrhs, a as _, lda, piv, b as _, ldb, info)
-        }
-        CudaType::F64 => {
+        },
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F64 => unsafe {
             cusolver::cusolverDnDgetrs(handle, op, n, nrhs, a as _, lda, piv, b as _, ldb, info)
-        }
+        },
     }
 }
 
@@ -496,12 +533,16 @@ pub(crate) unsafe fn getrf_batched<T: ScalarCuda>(
     nbatch: c_int,
 ) -> cublas::cublasStatus_t {
     match T::as_enum() {
-        CudaType::F32 => {
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F32 => unsafe {
             cublas::cublasSgetrfBatched(handle, n, a_ptrs as _, lda, piv, info, nbatch)
-        }
-        CudaType::F64 => {
+        },
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F64 => unsafe {
             cublas::cublasDgetrfBatched(handle, n, a_ptrs as _, lda, piv, info, nbatch)
-        }
+        },
     }
 }
 
@@ -527,32 +568,40 @@ pub(crate) unsafe fn getrs_batched<T: ScalarCuda>(
         cublas::cublasOperation_t::CUBLAS_OP_N
     };
     match T::as_enum() {
-        CudaType::F32 => cublas::cublasSgetrsBatched(
-            handle,
-            op,
-            n,
-            nrhs,
-            a_ptrs as _,
-            lda,
-            piv,
-            x_ptrs as _,
-            ldb,
-            info,
-            nbatch,
-        ),
-        CudaType::F64 => cublas::cublasDgetrsBatched(
-            handle,
-            op,
-            n,
-            nrhs,
-            a_ptrs as _,
-            lda,
-            piv,
-            x_ptrs as _,
-            ldb,
-            info,
-            nbatch,
-        ),
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F32 => unsafe {
+            cublas::cublasSgetrsBatched(
+                handle,
+                op,
+                n,
+                nrhs,
+                a_ptrs as _,
+                lda,
+                piv,
+                x_ptrs as _,
+                ldb,
+                info,
+                nbatch,
+            )
+        },
+        // SAFETY: the caller keeps the contract of the wrapped call, and `T` is the scalar
+        // type of the entry point
+        CudaType::F64 => unsafe {
+            cublas::cublasDgetrsBatched(
+                handle,
+                op,
+                n,
+                nrhs,
+                a_ptrs as _,
+                lda,
+                piv,
+                x_ptrs as _,
+                ldb,
+                info,
+                nbatch,
+            )
+        },
     }
 }
 
