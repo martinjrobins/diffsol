@@ -774,9 +774,8 @@ where
         let h = augmented_eqn.last_h();
         let t = augmented_eqn.last_t();
         let mut state = BdfState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        if let Some(h) = h {
-            *state.as_mut().h = -h;
-        }
+        // no forward step -> use the negative of the problem's initial step size
+        *state.as_mut().h = -h.unwrap_or(self.h0);
         // with no mass matrix the new state is already consistent
         if self.eqn.mass().is_some() {
             state.as_mut().set_consistent::<LS, _>(self)?;
@@ -1037,9 +1036,8 @@ where
         let t = augmented_eqn.last_t();
         let h = augmented_eqn.last_h();
         let mut state = RkState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        if let Some(h) = h {
-            *state.as_mut().h = -h;
-        }
+        // no forward step -> use the negative of the problem's initial step size
+        *state.as_mut().h = -h.unwrap_or(self.h0);
         // with no mass matrix the new state is already consistent
         if self.eqn.mass().is_some() {
             state.as_mut().set_consistent::<LS, _>(self)?;
@@ -1198,9 +1196,8 @@ where
         let t = augmented_eqn.last_t();
         let h = augmented_eqn.last_h();
         let mut state = RkState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        if let Some(h) = h {
-            *state.as_mut().h = -h;
-        }
+        // no forward step -> use the negative of the problem's initial step size
+        *state.as_mut().h = -h.unwrap_or(self.h0);
 
         let h = state.h;
         let atol = &self.atol;
