@@ -1,8 +1,8 @@
 use crate::{
     op::{constant_op::ConstantOpSensAdjoint, linear_op::LinearOpTranspose, ParameterisedOp},
     ConstantOp, ConstantOpSens, LinearOp, Matrix, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpTimePartial, Op,
-    Scalar, StochOp, UnitCallable, Vector, VectorViewMut,
+    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, Op, Scalar, StochOp,
+    UnitCallable, Vector, VectorViewMut,
 };
 use num_traits::{One, Signed, Zero};
 use serde::Serialize;
@@ -82,7 +82,7 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
     /// equations, `w = (d/dy rhs) dy + d/dt rhs`, with the augmented state `s` held constant.
     /// The augmented rhs at `(s, t)` is also stored in `r`.
     ///
-    /// [NonLinearOpTimePartial::time_derive_inplace] on [OdeEquations::rhs] is not sufficient
+    /// [NonLinearOp::time_partial_inplace] on [OdeEquations::rhs] is not sufficient
     /// for all implementations: the sensitivity rhs holds `y` constant (it is set by
     /// [Self::update_rhs_out_state]), but the adjoint rhs interpolates `y` at each `t`. The
     /// default implementation moves `y` along `dy` and `t` together, which is correct for both.
@@ -439,11 +439,9 @@ pub trait OdeEquationsImplicitSens:
              + NonLinearOpJacobian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Init: ConstantOpSens<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Reset: NonLinearOpJacobian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-               + NonLinearOpSens<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-               + NonLinearOpTimePartial<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+               + NonLinearOpSens<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Root: NonLinearOpJacobian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-              + NonLinearOpSens<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-              + NonLinearOpTimePartial<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+              + NonLinearOpSens<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
 >
 {
 }
@@ -455,11 +453,9 @@ impl<T> OdeEquationsImplicitSens for T where
                  + NonLinearOpJacobian<M = T::M, V = T::V, T = T::T, C = T::C>,
         Init: ConstantOpSens<M = T::M, V = T::V, T = T::T, C = T::C>,
         Reset: NonLinearOpJacobian<M = T::M, V = T::V, T = T::T, C = T::C>
-                   + NonLinearOpSens<M = T::M, V = T::V, T = T::T, C = T::C>
-                   + NonLinearOpTimePartial<M = T::M, V = T::V, T = T::T, C = T::C>,
+                   + NonLinearOpSens<M = T::M, V = T::V, T = T::T, C = T::C>,
         Root: NonLinearOpJacobian<M = T::M, V = T::V, T = T::T, C = T::C>
-                  + NonLinearOpSens<M = T::M, V = T::V, T = T::T, C = T::C>
-                  + NonLinearOpTimePartial<M = T::M, V = T::V, T = T::T, C = T::C>,
+                  + NonLinearOpSens<M = T::M, V = T::V, T = T::T, C = T::C>,
     >
 {
 }
@@ -473,12 +469,10 @@ pub trait OdeEquationsImplicitAdjoint:
              + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Root: NonLinearOpJacobian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
               + NonLinearOpAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-              + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-              + NonLinearOpTimePartial<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+              + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Reset: NonLinearOpJacobian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
                + NonLinearOpAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-               + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-               + NonLinearOpTimePartial<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+               + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Mass: LinearOpTranspose<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
 >
 {
@@ -493,12 +487,10 @@ impl<T> OdeEquationsImplicitAdjoint for T where
                  + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         Root: NonLinearOpJacobian<M = T::M, V = T::V, T = T::T, C = T::C>
                   + NonLinearOpAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
-                  + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
-                  + NonLinearOpTimePartial<M = T::M, V = T::V, T = T::T, C = T::C>,
+                  + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         Reset: NonLinearOpJacobian<M = T::M, V = T::V, T = T::T, C = T::C>
                    + NonLinearOpAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
-                   + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
-                   + NonLinearOpTimePartial<M = T::M, V = T::V, T = T::T, C = T::C>,
+                   + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         Mass: LinearOpTranspose<M = T::M, V = T::V, T = T::T, C = T::C>,
     >
 {
@@ -513,8 +505,7 @@ pub trait OdeEquationsAdjoint:
              + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Root: NonLinearOpJacobian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
               + NonLinearOpAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-              + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
-              + NonLinearOpTimePartial<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+              + NonLinearOpSensAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Mass: LinearOpTranspose<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
 >
 {
@@ -529,8 +520,7 @@ impl<T> OdeEquationsAdjoint for T where
                  + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         Root: NonLinearOpJacobian<M = T::M, V = T::V, T = T::T, C = T::C>
                   + NonLinearOpAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
-                  + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
-                  + NonLinearOpTimePartial<M = T::M, V = T::V, T = T::T, C = T::C>,
+                  + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         Mass: LinearOpTranspose<M = T::M, V = T::V, T = T::T, C = T::C>,
     >
 {

@@ -9,10 +9,9 @@ use crate::{
     nonlinear_solver::{convergence::Convergence, NonLinearSolver},
     ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquationsImplicit, ConstantOp,
     Context, InitOp, LinearOp, LinearSolver, Matrix, NewtonNonlinearSolver, NonLinearOp,
-    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint,
-    NonLinearOpTimePartial, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations,
-    Vector, VectorIndex, VectorView,
+    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, OdeEquations,
+    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
+    OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations, Vector, VectorIndex, VectorView,
 };
 use crate::{linear_solver::solve_with_matrix, non_linear_solver_error, NoLineSearch};
 
@@ -300,7 +299,7 @@ impl<V: Vector> StateRefMut<'_, V> {
                 if ode_problem.ic_options.set_alg_dv {
                     let jac = eqn.rhs().jacobian(self.y, t);
                     let mut neg_g_t = V::zeros(self.y.len(), self.y.context().clone());
-                    eqn.rhs().time_derive_inplace(self.y, t, &mut neg_g_t);
+                    eqn.rhs().time_partial_inplace(self.y, t, &mut neg_g_t);
                     neg_g_t *= scale(-V::T::one());
                     eqn.rhs().call_inplace(self.y, t, self.dy);
                     solve_consistent_derivative::<LS, _>(
@@ -605,8 +604,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         let f_minus = self.dy.clone();
         let s_before = self.s.clone();
         let nparams = rhs.nparams();
-        let reset_t = reset_op.time_derive(&y_before, t);
-        let root_t = root_op.time_derive(&y_before, t);
+        let reset_t = reset_op.time_partial(&y_before, t);
+        let root_t = root_op.time_partial(&y_before, t);
 
         reset_state(self)?;
 
@@ -744,8 +743,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         let nstates = y_minus.len();
         let nparams = eqn.rhs().nparams();
 
-        let reset_t = reset_op.time_derive(y_minus, t_event);
-        let root_t = root_op.time_derive(y_minus, t_event);
+        let reset_t = reset_op.time_partial(y_minus, t_event);
+        let root_t = root_op.time_partial(y_minus, t_event);
 
         let mut correction_dir = V::zeros(nstates, ctx.clone());
         reset_op.jac_mul_inplace(y_minus, t_event, f_minus, &mut correction_dir);
@@ -844,8 +843,7 @@ impl<V: Vector> StateRefMut<'_, V> {
             C = V::C,
             Root: NonLinearOpJacobian<T = V::T, V = V, M = Eqn::M, C = V::C>
                       + NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>
-                      + NonLinearOpSensAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>
-                      + NonLinearOpTimePartial<T = V::T, V = V, M = Eqn::M, C = V::C>,
+                      + NonLinearOpSensAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
             Out: NonLinearOp<T = V::T, V = V, M = Eqn::M, C = V::C>,
         >,
         State: OdeSolverState<V>,
@@ -890,7 +888,7 @@ impl<V: Vector> StateRefMut<'_, V> {
             Some(out_op) => out_op.call(forward.y, forward.t),
             None => forward.y.clone(),
         };
-        let root_t = root_op.time_derive(forward.y, forward.t);
+        let root_t = root_op.time_partial(forward.y, forward.t);
         let mut root_flow = V::zeros(nroots, ctx.clone());
         root_op.jac_mul_inplace(forward.y, forward.t, forward.dy, &mut root_flow);
         check_root_flow(
@@ -1344,9 +1342,8 @@ mod test {
             },
         },
         op::closure_with_sens::ClosureWithSens,
-        BdfState, Context, LinearSolver, Matrix, NalgebraLU, NonLinearOp, NonLinearOpTimePartial,
-        OdeBuilder, OdeEquations, OdeSolverState, ParameterisedOp, Vector, VectorView,
-        VectorViewMut,
+        BdfState, Context, LinearSolver, Matrix, NalgebraLU, NonLinearOp, OdeBuilder, OdeEquations,
+        OdeSolverState, ParameterisedOp, Vector, VectorView, VectorViewMut,
     };
     use num_traits::FromPrimitive;
 
@@ -2143,7 +2140,7 @@ mod test {
     }
 
     #[test]
-    fn parameterised_op_time_derive_uses_finite_difference() {
+    fn parameterised_op_time_partial_uses_finite_difference() {
         let p = TestVec::from_vec(vec![1.0, -2.0], crate::NalgebraContext::default());
         let x = TestVec::from_vec(vec![2.0], crate::NalgebraContext::default());
         let t = 3.0;
@@ -2174,8 +2171,8 @@ mod test {
         );
         let root = ParameterisedOp::new(&root, &p);
 
-        let reset_dt = reset.time_derive(&x, t);
-        let root_dt = root.time_derive(&x, t);
+        let reset_dt = reset.time_partial(&x, t);
+        let root_dt = root.time_partial(&x, t);
 
         assert_scalar_close_tol(reset_dt[0], 0.8, 1e-8);
         assert_scalar_close_tol(root_dt[0], -0.2, 1e-8);

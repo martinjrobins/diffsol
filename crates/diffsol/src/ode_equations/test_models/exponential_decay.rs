@@ -2,7 +2,7 @@ use crate::{
     ode_solver::problem::OdeSolverSolution,
     scalar::{scale, Scalar},
     ConstantOp, Context, Matrix, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-    NonLinearOpSensAdjoint, NonLinearOpTimePartial, OdeBuilder, OdeEquations, OdeEquationsImplicit,
+    NonLinearOpSensAdjoint, OdeBuilder, OdeEquations, OdeEquationsImplicit,
     OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, Vector,
 };
 use num_traits::{FromPrimitive, One, Zero};
@@ -618,12 +618,10 @@ pub fn exponential_decay_with_single_reset_root_problem_adjoint<M: Matrix + 'sta
             C = M::C,
             Reset: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
                        + NonLinearOpAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                       + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
             Root: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
                       + NonLinearOpAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                      + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
         >,
     >,
     OdeSolverSolution<M::V>,
@@ -1004,11 +1002,9 @@ pub fn exponential_decay_with_reset_problem_sens<M: Matrix + 'static>() -> (
             T = M::T,
             C = M::C,
             Reset: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
             Root: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
         >,
     >,
     OdeSolverSolution<M::V>,
@@ -1477,11 +1473,9 @@ pub fn exponential_decay_with_constant_reset_problem_sens<M: Matrix + 'static>()
             T = M::T,
             C = M::C,
             Reset: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
             Root: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
         >,
     >,
     OdeSolverSolution<M::V>,
@@ -1535,11 +1529,9 @@ pub fn exponential_decay_problem_batched_sens_with_reset<M: Matrix + 'static>(
             T = M::T,
             C = M::C,
             Reset: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
             Root: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
         >,
     >,
     OdeSolverSolution<M::V>,
@@ -1639,12 +1631,10 @@ pub fn exponential_decay_problem_batched_adjoint_with_reset<M: Matrix + 'static>
             C = M::C,
             Reset: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
                        + NonLinearOpAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                       + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
             Root: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
                       + NonLinearOpAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                      + NonLinearOpSensAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
         >,
     >,
     OdeSolverSolution<M::V>,
