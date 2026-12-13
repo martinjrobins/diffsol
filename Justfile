@@ -172,10 +172,6 @@ cuda-compare-bench *ARGS:
 # `miri-full` runs all the tests with all their combinations: this takes many hours.
 # Extra ARGS go to the test binaries, for example a test name filter.
 #
-# Miri cannot run foreign or JIT code, so diffsol-c uses `external-dynamic` with no diffsl
-# backend. Use `cargo +nightly miri nextest run` (with cargo-nextest installed) in place of
-# `cargo +nightly miri test` to run the tests in parallel processes.
-#
 # As in CI, Miri uses Tree Borrows and strict provenance, unless MIRIFLAGS is set.
 # As in CI, the faer sparse LU tests are skipped: dyn-stack 0.13.2 has UB under Tree Borrows
 # (TODO: remove the skip when dyn-stack has a fix).

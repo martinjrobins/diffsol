@@ -9,6 +9,10 @@
 # - tests: the (reduced) test suite of the crate.
 # - threads: the tests that use tensors from more than one thread, run with `-Zmiri-many-seeds`
 #   If it fails, Miri prints the seed: run again locally with `-Zmiri-seed=<seed>`.
+#
+# nextest gets its package metadata from `--cargo-metadata`. If not, nextest runs
+# `cargo metadata --all-features`, which fails: with all the features, diffsl depends on
+# the same inkwell version with different names.
 name: Miri
 
 on:
@@ -64,6 +68,9 @@ jobs:
       # nextest runs each test in its own process: the tests run in parallel, and UB in one
       # test does not stop the other tests
       - name: Run tests under Miri
-        run: >-
-          cargo miri nextest run -p ${{ matrix.crate }} ${{ matrix.features }}
-          --no-fail-fast ${{ matrix.filter }}
+        run: |
+          cargo metadata --format-version=1 --filter-platform x86_64-unknown-linux-gnu \
+            > "$RUNNER_TEMP/cargo-metadata.json"
+          cargo miri nextest run -p ${{ matrix.crate }} ${{ matrix.features }} \
+            --cargo-metadata "$RUNNER_TEMP/cargo-metadata.json" \
+            --no-fail-fast ${{ matrix.filter }}
