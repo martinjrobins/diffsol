@@ -1,5 +1,5 @@
 # Stage 1: Build
-FROM rust:1.89-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 
 WORKDIR /usr/src/diffsol
 
@@ -36,11 +36,10 @@ COPY crates/diffsol-la/ crates/diffsol-la/
 COPY crates/diffsol-nl/ crates/diffsol-nl/
 COPY crates/diffsol/ crates/diffsol/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --bench ode_solvers_ci --release && \
-    for p in target/release/ode_solvers_ci target/release/deps/ode_solvers_ci-*; do \
-      [ -f "$p" ] && [ -x "$p" ] && cp "$p" /usr/local/bin/ode_solvers_ci && break; \
-    done && \
-    chmod +x /usr/local/bin/ode_solvers_ci
+    exe=$(cargo build --bench ode_solvers_ci --release --message-format=json \
+      | grep -o '"executable":"[^"]*ode_solvers_ci[^"]*"' | cut -d'"' -f4) && \
+    test -x "$exe" && \
+    cp "$exe" /usr/local/bin/ode_solvers_ci
 
 # Stage 2: Runtime (~74 MB base)
 FROM debian:bookworm-slim
