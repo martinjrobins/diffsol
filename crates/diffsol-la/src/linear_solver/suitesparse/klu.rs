@@ -302,7 +302,7 @@ mod tests {
         crate::linear_solver::tests::test_singular_lu_solve::<
             FaerSparseMat<f64>,
             KLU<FaerSparseMat<f64>>,
-        >();
+        >(Default::default());
     }
 
     #[test]

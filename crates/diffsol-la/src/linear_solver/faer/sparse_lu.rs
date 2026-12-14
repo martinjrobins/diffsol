@@ -229,11 +229,4 @@ mod tests {
             100.0,
         );
     }
-
-    #[test]
-    fn test_singular_sparse_lu() {
-        use crate::linear_solver::tests::test_singular_lu_solve;
-        test_singular_lu_solve::<FaerSparseMat<f64>, FaerSparseLU<f64>>();
-        test_singular_lu_solve::<FaerSparseMat<f32>, FaerSparseLU<f32>>();
-    }
 }

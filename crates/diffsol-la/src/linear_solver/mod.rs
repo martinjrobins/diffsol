@@ -105,6 +105,14 @@ macro_rules! generate_lu_tests {
                 $crate::linear_solver::tests::test_transpose_lu_solve::<$M, $LS>($ctx2);
             }
             #[test]
+            fn [<test_singular_lu_ $suffix>]() {
+                $crate::linear_solver::tests::test_singular_lu_solve::<$M, $LS>(Default::default());
+            }
+            #[test]
+            fn [<test_singular_batched_lu_ $suffix>]() {
+                $crate::linear_solver::tests::test_singular_lu_solve::<$M, $LS>($ctx2);
+            }
+            #[test]
             #[should_panic(expected = "incompatible nbatch")]
             fn [<test_narrow_state_lu_ $suffix>]() {
                 $crate::linear_solver::tests::test_narrow_state_lu_solve::<$M, $LS>($ctx2);
@@ -136,7 +144,6 @@ pub(crate) mod tests {
     }
 
     /// Create an `nstates`-square diagonal operator `A = diag(value, ..., value)`.
-    #[cfg_attr(not(feature = "cuda-oxide"), allow(dead_code))]
     pub fn diagonal_op_n<M: Matrix>(nstates: IndexType, value: f64, ctx: M::C) -> DiagonalOp<M> {
         use num_traits::FromPrimitive;
         let v = M::T::from_f64(value).unwrap();
@@ -239,37 +246,36 @@ pub(crate) mod tests {
         b.assert_eq_eps(&expected, 100.0);
     }
 
-    /// A structurally singular matrix `[[1, 0], [1, 0]]` (column 1 holds no entries): the
-    /// factorisation and the solves return an error and do not panic. Then the same solver
-    /// recovers after a non-singular problem is set.
-    pub fn test_singular_lu_solve<M: Matrix, LS: LinearSolver<M>>() {
+    /// A structurally singular `n = 20` identity with no `(n-1, n-1)` entry: the factorisation
+    /// and the solves return an error and do not panic. Then the same solver recovers after a
+    /// non-singular problem is set. `n` is above `BATCHED_SMALL_N` so that cuda covers both its
+    /// per-lane (nbatch 1) and batched (nbatch > 1) factorisations.
+    pub fn test_singular_lu_solve<M: Matrix, LS: LinearSolver<M>>(ctx: M::C) {
         use num_traits::FromPrimitive;
         let f = |x: f64| M::T::from_f64(x).unwrap();
+        let n = 20;
         let matrix = M::try_from_triplets(
-            2,
-            2,
-            vec![(0, 0), (1, 0)],
-            vec![f(1.0), f(1.0)],
-            Default::default(),
+            n,
+            n,
+            (0..n - 1).map(|i| (i, i)).collect(),
+            vec![f(1.0); (n - 1) * ctx.nbatch()],
+            ctx.clone(),
         )
         .unwrap();
         let op = DiagonalOp { matrix };
         let mut s = LS::default();
         s.set_sparsity(&op);
         assert!(s.set_linearisation(&op).is_err());
-        let b = M::V::from_vec(vec![f(1.0), f(1.0)], Default::default());
+        let b = M::V::from_element(n, f(1.0), ctx.clone());
         assert!(s.solve(&b).is_err());
         let mut bt = b.clone();
         assert!(s.solve_transpose_in_place(&mut bt).is_err());
 
-        let op = diagonal_op::<M>(2.0);
+        let op = diagonal_op_n::<M>(n, 2.0, ctx.clone());
         s.set_sparsity(&op);
         s.set_linearisation(&op).unwrap();
         let x = s.solve(&b).unwrap();
-        x.assert_eq_eps(
-            &M::V::from_vec(vec![f(0.5), f(0.5)], Default::default()),
-            100.0,
-        );
+        x.assert_eq_eps(&M::V::from_element(n, f(0.5), ctx), 100.0);
     }
 
     /// More factorizations than right-hand side batches would leave factorizations unused, so

@@ -21,6 +21,7 @@ struct BatchLu<T: NalgebraScalar> {
     /// Row-swap history per batch (replaces nalgebra's `PermutationSequence`), reused across
     /// `factor` calls.
     piv: Vec<Vec<(usize, usize)>>,
+    factored: bool,
 }
 
 impl<T: NalgebraScalar> BatchLu<T> {
@@ -29,6 +30,7 @@ impl<T: NalgebraScalar> BatchLu<T> {
         Self {
             a,
             piv: vec![Vec::new(); nbatch],
+            factored: false,
         }
     }
 
@@ -42,8 +44,9 @@ impl<T: NalgebraScalar> BatchLu<T> {
 
     /// Factorize `self.a` in place, one square batch block at a time. Body copied from
     /// `nalgebra::linalg::LU::new`, run against a mutable view of each block instead of an
-    /// owned matrix.
-    fn factor(&mut self) {
+    /// owned matrix. Returns an error on a zero pivot.
+    fn factor(&mut self) -> Result<(), LaError> {
+        self.factored = false;
         let ncols = self.logical_ncols();
         for batch in 0..self.nbatch() {
             let piv = &mut self.piv[batch];
@@ -53,7 +56,10 @@ impl<T: NalgebraScalar> BatchLu<T> {
                 let p = block.view_range(i.., i).icamax() + i;
                 let diag = block[(p, i)];
                 if diag.is_zero() {
-                    continue;
+                    return Err(linear_solver_error!(
+                        LuFactorisationFailed,
+                        format!("batch {batch}: zero pivot at U[{i}, {i}]")
+                    ));
                 }
                 if p != i {
                     piv.push((i, p));
@@ -64,6 +70,8 @@ impl<T: NalgebraScalar> BatchLu<T> {
                 }
             }
         }
+        self.factored = true;
+        Ok(())
     }
 
     /// Solve `block(batch) * x = b` in place, `b` holding the input and receiving the
@@ -107,6 +115,9 @@ impl<T: NalgebraScalar> BatchLu<T> {
     }
 
     fn solve(&self, state: &mut NalgebraVec<T>, transpose: bool) -> Result<(), LaError> {
+        if !self.factored {
+            return Err(linear_solver_error!(LuNotInitialized));
+        }
         state
             .context
             .assert_broadcastable_into(self.nbatch(), "lu_solve");
@@ -166,8 +177,7 @@ impl<T: NalgebraScalar> LinearSolver<NalgebraMat<T>> for ReusableLU<T> {
     ) -> Result<(), LaError> {
         let lu = self.lu.as_mut().expect("Matrix not set");
         op.matrix_inplace(&mut lu.a);
-        lu.factor();
-        Ok(())
+        lu.factor()
     }
 
     fn set_sparsity<
@@ -233,7 +243,7 @@ mod tests {
             let b = nalgebra::DMatrix::<f64>::from_fn(n, 1, |i, _| (i + 1) as f64);
 
             let mut lu = BatchLu::new(nm.clone());
-            lu.factor();
+            lu.factor().unwrap();
             let mut got = b.clone();
             assert!(lu.solve_block(0, &mut got));
 
@@ -256,7 +266,7 @@ mod tests {
             // `matrix_inplace` before each `factor()` call (factoring an already-factored
             // matrix again is not a supported operation).
             lu.a = make_mat(n, &data);
-            lu.factor();
+            lu.factor().unwrap();
             let mut got2 = b.clone();
             assert!(lu.solve_block(0, &mut got2));
             for i in 0..n {
@@ -266,11 +276,9 @@ mod tests {
     }
 
     #[test]
-    fn singular_matrix_fails_like_nalgebra_lu() {
+    fn singular_matrix_factor_fails() {
         let nm = make_mat(2, &[1.0, 2.0, 2.0, 4.0]);
         let mut lu = BatchLu::new(nm);
-        lu.factor();
-        let mut b = nalgebra::DMatrix::<f64>::from_row_slice(2, 1, &[1.0, 2.0]);
-        assert!(!lu.solve_block(0, &mut b));
+        assert!(lu.factor().is_err());
     }
 }

@@ -23,8 +23,8 @@ use cudarc::cusolver::sys::{
 
 use crate::context::{broadcast_batch, cuda_oxide::copy_at};
 use crate::cuda_common::{
-    batched_factor, batched_solve, check, getrf, getrf_batched, getrf_buffer_size, getrs,
-    getrs_batched, lane_ptrs,
+    batched_factor, batched_solve, check, check_factor_info, getrf, getrf_batched,
+    getrf_buffer_size, getrs, getrs_batched, lane_ptrs,
 };
 #[cfg(test)]
 use crate::cuda_common::{BATCHED_MIN_SOLVE_LANES, BATCHED_SMALL_N};
@@ -358,6 +358,7 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
         let nbatch = ctx.nbatch();
         let nrows = matrix.nrows();
         let ncols = matrix.ncols();
+        self.linearisation_set = false;
         self.bind_stream(ctx);
 
         let m = c_int::try_from(nrows).unwrap();
@@ -426,6 +427,14 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
             }
         }
         self.piv_dirty.set(true);
+        let nfo = self
+            .nfo
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .to_host_vec(&ctx.stream)
+            .expect("Failed to copy info");
+        check_factor_info(&nfo)?;
         self.linearisation_set = true;
         Ok(())
     }
@@ -443,7 +452,6 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
 mod tests {
     use super::*;
     use crate::linear_solver::tests::{batched_diagonal_op, diagonal_op_n};
-    use num_traits::FromPrimitive;
 
     crate::linear_solver::generate_lu_tests!(
         f64,
