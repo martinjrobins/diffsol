@@ -22,8 +22,8 @@ use cudarc::driver::CudaSlice;
 use crate::context::broadcast_batch;
 use crate::context::cuda::{copy_at, device_ptr};
 use crate::cuda_common::{
-    batched_factor, batched_solve, check, getrf, getrf_batched, getrf_buffer_size, getrs,
-    getrs_batched, lane_ptrs,
+    batched_factor, batched_solve, check, check_factor_info, getrf, getrf_batched,
+    getrf_buffer_size, getrs, getrs_batched, lane_ptrs,
 };
 #[cfg(test)]
 use crate::cuda_common::{BATCHED_MIN_SOLVE_LANES, BATCHED_SMALL_N};
@@ -354,6 +354,7 @@ impl<T: ScalarCuda> LinearSolver<CudaMat<T>> for CudaLU<T> {
         let nbatch = ctx.nbatch();
         let nrows = matrix.nrows();
         let ncols = matrix.ncols();
+        self.linearisation_set = false;
         self.bind_stream(ctx);
 
         let m = c_int::try_from(nrows).unwrap();
@@ -408,6 +409,11 @@ impl<T: ScalarCuda> LinearSolver<CudaMat<T>> for CudaLU<T> {
             }
         }
         self.piv_dirty.set(true);
+        let nfo = ctx
+            .stream
+            .clone_dtoh(self.nfo.as_ref().unwrap())
+            .expect("Failed to copy info");
+        check_factor_info(&nfo)?;
         self.linearisation_set = true;
         Ok(())
     }

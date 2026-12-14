@@ -406,6 +406,22 @@ pub(crate) fn batched_solve(nrows: usize, nbatch: usize) -> bool {
     nrows <= BATCHED_MAX_N && (nbatch >= BATCHED_MIN_SOLVE_LANES || nrows <= BATCHED_SMALL_N)
 }
 
+/// Check the per-lane LAPACK `info` of `getrf`/`getrfBatched`: `k > 0` means `U[k-1, k-1]` is
+/// exactly zero, `k < 0` an invalid parameter.
+pub(crate) fn check_factor_info(info: &[i32]) -> Result<(), crate::error::LaError> {
+    for (batch, &k) in info.iter().enumerate() {
+        assert!(k >= 0, "getrf rejected parameter {}", -k);
+        if k > 0 {
+            let i = k - 1;
+            return Err(crate::linear_solver_error!(
+                LuFactorisationFailed,
+                format!("batch {batch}: zero pivot at U[{i}, {i}]")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Panics unless a cuSOLVER call succeeded.
 pub(crate) fn check(status: cusolverStatus_t, what: &str) {
     assert_eq!(

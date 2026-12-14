@@ -23,7 +23,7 @@ struct PackedLu<T: FaerScalar> {
 }
 
 impl<T: FaerScalar> PackedLu<T> {
-    fn new(a: faer::MatRef<'_, T>, par: Par) -> Self {
+    fn new(a: faer::MatRef<'_, T>, par: Par, batch: usize) -> Result<Self, LaError> {
         let (m, n) = a.shape();
         let mut lu = a.to_owned();
         let mut row_fwd = vec![0usize; m];
@@ -42,11 +42,17 @@ impl<T: FaerScalar> PackedLu<T> {
             )),
             Default::default(),
         );
-        Self {
+        if let Some(i) = (0..m.min(n)).find(|&i| lu[(i, i)] == T::zero()) {
+            return Err(linear_solver_error!(
+                LuFactorisationFailed,
+                format!("batch {batch}: zero pivot at U[{i}, {i}]")
+            ));
+        }
+        Ok(Self {
             lu,
             row: Perm::new_checked(row_fwd.into_boxed_slice(), row_bwd.into_boxed_slice(), m),
             col: Perm::new_checked(col_fwd.into_boxed_slice(), col_bwd.into_boxed_slice(), n),
-        }
+        })
     }
 
     fn solve_in_place(&self, rhs: faer::MatMut<'_, T>, par: Par, transpose: bool) {
@@ -116,9 +122,10 @@ impl<T: FaerScalar> LinearSolver<FaerMat<T>> for LU<T> {
         op.matrix_inplace(matrix);
         let nc = matrix.ncols();
         let par = matrix.context.par;
+        self.lu.clear();
         self.lu = (0..matrix.context.nbatch())
-            .map(|b| PackedLu::new(matrix.data.rb().subcols(b * nc, nc), par))
-            .collect();
+            .map(|b| PackedLu::new(matrix.data.rb().subcols(b * nc, nc), par, b))
+            .collect::<Result<_, _>>()?;
         Ok(())
     }
 
