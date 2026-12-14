@@ -126,6 +126,36 @@ fn check_root_flow<V: Vector>(
     Ok(())
 }
 
+/// Make sure that the mass matrix has no non-zero entries in the rows or columns of the
+/// algebraic states, other than the (zero) diagonal entries. diffsol uses only the
+/// differential block of the mass matrix, so these entries would otherwise be ignored.
+///
+/// This reads all the entries of the mass matrix (in all batches), so it is only called from
+/// [OdeSolverState::set_consistent].
+fn check_mass_algebraic_structure<M: Matrix>(
+    mass: &M,
+    algebraic_indices: &<M::V as Vector>::Index,
+) -> Result<(), DiffsolError> {
+    let mut is_algebraic = vec![false; mass.nrows()];
+    for i in algebraic_indices.clone_as_vec() {
+        is_algebraic[i] = true;
+    }
+    let (positions, values) = mass.triplet_iter();
+    let positions: Vec<_> = positions.collect();
+    if positions.is_empty() {
+        return Ok(());
+    }
+    for (k, value) in values.enumerate() {
+        let (row, col) = positions[k % positions.len()];
+        if row != col && (is_algebraic[row] || is_algebraic[col]) && !value.is_zero() {
+            return Err(DiffsolError::from(
+                crate::error::OdeSolverError::MassMatrixAlgebraicOffDiagonal { row, col },
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Solve for the consistent time derivative `dx` of the state `x` of `eqn` (the main or the
 /// augmented equations): with a Newton solve, make the algebraic part of `x` satisfy the
 /// algebraic constraints, and get the derivative of the differential part in `dx`. On entry,
@@ -288,6 +318,7 @@ impl<V: Vector> StateRefMut<'_, V> {
                 eqn.rhs().call_inplace(self.y, t, self.dy);
                 solve_with_matrix::<LS, _>(&mass, self.dy, false)?;
             } else {
+                check_mass_algebraic_structure(&mass, &algebraic_indices)?;
                 solve_algebraic_states::<LS, _, _>(
                     ode_problem,
                     eqn,
@@ -2564,5 +2595,80 @@ mod test {
             err,
             DiffsolError::OdeSolverError(OdeSolverError::MassMatrixNotSupported)
         ));
+    }
+
+    /// A 2-state DAE with `u' = -u` and `0 = v - u`, and the mass matrix
+    /// `M = [[1, m01], [m10, 0]]`: `v` is algebraic (zero on the diagonal).
+    fn dae_problem_with_mass<M: Matrix<T = f64>>(
+        m01: f64,
+        m10: f64,
+    ) -> crate::OdeSolverProblem<impl crate::OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>>
+    {
+        OdeBuilder::<M>::new()
+            .rhs_implicit(
+                |x: &[f64], _p: &[f64], _t, y: &mut [f64]| {
+                    y[0] = -x[0];
+                    y[1] = x[1] - x[0];
+                },
+                |_x: &[f64], _p: &[f64], _t, v: &[f64], y: &mut [f64]| {
+                    y[0] = -v[0];
+                    y[1] = v[1] - v[0];
+                },
+            )
+            .mass(move |v: &[f64], _p: &[f64], _t, beta: f64, y: &mut [f64]| {
+                y[0] = v[0] + m01 * v[1] + beta * y[0];
+                y[1] = m10 * v[0] + beta * y[1];
+            })
+            .init(
+                |_p: &[f64], _t, y: &mut [f64]| {
+                    y[0] = 1.0;
+                    y[1] = 1.0;
+                },
+                2,
+            )
+            .build()
+            .unwrap()
+    }
+
+    consistency_tests!(set_consistent_rejects_off_diagonal_mass_in_algebraic_rows_and_columns);
+    consistency_tests!(set_consistent_accepts_dae_mass_with_zero_algebraic_rows_and_columns);
+
+    /// #490: a non-zero mass entry in the row or column of an algebraic state is an error.
+    fn set_consistent_rejects_off_diagonal_mass_in_algebraic_rows_and_columns<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        // (m01, m10, expected position of the first off-diagonal entry found)
+        for (m01, m10, expected) in [(1.0, 0.0, (0, 1)), (0.0, 1.0, (1, 0))] {
+            let problem = dae_problem_with_mass::<M>(m01, m10);
+            let mut state = S::new_without_initialise(&problem).unwrap();
+            let err = state
+                .as_mut()
+                .set_consistent::<LS, _>(&problem)
+                .unwrap_err();
+            match err {
+                DiffsolError::OdeSolverError(OdeSolverError::MassMatrixAlgebraicOffDiagonal {
+                    row,
+                    col,
+                }) => assert_eq!((row, col), expected),
+                e => panic!("unexpected error: {e}"),
+            }
+        }
+    }
+
+    /// #490: a DAE mass matrix with zero algebraic rows and columns is accepted.
+    fn set_consistent_accepts_dae_mass_with_zero_algebraic_rows_and_columns<
+        M: Matrix<T = f64>,
+        S: OdeSolverState<M::V>,
+        LS: LinearSolver<M>,
+    >() {
+        let problem = dae_problem_with_mass::<M>(0.0, 0.0);
+        let mut state = S::new_without_initialise(&problem).unwrap();
+        state.as_mut().set_consistent::<LS, _>(&problem).unwrap();
+        state.as_ref().y.assert_eq_st(
+            &M::V::from_vec(vec![1.0, 1.0], state.as_ref().y.context().clone()),
+            1e-10,
+        );
     }
 }
