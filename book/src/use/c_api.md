@@ -141,10 +141,15 @@ All C API functions use the same rules:
   always the lane, also when `nbatch` is 1. A state or a parameter vector is an `n x nbatch`
   array. The solution values `ys` are an `nout x nt x nbatch` array. The times `ts` are an `nt`
   array, because all the lanes use the same times.
-- A function that takes lanes of values (for example `params`) takes a pointer, the number of
-  values in each lane and the number of lanes. The values are a column-major `len x lanes`
-  array: lane `b`, value `k` is at index `b * len + k`. The number of lanes is the `nbatch` of
-  the ODE, or 1. One lane is used for all the lanes of the ODE.
+- A function that takes lanes of values (for example `params`) takes a `const TensorView *`
+  with the shape `[len, lanes]`. The number of lanes is the `nbatch` of the ODE, or 1.
+  If 1, one lane is used for all the lanes of the ODE. Use `diffsol_tensor_view_col_major` to make
+  a `TensorView` of a column-major array in the memory of an ODE with a given matrix type, or
+  `diffsol_tensor_view` to make a view of a `Tensor` that the library returned. The times
+  `t_eval` are a view with the shape `[nt]`, in host or device memory.
+- With `DIFFSOL_MATRIX_TYPE_CUDA_DENSE` (the `cuda` feature), pass the CUDA device as the last
+  argument of `diffsol_ode_new_callbacks_f64/f32` and `diffsol_tensor_view_col_major`.
+  All input/output tensors must be in device memory, except `t_eval`, which can be in either. Include `cuda.h` before `diffsol.h`.
 
 The functions are in these modules of the crate documentation:
 
@@ -215,6 +220,46 @@ Solve, and read the solution:
 {{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks.c:solve}}
 ```
 
+## Example: equations from C callbacks on a GPU
+
+The example
+[logistic_callbacks_cuda.cu](https://github.com/martinjrobins/diffsol/blob/main/examples/diffsol-c-logistic/c/logistic_callbacks_cuda.cu)
+solves the same equation on an NVIDIA GPU, for two values of \\(r\\) at the same time (two
+lanes). The library must have the `cuda` feature, and the program is compiled with `nvcc`.
+
+With the matrix type `DIFFSOL_MATRIX_TYPE_CUDA_DENSE`, the views that the callbacks get point to
+device memory, and each view has the `device` field `{ DIFFSOL_DEVICE_CUDA, id, stream }`. Each
+callback launches a kernel on `y->device.stream`, the stream that the solver uses, and returns
+without waiting for it: the solver orders its own work after the kernel on the same stream. Use
+the strides of the views in the kernel, as in the CPU example. Return a non-zero value if the
+launch fails. An error inside the kernel shows up at the next synchronization of the stream.
+
+```cpp
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_cuda.cu:callbacks}}
+```
+
+Create the solver with the CUDA matrix type and the device:
+
+```cpp
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_cuda.cu:create}}
+```
+
+The params must be in the memory of the same device. Make their view with
+`diffsol_tensor_view_col_major`, with the CUDA matrix type and the device. The view uses the
+legacy default stream of the device, which the solver also uses. Write the data on that
+stream, or synchronize the stream that wrote it before the call: the solver does not wait for a
+non-blocking stream, and could read the data before it is written.
+The library copies the params during the call, so you can free them after it. The times can
+be in host or device memory. The solution arrays are in device memory: copy them to the host
+to read them. Work on their stream (`device.stream` of the array) may still be writing them, so
+read them on that stream or synchronize it first.
+
+```cpp
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_cuda.cu:solve}}
+```
+
+DiffSL models are not supported with the CUDA matrix type.
+
 ## Example: DiffSL code with the JIT
 
 The example
@@ -249,8 +294,9 @@ cc examples/diffsol-c-logistic/c/logistic_diffsl_jit.c -I target/debug/include \
 
 The script `examples/diffsol-c-logistic/c/run_examples.sh` compiles and runs the examples
 against a Cargo build. It runs the JIT example only if the library has a JIT backend, and also
-runs it with LLVM if the library has LLVM. The CI runs it on Linux, macOS and Windows (in Git
-Bash, with MSVC).
+runs it with LLVM if the library has LLVM. It compiles and runs the CUDA example with `nvcc` if
+the library has the `cuda` feature (not on Windows). The CI runs it on Linux, macOS and Windows
+(in Git Bash, with MSVC), and on a GPU runner with the `cuda` feature.
 
 ```sh
 cargo build -p diffsol-c --features diffsl-cranelift

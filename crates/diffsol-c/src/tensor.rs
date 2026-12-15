@@ -1,5 +1,6 @@
 use crate::{
     error::DiffsolRtError,
+    matrix_type::MatrixType,
     scalar_type::{Scalar, ScalarType},
 };
 use diffsol::{
@@ -13,6 +14,64 @@ use std::sync::Arc;
 
 /// The maximum number of axes of a [Tensor] or a [TensorView].
 pub const MAX_NDIM: usize = 3;
+
+// build.rs declares these in the header, as cuda.h does
+/// cbindgen:ignore
+#[cfg(feature = "cuda")]
+pub use cudarc::driver::sys::{CUdevice, CUstream};
+/// cbindgen:ignore
+#[cfg(not(feature = "cuda"))]
+pub type CUdevice = std::ffi::c_int;
+/// cbindgen:ignore
+#[cfg(not(feature = "cuda"))]
+pub type CUstream = *mut std::ffi::c_void;
+
+/// The `kind` of a [Device] in host memory.
+pub const DIFFSOL_DEVICE_CPU: i32 = 0;
+/// The `kind` of a [Device] in CUDA device memory.
+pub const DIFFSOL_DEVICE_CUDA: i32 = 1;
+
+/// The memory that the data of a [Tensor] or a [TensorView] is in. `id` (the CUDA device) and
+/// `stream` (the stream that uses the data) are only used for CUDA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub kind: i32,
+    pub id: CUdevice,
+    pub stream: CUstream,
+}
+
+impl Device {
+    pub const CPU: Self = Self {
+        kind: DIFFSOL_DEVICE_CPU,
+        id: 0,
+        stream: std::ptr::null_mut(),
+    };
+
+    pub fn cuda(id: CUdevice, stream: CUstream) -> Self {
+        Self {
+            kind: DIFFSOL_DEVICE_CUDA,
+            id,
+            stream,
+        }
+    }
+
+    /// The memory of the values of an ODE with the matrix type `matrix_type`. For CUDA, this is
+    /// the default stream of the device, which diffsol uses.
+    pub fn for_matrix_type(matrix_type: MatrixType) -> Self {
+        match matrix_type {
+            MatrixType::CudaDense { device } => {
+                Self::cuda(device as CUdevice, std::ptr::null_mut())
+            }
+            _ => Self::CPU,
+        }
+    }
+
+    /// The device and the stream, for CUDA memory.
+    pub fn as_cuda(&self) -> Option<(CUdevice, CUstream)> {
+        (self.kind == DIFFSOL_DEVICE_CUDA).then_some((self.id, self.stream))
+    }
+}
 
 /// Convert a value into a [Tensor] that owns it, with no copy of the data.
 pub(crate) trait ToTensor {
@@ -46,6 +105,18 @@ pub(crate) fn column_major_values<T: FromPrimitive>(
     })
 }
 
+/// As [column_major_values], but also for a tensor in CUDA device memory, which is copied to the
+/// host.
+pub(crate) fn host_values<T: FromPrimitive>(
+    tensor: TensorView<'_>,
+) -> Result<Vec<T>, DiffsolRtError> {
+    #[cfg(feature = "cuda")]
+    if let Some((device, stream)) = tensor.device().as_cuda() {
+        return cuda::device_values(tensor, device, stream);
+    }
+    column_major_values(tensor)
+}
+
 /// Read the values of `tensor` for a diffsol value with `nbatch` lanes.
 ///
 /// The column-major order of a tensor with the lane axis last is the storage order of diffsol:
@@ -58,11 +129,7 @@ fn lane_values<T: FromPrimitive + Clone>(
     nbatch: usize,
 ) -> Result<Vec<T>, DiffsolRtError> {
     let nlanes = *tensor.shape().last().unwrap();
-    if nlanes != nbatch && nlanes != 1 {
-        return Err(
-            DiffsolError::Other(format!("Expected 1 or {nbatch} lanes, got {nlanes}")).into(),
-        );
-    }
+    check_lanes(nlanes, nbatch)?;
     let values: Vec<T> = column_major_values(tensor)?;
     if nlanes == nbatch {
         return Ok(values);
@@ -72,6 +139,16 @@ fn lane_values<T: FromPrimitive + Clone>(
         lanes.extend_from_slice(&values);
     }
     Ok(lanes)
+}
+
+/// Check that an input has `nbatch` lanes, or 1 lane for all of them.
+fn check_lanes(nlanes: usize, nbatch: usize) -> Result<(), DiffsolRtError> {
+    if nlanes != nbatch && nlanes != 1 {
+        return Err(
+            DiffsolError::Other(format!("Expected 1 or {nbatch} lanes, got {nlanes}")).into(),
+        );
+    }
+    Ok(())
 }
 
 /// Convert an `[n, nlanes]` array to a diffsol vector with the context `ctx`.
@@ -176,8 +253,9 @@ fn matrix_lanes(storage: RawLayout, nbatch: usize) -> RawLayout {
 /// shape `[len]`.
 ///
 /// # Safety
-/// [TensorLayout::tensor_layout] must give the layout of data that the value holds on the heap,
-/// so that the data does not move when the value moves. The data must not change while the value
+/// [TensorLayout::tensor_layout] must give the layout of data that the value holds on the heap
+/// (or in device memory, with the [Device] in the layout), so that the data does not move when the
+/// value moves. The data must not change while the value
 /// is borrowed (no interior mutability).
 pub unsafe trait TensorLayout {
     /// The layout of the data.
@@ -250,6 +328,267 @@ unsafe impl<T: Scalar> TensorLayout for Vec<T> {
     }
 }
 
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+    use cudarc::driver::{result, CudaSlice, DevicePtr};
+    use diffsol::{CudaMat, CudaVec, ScalarCuda};
+
+    fn cuda_err(e: cudarc::driver::DriverError) -> DiffsolRtError {
+        layout_error(e.to_string())
+    }
+
+    /// A column-major layout of `shape` on the device of `slice`.
+    fn cuda_layout<T: Scalar, const N: usize>(
+        slice: &CudaSlice<T>,
+        shape: [usize; N],
+    ) -> RawLayout {
+        let stream = slice.stream();
+        // event tracking is off in diffsol, so the returned guard records nothing
+        let (ptr, _) = slice.device_ptr(stream);
+        let device = Device::cuda(slice.context().ordinal() as CUdevice, stream.cu_stream());
+        let strides = col_major_strides(std::mem::size_of::<T>(), shape);
+        RawLayout::from_arrays(ptr as *const u8, shape, strides, T::scalar_type()).on_device(device)
+    }
+
+    // SAFETY: a `CudaSlice` is device memory that does not move when the value moves, and diffsol
+    // changes it only through `&mut`
+    unsafe impl<T: Scalar + ScalarCuda> TensorLayout for CudaVec<T> {
+        fn tensor_layout(&self) -> RawLayout {
+            cuda_layout(self.inner(), [self.len(), self.context().nbatch()])
+        }
+    }
+
+    // SAFETY: the pointer comes from `&mut` of the vector, so writes through it are allowed
+    unsafe impl<T: Scalar + ScalarCuda> TensorLayoutMut for CudaVec<T> {
+        fn tensor_layout_mut(&mut self) -> RawLayout {
+            self.tensor_layout()
+        }
+    }
+
+    // SAFETY: as for `CudaVec`
+    unsafe impl<T: Scalar + ScalarCuda> TensorLayout for CudaMat<T> {
+        fn tensor_layout(&self) -> RawLayout {
+            cuda_layout(
+                self.inner(),
+                [self.nrows(), self.ncols(), self.context().nbatch()],
+            )
+        }
+    }
+
+    fn check_contiguous(layout: &RawLayout) -> Result<(), DiffsolRtError> {
+        let mut stride = scalar_size(layout.dtype);
+        for (&n, &s) in layout.shape().iter().zip(layout.strides()) {
+            if n > 1 && s != stride {
+                return Err(layout_error(
+                    "A CUDA input tensor must be contiguous in column-major order".to_string(),
+                ));
+            }
+            stride *= n;
+        }
+        Ok(())
+    }
+
+    /// The values of the device tensor `tensor`, copied to the host after the work on its stream.
+    pub(super) fn device_values<T: FromPrimitive>(
+        tensor: TensorView<'_>,
+        device: CUdevice,
+        stream: CUstream,
+    ) -> Result<Vec<T>, DiffsolRtError> {
+        let layout = tensor.layout;
+        check_contiguous(&layout)?;
+        cudarc::driver::CudaContext::new(device as usize)
+            .map_err(cuda_err)?
+            .bind_to_thread()
+            .map_err(cuda_err)?;
+        let len = layout.shape().iter().product();
+        fn copy<S: Default + Clone>(
+            ptr: *const u8,
+            len: usize,
+            stream: CUstream,
+        ) -> Result<Vec<S>, cudarc::driver::DriverError> {
+            let mut host = vec![S::default(); len];
+            // SAFETY: the caller of the C API guarantees `len` contiguous values at `ptr`
+            unsafe { result::memcpy_dtoh_async(&mut host, ptr as u64, stream) }?;
+            // SAFETY: `stream` is the stream of the view, a stream of this device
+            unsafe { result::stream::synchronize(stream) }?;
+            Ok(host)
+        }
+        Ok(match layout.dtype {
+            ScalarType::F32 => copy::<f32>(layout.ptr, len, stream)
+                .map_err(cuda_err)?
+                .into_iter()
+                .map(|x| T::from_f32(x).unwrap())
+                .collect(),
+            ScalarType::F64 => copy::<f64>(layout.ptr, len, stream)
+                .map_err(cuda_err)?
+                .into_iter()
+                .map(|x| T::from_f64(x).unwrap())
+                .collect(),
+        })
+    }
+
+    /// Copy the device tensor `tensor` into `dst`, a column-major `shape` with the lane axis
+    /// last. A tensor with 1 lane is copied to each lane. The work on the stream of the tensor is
+    /// finished first.
+    fn copy_from_device<T: Scalar>(
+        tensor: TensorView<'_>,
+        dst: &mut CudaSlice<T>,
+        shape: &[usize],
+    ) -> Result<(), DiffsolRtError> {
+        let src = tensor.layout;
+        let Some((device, src_stream)) = src.device.as_cuda() else {
+            return Err(layout_error(
+                "The input of a CUDA solve must be a tensor in CUDA device memory".to_string(),
+            ));
+        };
+        let dst_device = dst.context().ordinal() as CUdevice;
+        if device != dst_device {
+            return Err(layout_error(format!(
+                "The tensor is on CUDA device {device}, expected device {dst_device}"
+            )));
+        }
+        check_dtype::<T>(src.dtype)?;
+        let (lane_shape, nbatch) = (&shape[..shape.len() - 1], shape[shape.len() - 1]);
+        let nlanes = src.shape()[shape.len() - 1];
+        check_lanes(nlanes, nbatch)?;
+        check_contiguous(&src)?;
+        let size = std::mem::size_of::<T>();
+        let lane_bytes = lane_shape.iter().product::<usize>() * size;
+        dst.context().bind_to_thread().map_err(cuda_err)?;
+        let stream = dst.stream().cu_stream();
+        if src_stream != stream {
+            // SAFETY: the view names a stream of this device
+            unsafe { result::stream::synchronize(src_stream) }.map_err(cuda_err)?;
+        }
+        let (dst_ptr, _) = dst.device_ptr(dst.stream());
+        let copy = |dst: u64, src: u64, bytes: usize| {
+            // SAFETY: both ranges are in device memory of `bytes` bytes: the caller guarantees
+            // the source tensor, and `dst` holds `nbatch` lanes
+            unsafe { result::memcpy_dtod_async(dst, src, bytes, stream) }.map_err(cuda_err)
+        };
+        copy(dst_ptr, src.ptr as u64, lane_bytes * nlanes)?;
+        // broadcast one lane by doubling the filled lanes
+        let mut filled = nlanes;
+        while filled < nbatch {
+            let n = filled.min(nbatch - filled);
+            copy(
+                dst_ptr + (filled * lane_bytes) as u64,
+                dst_ptr,
+                n * lane_bytes,
+            )?;
+            filled += n;
+        }
+        // the caller may free or reuse the source once this returns
+        dst.stream().synchronize().map_err(cuda_err)
+    }
+
+    impl<T: Scalar + ScalarCuda> FromTensor for CudaVec<T> {
+        type Context = diffsol::CudaContext;
+        fn from_tensor(
+            tensor: TensorView<'_>,
+            ctx: &Self::Context,
+        ) -> Result<Self, DiffsolRtError> {
+            tensor.expect_ndim(2)?;
+            let mut v = Self::zeros(tensor.shape()[0], ctx.clone());
+            let layout = v.tensor_layout();
+            copy_from_device(tensor, v.inner_mut(), layout.shape())?;
+            Ok(v)
+        }
+    }
+
+    impl<T: Scalar + ScalarCuda> FromTensor for CudaMat<T> {
+        type Context = diffsol::CudaContext;
+        fn from_tensor(
+            tensor: TensorView<'_>,
+            ctx: &Self::Context,
+        ) -> Result<Self, DiffsolRtError> {
+            tensor.expect_ndim(3)?;
+            let (nrows, ncols) = (tensor.shape()[0], tensor.shape()[1]);
+            let mut m = Self::zeros(nrows, ncols, ctx.clone());
+            let layout = m.tensor_layout();
+            copy_from_device(tensor, m.inner_mut(), layout.shape())?;
+            Ok(m)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use diffsol::{Context, CudaContext, Vector};
+
+        fn ctx(nbatch: usize) -> CudaContext {
+            CudaContext::default().clone_with_nbatch(nbatch).unwrap()
+        }
+
+        fn host<L: TensorLayout>(value: &L) -> Vec<f64> {
+            // SAFETY: the layout shows the data of `value`, which is borrowed during the call
+            host_values(unsafe { TensorView::from_layout(value.tensor_layout()) }).unwrap()
+        }
+
+        /// `layout` with the shape `shape` and the strides `strides`, on `device`.
+        fn relayout(
+            layout: RawLayout,
+            shape: &[usize],
+            strides: &[usize],
+            device: Device,
+        ) -> RawLayout {
+            RawLayout::valid(layout.ptr, shape, strides, layout.dtype).on_device(device)
+        }
+
+        fn from_tensor_err(layout: RawLayout, nbatch: usize) -> String {
+            // SAFETY: the layouts in these tests reach only the values of their source vector
+            let view = unsafe { TensorView::from_layout(layout) };
+            CudaVec::<f64>::from_tensor(view, &ctx(nbatch))
+                .unwrap_err()
+                .to_string()
+        }
+
+        #[test]
+        fn a_matrix_input_is_broadcast_to_each_lane() {
+            let src = CudaVec::<f64>::from_vec(vec![1.0, 2.0, 3.0, 4.0], ctx(1));
+            let layout = src.tensor_layout();
+            let layout = relayout(layout, &[2, 2, 1], &[8, 16, 32], layout.device);
+            // SAFETY: the layout shows the 4 values of `src`
+            let view = unsafe { TensorView::from_layout(layout) };
+            let m = CudaMat::<f64>::from_tensor(view, &ctx(2)).unwrap();
+            assert_eq!(host(&m), [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]);
+        }
+
+        #[test]
+        fn invalid_device_inputs_are_rejected() {
+            let src = CudaVec::<f64>::from_vec(vec![1.0, 2.0, 3.0, 4.0], ctx(1));
+            let layout = src.tensor_layout();
+            // two lanes of one value, with a gap between them
+            let gaps = relayout(layout, &[1, 2], &[8, 16], layout.device);
+            let err = from_tensor_err(gaps, 2);
+            assert!(err.contains("contiguous"), "{err}");
+            let (_, stream) = layout.device.as_cuda().unwrap();
+            let other = relayout(layout, &[4, 1], &[8, 32], Device::cuda(1, stream));
+            assert!(from_tensor_err(other, 1).contains("device 1"));
+        }
+
+        #[test]
+        fn the_stream_of_an_input_is_waited_for() {
+            let values: Vec<f64> = (0..1024).map(f64::from).collect();
+            let ctx = ctx(1);
+            let probe = CudaVec::<f64>::zeros(1, ctx.clone());
+            let stream = probe.inner().context().new_stream().unwrap();
+            let data = stream.clone_htod(&values).unwrap();
+            // SAFETY: the layout shows the values of `data`
+            let view = unsafe { TensorView::from_layout(cuda_layout(&data, [values.len(), 1])) };
+            let v = CudaVec::<f64>::from_tensor(view, &ctx).unwrap();
+            assert_eq!(host(&v), values);
+        }
+
+        #[test]
+        fn single_precision_device_values_are_read() {
+            let v = CudaVec::<f32>::from_vec(vec![0.5, 1.5], ctx(1));
+            assert_eq!(host(&v), [0.5, 1.5]);
+        }
+    }
+}
+
 impl<V: TensorLayout + Send + Sync + 'static> ToTensor for V {
     fn to_tensor(self) -> Tensor {
         let layout = self.tensor_layout();
@@ -274,6 +613,18 @@ where
     // allocation does not move when `owner` moves into the tensor. `TensorLayout` guarantees that
     // the data of that value is on the heap and does not change while it is borrowed
     unsafe { Tensor::from_layout(owner, layout) }
+}
+
+/// The byte strides of a column-major layout of `shape`, for values of `size` bytes.
+fn col_major_strides<const N: usize>(size: usize, shape: [usize; N]) -> [usize; N] {
+    let mut strides = [0; N];
+    let mut stride = size;
+    for (s, n) in strides.iter_mut().zip(shape) {
+        *s = stride;
+        // an overflow saturates, and then fails the extent check of `check_layout`
+        stride = stride.saturating_mul(n);
+    }
+    strides
 }
 
 fn scalar_size(dtype: ScalarType) -> usize {
@@ -307,6 +658,27 @@ fn check_layout(
         )));
     }
     let size = scalar_size(dtype);
+    let too_large = || layout_error(format!("The shape {shape:?} is too large"));
+    let count = shape
+        .iter()
+        .try_fold(1usize, |count, &n| count.checked_mul(n))
+        .ok_or_else(too_large)?;
+    if count > 0 {
+        // the bytes from the first value to the end of the last one
+        let extent = shape
+            .iter()
+            .zip(strides)
+            .try_fold(size, |extent, (&n, &stride)| {
+                (n - 1).checked_mul(stride)?.checked_add(extent)
+            })
+            .filter(|&extent| extent <= isize::MAX as usize)
+            .ok_or_else(too_large)?;
+        if ptr.is_null() || (ptr as usize).checked_add(extent).is_none() {
+            return Err(layout_error(
+                "The data pointer is null or out of range".to_string(),
+            ));
+        }
+    }
     if shape[0] > 1 && strides[0] != size {
         return Err(layout_error(format!(
             "The values of a column are not adjacent: strides[0] is {} bytes, expected {size}",
@@ -372,7 +744,25 @@ pub struct RawLayout {
     shape: [usize; MAX_NDIM],
     /// The stride of each axis, in bytes. Only the first `ndim` values are used.
     strides: [usize; MAX_NDIM],
+    /// The memory that the data is in.
+    device: Device,
 }
+
+/// [RawLayout] as C may have written it, with any `dtype` value.
+#[repr(C)]
+struct CRawLayout {
+    ptr: *const u8,
+    dtype: i32,
+    ndim: usize,
+    shape: [usize; MAX_NDIM],
+    strides: [usize; MAX_NDIM],
+    device: Device,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<CRawLayout>() == std::mem::size_of::<RawLayout>()
+        && std::mem::align_of::<CRawLayout>() == std::mem::align_of::<RawLayout>()
+);
 
 impl RawLayout {
     /// A layout with a shape and strides (in bytes), or an error if they do not obey the layout
@@ -391,6 +781,7 @@ impl RawLayout {
             ndim,
             shape: [0; MAX_NDIM],
             strides: [0; MAX_NDIM],
+            device: Device::CPU,
         };
         layout.shape[..ndim].copy_from_slice(shape);
         layout.strides[..ndim].copy_from_slice(strides);
@@ -403,13 +794,11 @@ impl RawLayout {
         shape: &[usize],
         dtype: ScalarType,
     ) -> Result<Self, DiffsolRtError> {
-        let mut strides = [0; MAX_NDIM];
-        let mut stride = scalar_size(dtype);
-        for (s, &n) in strides.iter_mut().zip(shape) {
-            *s = stride;
-            stride *= n;
-        }
-        Self::new(ptr, shape, &strides[..shape.len().min(MAX_NDIM)], dtype)
+        let mut padded = [1; MAX_NDIM];
+        let ndim = shape.len().min(MAX_NDIM);
+        padded[..ndim].copy_from_slice(&shape[..ndim]);
+        let strides = col_major_strides(scalar_size(dtype), padded);
+        Self::new(ptr, shape, &strides[..ndim], dtype)
     }
     /// A layout from fixed-size arrays, for a layout that this crate makes from data that obeys
     /// the layout rules (a diffsol vector or matrix, or a layout made from one). The rules are
@@ -437,6 +826,7 @@ impl RawLayout {
             ndim: N,
             shape: [0; MAX_NDIM],
             strides: [0; MAX_NDIM],
+            device: Device::CPU,
         };
         // `N` is a constant, so these copies have a known size and need no call to `memcpy`
         layout.shape[..N].copy_from_slice(&shape);
@@ -458,6 +848,21 @@ impl RawLayout {
     fn valid_col_major(ptr: *const u8, shape: &[usize], dtype: ScalarType) -> Self {
         Self::col_major(ptr, shape, dtype)
             .unwrap_or_else(|err| panic!("invalid tensor layout: {err}"))
+    }
+    /// The same layout, with the data in the memory `device`.
+    pub(crate) fn on_device(mut self, device: Device) -> Self {
+        self.device = device;
+        self
+    }
+    /// Check that the data is in host memory, so that it can be read here, and that the scalar
+    /// type is `T`.
+    fn check_host<T: Scalar>(&self) -> Result<(), DiffsolRtError> {
+        if self.device.as_cuda().is_some() {
+            return Err(layout_error(
+                "The tensor is in device memory: copy it to host memory first".to_string(),
+            ));
+        }
+        check_dtype::<T>(self.dtype)
     }
     fn shape(&self) -> &[usize] {
         &self.shape[..self.ndim]
@@ -484,7 +889,7 @@ impl RawLayout {
         };
         // a layout that reads past the old data would make the reads unsound
         assert!(last_byte(shape, strides) <= last_byte(self.shape(), self.strides()));
-        Self::valid(self.ptr, shape, strides, self.dtype)
+        Self::valid(self.ptr, shape, strides, self.dtype).on_device(self.device)
     }
     /// The `[n, ninner, nouter]` layout of a diffsol vector with the `[n, nlanes]` layout `self`,
     /// in an operation that writes `ninner * nouter` lanes.
@@ -515,7 +920,7 @@ impl RawLayout {
         };
         // each value of the new layout is a value of `self`, so the reads stay in the data; the
         // strides are those of `self` (or 0), so the new layout obeys the rules too
-        Self::from_arrays(self.ptr, [n, ninner, nouter], strides, self.dtype)
+        Self::from_arrays(self.ptr, [n, ninner, nouter], strides, self.dtype).on_device(self.device)
     }
     /// Check that no two indices of the layout give the same value, so that a mutable view can
     /// give each value one time. In column-major order, the stride of each axis must be at least
@@ -553,7 +958,7 @@ impl RawLayout {
     /// # Panics
     /// If `index` does not have one value for each axis, or a value is out of range.
     fn index_ptr<T: Scalar>(&self, index: &[usize]) -> Result<*const T, DiffsolRtError> {
-        check_dtype::<T>(self.dtype)?;
+        self.check_host::<T>()?;
         let offset = byte_offset(self.shape(), self.strides(), index);
         // the index is in range, so the offset stays in the data of the layout
         Ok(self.ptr.wrapping_add(offset) as *const T)
@@ -565,7 +970,7 @@ impl RawLayout {
     /// If `index` does not have one value for each axis after the first, or a value is out of
     /// range.
     fn column_ptr<T: Scalar>(&self, index: &[usize]) -> Result<(*const T, usize), DiffsolRtError> {
-        check_dtype::<T>(self.dtype)?;
+        self.check_host::<T>()?;
         let offset = byte_offset(&self.shape()[1..], &self.strides()[1..], index);
         // the index is in range, so the offset stays in the data of the layout
         Ok((self.ptr.wrapping_add(offset) as *const T, self.shape[0]))
@@ -602,7 +1007,7 @@ impl RawLayout {
     /// # Safety
     /// As for [RawLayout::index].
     unsafe fn column<'a, T: Scalar>(&self, index: &[usize]) -> Result<&'a [T], DiffsolRtError> {
-        check_dtype::<T>(self.dtype)?;
+        self.check_host::<T>()?;
         // SAFETY: the scalar type is `T`, and the caller guarantees the data
         Ok(unsafe { self.column_of_type(index) })
     }
@@ -613,7 +1018,7 @@ impl RawLayout {
     unsafe fn columns<'a, T: Scalar>(
         &self,
     ) -> Result<impl Iterator<Item = &'a [T]> + 'a, DiffsolRtError> {
-        check_dtype::<T>(self.dtype)?;
+        self.check_host::<T>()?;
         let layout = *self;
         let ncolumns: usize = layout.shape()[1..].iter().product();
         Ok((0..ncolumns).map(move |mut c| {
@@ -757,6 +1162,10 @@ impl Tensor {
     pub fn dtype(&self) -> ScalarType {
         self.layout.dtype
     }
+    /// The memory that the data is in.
+    pub fn device(&self) -> Device {
+        self.layout.device
+    }
     /// The same data with a new shape and new strides (in bytes). There is no copy.
     ///
     /// # Panics
@@ -824,7 +1233,7 @@ impl<'a> From<&'a Tensor> for TensorView<'a> {
 /// thread, or read it from more than one thread, during `'a`.
 ///
 /// A `TensorView` has the C layout of [RawLayout], so a C callback that gets a
-/// `const TensorView *` can read the fields `ptr`, `dtype`, `ndim`, `shape` and `strides`.
+/// `const TensorView *` can read the fields `ptr`, `dtype`, `ndim`, `shape`, `strides` and `device`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct TensorView<'a> {
@@ -861,19 +1270,25 @@ impl<'a> TensorView<'a> {
             _data: PhantomData,
         })
     }
-    /// Make a view of data with the shape `shape` in column-major (Fortran) order.
+    /// Make a view of data with the shape `shape` in column-major (Fortran) order, in the memory
+    /// of an ODE with the matrix type `matrix_type` ([Device::for_matrix_type]).
     ///
     /// # Panics
     /// If `shape` does not have 1 to [MAX_NDIM] axes, or `ptr` is not aligned for `dtype`.
     ///
     /// # Safety
-    /// `ptr` must point to `product(shape)` valid, contiguous values of the type `dtype`. The data
-    /// must stay valid, and must not change, during `'a`.
-    pub unsafe fn new_col_major(ptr: *const u8, shape: &[usize], dtype: ScalarType) -> Self {
-        Self {
-            layout: RawLayout::valid_col_major(ptr, shape, dtype),
-            _data: PhantomData,
-        }
+    /// `ptr` must point to `product(shape)` valid, contiguous values of the type `dtype`, in that
+    /// memory. The data must stay valid, and must not change, during `'a`.
+    pub unsafe fn new_col_major(
+        ptr: *const u8,
+        shape: &[usize],
+        dtype: ScalarType,
+        matrix_type: MatrixType,
+    ) -> Self {
+        let layout = RawLayout::valid_col_major(ptr, shape, dtype)
+            .on_device(Device::for_matrix_type(matrix_type));
+        // SAFETY: the caller guarantees the data
+        unsafe { Self::from_layout(layout) }
     }
     /// Make a view of `values`, with the shape `shape` in column-major (Fortran) order.
     ///
@@ -886,9 +1301,11 @@ impl<'a> TensorView<'a> {
             shape.iter().product::<usize>(),
             "the number of values must be the product of the shape"
         );
+        let layout =
+            RawLayout::valid_col_major(values.as_ptr() as *const u8, shape, T::scalar_type());
         // SAFETY: `values` has one aligned value for each index of `shape`, and the borrow keeps
         // it valid and unchanged during `'a`
-        unsafe { Self::new_col_major(values.as_ptr() as *const u8, shape, T::scalar_type()) }
+        unsafe { Self::from_layout(layout) }
     }
     /// The length of each axis.
     pub fn shape(&self) -> &[usize] {
@@ -906,6 +1323,10 @@ impl<'a> TensorView<'a> {
     /// The scalar type of the values.
     pub fn dtype(&self) -> ScalarType {
         self.layout.dtype
+    }
+    /// The memory that the data is in.
+    pub fn device(&self) -> Device {
+        self.layout.device
     }
     /// Check that the view has `expected` axes.
     pub(crate) fn expect_ndim(&self, expected: usize) -> Result<(), DiffsolRtError> {
@@ -940,6 +1361,59 @@ impl<'a> TensorView<'a> {
     pub fn columns<T: Scalar>(&self) -> Result<impl Iterator<Item = &'a [T]> + 'a, DiffsolRtError> {
         // SAFETY: the constructor guarantees the data during `'a`
         unsafe { self.layout.columns() }
+    }
+    /// As [TensorView::new_col_major], but an error if the layout does not obey the rules.
+    ///
+    /// # Safety
+    /// As for [TensorView::new_col_major].
+    pub(crate) unsafe fn try_col_major(
+        ptr: *const u8,
+        shape: &[usize],
+        dtype: ScalarType,
+        matrix_type: MatrixType,
+    ) -> Result<Self, DiffsolRtError> {
+        let device = Device::for_matrix_type(matrix_type);
+        // SAFETY: the caller guarantees the data
+        RawLayout::col_major(ptr, shape, dtype)
+            .map(|layout| unsafe { Self::from_layout(layout.on_device(device)) })
+    }
+    /// A copy of the view at `view`, which C code made, or an error if `view` is null or does
+    /// not obey the layout rules.
+    ///
+    /// # Safety
+    /// `view` must be null or point to a view with a valid `dtype` and `device`, and data that
+    /// obeys the conditions of [TensorView::new] during `'a`.
+    pub(crate) unsafe fn from_c(view: *const TensorView<'a>) -> Result<Self, DiffsolRtError> {
+        if view.is_null() {
+            return Err(layout_error("The tensor view is null".to_string()));
+        }
+        // SAFETY: the caller guarantees a valid view, and `CRawLayout` has the layout of
+        // `RawLayout` with `dtype` as a plain integer, so any value C wrote is valid
+        let CRawLayout {
+            ptr,
+            dtype,
+            ndim,
+            shape,
+            strides,
+            device,
+        } = unsafe { view.cast::<CRawLayout>().read() };
+        let Some(dtype) = crate::scalar_type_c::scalar_type_from_i32(dtype) else {
+            return Err(layout_error(format!("Invalid dtype {dtype}")));
+        };
+        if ndim == 0 || ndim > MAX_NDIM {
+            return Err(layout_error(format!(
+                "A tensor has 1 to {MAX_NDIM} axes, got {ndim}"
+            )));
+        }
+        let device = match device.kind {
+            DIFFSOL_DEVICE_CPU => Device::CPU,
+            DIFFSOL_DEVICE_CUDA => device,
+            kind => return Err(layout_error(format!("Invalid device kind {kind}"))),
+        };
+        let layout =
+            RawLayout::new(ptr, &shape[..ndim], &strides[..ndim], dtype)?.on_device(device);
+        // SAFETY: the caller guarantees the data
+        Ok(unsafe { Self::from_layout(layout) })
     }
 }
 
@@ -1072,6 +1546,10 @@ impl<'a> TensorViewMut<'a> {
     pub fn dtype(&self) -> ScalarType {
         self.layout.dtype
     }
+    /// The memory that the data is in.
+    pub fn device(&self) -> Device {
+        self.layout.device
+    }
     /// A reference to the value at `index`. [TensorView::index] gives the details.
     ///
     /// # Panics
@@ -1121,7 +1599,68 @@ impl<'a> TensorViewMut<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FromTensor, Tensor, TensorLayout, TensorView, TensorViewMut, ToTensor};
+    use super::{
+        Device, FromTensor, MatrixType, ScalarType, Tensor, TensorLayout, TensorView,
+        TensorViewMut, ToTensor,
+    };
+
+    #[test]
+    fn host_tensors_are_on_the_cpu_and_device_tensors_are_not_read() {
+        let tensor = Tensor::from_vec(vec![1.0f64, 2.0], &[2, 1]);
+        assert_eq!(tensor.device(), Device::CPU);
+        assert_eq!(tensor.column::<f64>(&[0]).unwrap(), &[1.0, 2.0]);
+        let device = Device::cuda(0, std::ptr::null_mut());
+        // the view is never read, which the device check makes sure of
+        let mut view = tensor.view();
+        view.layout.device = device;
+        assert_eq!(view.device(), device);
+        assert!(view.column::<f64>(&[0]).is_err());
+        assert!(view.index::<f64>([0, 0]).is_err());
+        assert!(view.columns::<f64>().is_err());
+        let bad = Device {
+            kind: 7,
+            ..Device::CPU
+        };
+        let mut view = tensor.view();
+        view.layout.device = bad;
+        assert!(unsafe { TensorView::from_c(&view) }.is_err());
+        for shape in [[usize::MAX, 2, 1], [1 << 63, 2, 1]] {
+            let view = unsafe {
+                TensorView::try_col_major(
+                    std::ptr::null(),
+                    &shape,
+                    ScalarType::F64,
+                    MatrixType::NalgebraDense,
+                )
+            };
+            assert!(view.is_err(), "{shape:?}");
+        }
+        let mut null = tensor.view();
+        null.layout.ptr = std::ptr::null();
+        assert!(unsafe { TensorView::from_c(&null) }.is_err());
+        let mut bad_dtype = tensor.view();
+        // SAFETY: C can write any `dtype`, which `from_c` must reject without reading it as an enum
+        unsafe { (&raw mut bad_dtype.layout.dtype).cast::<i32>().write(5) };
+        assert!(unsafe { TensorView::from_c(&raw const bad_dtype) }.is_err());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_vectors_convert_only_from_device_tensors() {
+        let ctx = diffsol::CudaContext::default();
+        let tensor = Tensor::from_vec(vec![1.0f64, 2.0], &[2, 1]);
+        assert!(diffsol::CudaVec::<f64>::from_tensor(tensor.view(), &ctx).is_err());
+        let v = diffsol::CudaVec::<f64>::from_vec(vec![1.0, 2.0], ctx.clone());
+        let layout = v.tensor_layout();
+        assert_eq!(layout.device.as_cuda().map(|(id, _)| id), Some(0));
+        // SAFETY: `v` holds the data of `layout` while the view is used
+        let view = unsafe { TensorView::from_layout(layout) };
+        let w = diffsol::CudaVec::<f64>::from_tensor(view, &ctx).unwrap();
+        assert_eq!(w.clone_as_vec(), vec![1.0, 2.0]);
+        let ctx5 = ctx.clone_with_nbatch(5).unwrap();
+        let w = diffsol::CudaVec::<f64>::from_tensor(view, &ctx5).unwrap();
+        assert_eq!(w.clone_as_vec(), [1.0, 2.0].repeat(5));
+    }
 
     use diffsol::{
         Context, DenseMatrix, FaerContext, FaerMat, FaerVec, NalgebraContext, NalgebraMat,
@@ -1676,5 +2215,22 @@ mod tests {
         assert_eq!(tensor.shape(), &[3]);
         assert_eq!(tensor.column::<f64>(&[]).unwrap(), &[1.0, 2.0, 3.0]);
         assert_eq!(tensor.columns::<f64>().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn views_that_c_wrote_are_checked() {
+        let values = [1.0f64, 2.0];
+        let check = |edit: &dyn Fn(&mut super::CRawLayout), expect: &str| {
+            let view = TensorView::from_slice(&values, &[2]);
+            // SAFETY: a view has the layout of `CRawLayout`, as C sees it
+            let mut c_view = unsafe { (&raw const view).cast::<super::CRawLayout>().read() };
+            edit(&mut c_view);
+            // SAFETY: the view points to `values`, and C may write any `dtype`
+            let err = unsafe { TensorView::from_c((&raw const c_view).cast()) }.unwrap_err();
+            assert!(err.to_string().contains(expect), "{err}");
+        };
+        check(&|l| l.dtype = 99, "Invalid dtype 99");
+        check(&|l| l.ndim = 0, "1 to 3 axes");
+        check(&|l| l.ndim = super::MAX_NDIM + 1, "1 to 3 axes");
     }
 }

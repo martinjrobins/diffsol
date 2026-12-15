@@ -834,6 +834,33 @@ fn invalid_callbacks_are_rejected_and_user_data_is_freed() {
     assert_eq!(frees.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn cuda_matrix_type_without_the_feature_is_rejected_and_user_data_is_freed() {
+    let (ud, frees) = new_user_data(0);
+    let err = err_string(new_callbacks(
+        f64_callbacks::desc(ud),
+        MatrixType::CudaDense { device: 0 },
+        LinearSolverType::Default,
+        OdeSolverType::Bdf,
+    ));
+    assert!(err.contains("cuda"), "{err}");
+    assert_eq!(frees.load(Ordering::SeqCst), 1);
+
+    // through C, a device that would be invalid does not hide the missing feature
+    let (ud, frees) = new_user_data(0);
+    let desc = f64_callbacks::desc(ud);
+    let ode = unsafe { diffsol_ode_new_callbacks_f64(&desc, 3, 0, 0, 1, -1) };
+    assert!(ode.is_null());
+    let message =
+        unsafe { std::ffi::CStr::from_ptr(diffsol_c::error_c::diffsol_last_error_message()) };
+    assert!(
+        message.to_str().unwrap().contains("`cuda` feature"),
+        "{message:?}"
+    );
+    assert_eq!(frees.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn c_api_constructs_solves_and_frees_user_data_once() {
     // the C enum values of MatrixType::FaerSparse (see C_SPARSE_MATRIX_TYPE),
@@ -842,8 +869,9 @@ fn c_api_constructs_solves_and_frees_user_data_once() {
 
     let (ud, frees) = new_user_data(0);
     let desc = f64_callbacks::desc(ud);
-    let ode =
-        unsafe { diffsol_ode_new_callbacks_f64(&desc, matrix_type, linear_solver, ode_solver, 1) };
+    let ode = unsafe {
+        diffsol_ode_new_callbacks_f64(&desc, matrix_type, linear_solver, ode_solver, 1, 0)
+    };
     {
         // `as_ref` checks for null, so no raw pointer is dereferenced
         let ode = unsafe { ode.as_ref() }.expect("the ODE is not null");
@@ -861,15 +889,16 @@ fn c_api_constructs_solves_and_frees_user_data_once() {
     // an invalid argument is rejected before the equations are built, and still frees
     let (ud, frees) = new_user_data(0);
     let desc = f64_callbacks::desc(ud);
-    let ode = unsafe { diffsol_ode_new_callbacks_f64(&desc, -1, linear_solver, ode_solver, 1) };
+    let ode = unsafe { diffsol_ode_new_callbacks_f64(&desc, -1, linear_solver, ode_solver, 1, 0) };
     assert!(ode.is_null());
     assert_eq!(frees.load(Ordering::SeqCst), 1);
 
     // f32
     let (ud, frees) = new_user_data(0);
     let desc: DiffsolOdeCallbacksF32 = f32_callbacks::desc(ud);
-    let ode =
-        unsafe { diffsol_ode_new_callbacks_f32(&desc, matrix_type, linear_solver, ode_solver, 1) };
+    let ode = unsafe {
+        diffsol_ode_new_callbacks_f32(&desc, matrix_type, linear_solver, ode_solver, 1, 0)
+    };
     let ode_ref = unsafe { ode.as_ref() }.expect("the ODE is not null");
     assert_eq!(ode_ref.get_scalar_type().unwrap(), ScalarType::F32);
     unsafe { diffsol_ode_free(ode) };
@@ -877,7 +906,14 @@ fn c_api_constructs_solves_and_frees_user_data_once() {
 
     // a null descriptor
     let ode = unsafe {
-        diffsol_ode_new_callbacks_f64(std::ptr::null(), matrix_type, linear_solver, ode_solver, 1)
+        diffsol_ode_new_callbacks_f64(
+            std::ptr::null(),
+            matrix_type,
+            linear_solver,
+            ode_solver,
+            1,
+            0,
+        )
     };
     assert!(ode.is_null());
 }
@@ -1759,8 +1795,9 @@ fn c_api_vjp_solves_and_frees() {
     let (matrix_type, linear_solver, ode_solver) = (0, 0, 0);
     let (ud, _) = new_user_data(0);
     let desc = f64_callbacks::desc(ud);
-    let ode =
-        unsafe { diffsol_ode_new_callbacks_f64(&desc, matrix_type, linear_solver, ode_solver, 1) };
+    let ode = unsafe {
+        diffsol_ode_new_callbacks_f64(&desc, matrix_type, linear_solver, ode_solver, 1, 0)
+    };
     // `as_ref` checks for null, so no raw pointer is dereferenced
     configure(unsafe { ode.as_ref() }.expect("the ODE is not null"));
 
@@ -1772,11 +1809,8 @@ fn c_api_vjp_solves_and_frees() {
     let status = unsafe {
         diffsol_ode_solve_vjp_fwd(
             ode,
-            r.as_ptr(),
-            1,
-            1,
-            t_eval.as_ptr(),
-            nt,
+            &TensorView::from_slice(&r, &[1, 1]),
+            &TensorView::from_slice(&t_eval, &[nt]),
             &mut solution,
             &mut checkpoint,
         )
@@ -1798,10 +1832,7 @@ fn c_api_vjp_solves_and_frees() {
         diffsol_ode_solve_vjp_bkwd(
             ode,
             checkpoint,
-            dgdu_values.as_ptr(),
-            1,
-            nt,
-            1,
+            &TensorView::from_slice(&dgdu_values, &[1, nt, 1]),
             &mut gradient,
         )
     };
@@ -1822,11 +1853,8 @@ fn c_api_vjp_solves_and_frees() {
         unsafe {
             diffsol_ode_solve_vjp_fwd(
                 ode,
-                r.as_ptr(),
-                1,
-                1,
-                t_eval.as_ptr(),
-                nt,
+                &TensorView::from_slice(&r, &[1, 1]),
+                &TensorView::from_slice(&t_eval, &[nt]),
                 &mut solution,
                 ptr::null_mut(),
             )
@@ -1835,27 +1863,11 @@ fn c_api_vjp_solves_and_frees() {
             diffsol_ode_solve_vjp_bkwd(
                 ode,
                 ptr::null(),
-                dgdu_values.as_ptr(),
-                1,
-                nt,
-                1,
+                &TensorView::from_slice(&dgdu_values, &[1, nt, 1]),
                 &mut gradient,
             )
         },
-        unsafe {
-            diffsol_ode_solve_vjp_bkwd(ode, checkpoint, ptr::null(), 1, nt, 1, &mut gradient)
-        },
-        unsafe {
-            diffsol_ode_solve_vjp_bkwd(
-                ode,
-                checkpoint,
-                dgdu_values.as_ptr(),
-                usize::MAX,
-                2,
-                1,
-                &mut gradient,
-            )
-        },
+        unsafe { diffsol_ode_solve_vjp_bkwd(ode, checkpoint, ptr::null(), &mut gradient) },
     ];
     for status in bad {
         assert_ne!(status, 0);
@@ -1865,10 +1877,7 @@ fn c_api_vjp_solves_and_frees() {
         diffsol_ode_solve_vjp_bkwd(
             ode,
             checkpoint,
-            dgdu_values.as_ptr(),
-            1,
-            nt - 1,
-            1,
+            &TensorView::from_slice(&dgdu_values[..nt - 1], &[1, nt - 1, 1]),
             &mut gradient,
         )
     };

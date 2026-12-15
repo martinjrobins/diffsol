@@ -52,7 +52,7 @@ fn make_ode(
 fn serialized_linear_solver(matrix_type: MatrixType) -> LinearSolverType {
     match matrix_type {
         MatrixType::NalgebraDense | MatrixType::FaerDense => LinearSolverType::Lu,
-        MatrixType::FaerSparse => LinearSolverType::Default,
+        _ => LinearSolverType::Default,
     }
 }
 

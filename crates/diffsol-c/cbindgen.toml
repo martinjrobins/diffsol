@@ -18,6 +18,7 @@ no_includes = true
 "feature = diffsl-cranelift" = "DIFFSOL_DIFFSL_CRANELIFT"
 "feature = diffsl-llvm" = "DIFFSOL_DIFFSL_LLVM"
 "feature = suitesparse" = "DIFFSOL_SUITESPARSE"
+"feature = cuda" = "DIFFSOL_CUDA"
 
 [export]
 # the function pointer types of the callbacks API, which only the descriptor structs use
@@ -29,3 +30,4 @@ args = "Vertical"
 [export.rename]
 # a generic name in the global C namespace
 "MAX_NDIM" = "DIFFSOL_TENSOR_MAX_NDIM"
+"Device" = "DiffsolDevice"

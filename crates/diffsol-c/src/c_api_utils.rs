@@ -104,12 +104,6 @@ pub fn valid_slice_ptr<T>(ptr: *const T, len: usize) -> bool {
     (len == 0 || !ptr.is_null()) && ptr.is_aligned() && fits
 }
 
-/// [`valid_slice_ptr`] for `f64` values.
-#[inline]
-pub fn valid_f64_ptr(ptr: *const f64, len: usize) -> bool {
-    valid_slice_ptr(ptr, len)
-}
-
 #[macro_export]
 macro_rules! c_invalid_arg {
     ($msg:expr) => {
@@ -203,18 +197,18 @@ macro_rules! c_setter_simple {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_f64_ptr;
+    use super::valid_slice_ptr;
 
     #[test]
-    fn valid_f64_ptr_checks_null_alignment_and_size() {
+    fn valid_slice_ptr_checks_null_alignment_and_size() {
         let values = [1.0f64, 2.0];
         let ptr = values.as_ptr();
-        assert!(valid_f64_ptr(ptr, 2));
-        assert!(valid_f64_ptr(std::ptr::null(), 0));
-        assert!(!valid_f64_ptr(std::ptr::null(), 1));
+        assert!(valid_slice_ptr::<f64>(ptr, 2));
+        assert!(valid_slice_ptr::<f64>(std::ptr::null(), 0));
+        assert!(!valid_slice_ptr::<f64>(std::ptr::null(), 1));
         let misaligned = (ptr as *const u8).wrapping_add(1) as *const f64;
-        assert!(!valid_f64_ptr(misaligned, 1));
-        assert!(!valid_f64_ptr(misaligned, 0));
-        assert!(!valid_f64_ptr(ptr, usize::MAX / 4));
+        assert!(!valid_slice_ptr::<f64>(misaligned, 1));
+        assert!(!valid_slice_ptr::<f64>(misaligned, 0));
+        assert!(!valid_slice_ptr::<f64>(ptr, usize::MAX / 4));
     }
 }

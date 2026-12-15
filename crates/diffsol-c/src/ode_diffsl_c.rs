@@ -107,7 +107,7 @@ unsafe fn parse_ode_new_jit_args(
         }
     };
     let (matrix_type, linear_solver, ode_solver) =
-        parse_ode_new_common_args(matrix_type, linear_solver, ode_solver)?;
+        parse_ode_new_common_args(matrix_type, None, linear_solver, ode_solver)?;
     Some((code, matrix_type, linear_solver, ode_solver))
 }
 
@@ -142,7 +142,7 @@ unsafe fn parse_ode_new_external_dynamic_args(
         }
     };
     let (matrix_type, linear_solver, ode_solver) =
-        parse_ode_new_common_args(matrix_type, linear_solver, ode_solver)?;
+        parse_ode_new_common_args(matrix_type, None, linear_solver, ode_solver)?;
     Some((path, matrix_type, linear_solver, ode_solver))
 }
 
@@ -166,7 +166,7 @@ pub unsafe extern "C" fn diffsol_ode_new_external(
     mass_state_deps_len: usize,
 ) -> *mut OdeWrapper {
     let Some((matrix_type, linear_solver, ode_solver)) =
-        parse_ode_new_common_args(matrix_type, linear_solver, ode_solver)
+        parse_ode_new_common_args(matrix_type, None, linear_solver, ode_solver)
     else {
         return ptr::null_mut();
     };

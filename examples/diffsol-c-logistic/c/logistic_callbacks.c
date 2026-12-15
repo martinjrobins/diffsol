@@ -102,10 +102,11 @@ int main(void) {
     callbacks.rhs_jac = rhs_jac;
     callbacks.init = init;
 
-    /* The last argument is nbatch, the number of lanes (copies of the system) to solve. */
+    /* The last two arguments are nbatch, the number of lanes (copies of the system) to solve,
+     * and the CUDA device, which only DIFFSOL_MATRIX_TYPE_CUDA_DENSE uses. */
     OdeWrapper *ode = diffsol_ode_new_callbacks_f64(&callbacks, DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE,
                                                     DIFFSOL_LINEAR_SOLVER_TYPE_DEFAULT,
-                                                    DIFFSOL_ODE_SOLVER_TYPE_BDF, 1);
+                                                    DIFFSOL_ODE_SOLVER_TYPE_BDF, 1, 0);
     if (ode == NULL) {
         return fail("diffsol_ode_new_callbacks_f64");
     }
@@ -118,9 +119,21 @@ int main(void) {
     const double t_eval[] = {0.0, 0.5, 1.0, 2.0, 4.0};
     const size_t n_eval = sizeof(t_eval) / sizeof(t_eval[0]);
 
-    /* params has 1 lane of 1 value. All the lanes of the ODE use a single lane of params. */
+    /* Views of the inputs. params is [1, 1]: 1 lane of 1 value, which all the lanes of the ODE
+     * use. t_eval is [n_eval]. */
+    const size_t params_shape[] = {1, 1};
+    TensorView params_view, t_eval_view;
+    if (diffsol_tensor_view_col_major((const uint8_t *)params, DIFFSOL_SCALAR_TYPE_F64, 2,
+                                      params_shape, DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE, 0,
+                                      &params_view) != DIFFSOL_OK ||
+        diffsol_tensor_view_col_major((const uint8_t *)t_eval, DIFFSOL_SCALAR_TYPE_F64, 1, &n_eval,
+                                      DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE, 0,
+                                      &t_eval_view) != DIFFSOL_OK) {
+        diffsol_ode_free(ode);
+        return fail("diffsol_tensor_view_col_major");
+    }
     SolutionWrapper *solution = NULL;
-    if (diffsol_ode_solve_dense(ode, params, 1, 1, t_eval, n_eval, &solution) != DIFFSOL_OK) {
+    if (diffsol_ode_solve_dense(ode, &params_view, &t_eval_view, &solution) != DIFFSOL_OK) {
         diffsol_ode_free(ode);
         return fail("diffsol_ode_solve_dense");
     }

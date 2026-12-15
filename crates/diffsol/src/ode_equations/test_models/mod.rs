@@ -7,6 +7,8 @@ pub mod gaussian_decay;
 pub mod heat1d;
 pub mod heat2d;
 pub mod logistic;
+#[cfg(feature = "cuda")]
+pub mod logistic_cuda;
 pub mod nonlinear_algebraic;
 pub mod nonlinear_failure;
 pub mod robertson;

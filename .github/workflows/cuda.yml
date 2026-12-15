@@ -56,6 +56,10 @@ jobs:
         sudo apt-get install -y libsuitesparse-dev cmake
     - name: Run tests - all features
       run: cargo test --verbose ${{ env.ADDITIONAL_FEATURES_FLAGS || '' }} --workspace
+    - name: C examples
+      run: |
+        cargo build -p diffsol-c --features diffsl-cranelift,cuda
+        examples/diffsol-c-logistic/c/run_examples.sh target/debug
     - name: Clippy - all features
       run: cargo clippy --verbose ${{ env.ADDITIONAL_FEATURES_FLAGS || ''}} --workspace
     - name: Install tarpaulin

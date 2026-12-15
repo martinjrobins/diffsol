@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::adjoint_checkpoint::AdjointCheckpointWrapper;
 use crate::error::DiffsolRtError;
 use crate::scalar_type::Scalar;
-use crate::tensor::{column_major_values, FromTensor, Tensor, TensorLayout, TensorView, ToTensor};
+use crate::tensor::{host_values, FromTensor, Tensor, TensorLayout, TensorView, ToTensor};
 use crate::vjp_checkpoint::VjpCheckpointWrapper;
 use crate::{
     generate_ic_option_accessors, generate_ode_option_accessors, generate_option_accessors,
@@ -186,11 +186,11 @@ where
     pub(crate) problem: OdeSolverProblem<Eqn>,
 }
 
-/// Read the times `t_eval` as `T` values. All the lanes use the same times, so `t_eval` is a 1D
-/// `[nt]` array, or a 2D `[nt, 1]` array with one lane.
+/// Read the times `t_eval` (in host or device memory) as `T` values. All the lanes use the same
+/// times, so `t_eval` is a 1D `[nt]` array, or a 2D `[nt, 1]` array with one lane.
 fn read_times<T: Scalar>(times: TensorView<'_>) -> Result<Vec<T>, DiffsolRtError> {
     match times.shape() {
-        [_] | [_, 1] => column_major_values(times).map_err(|e| e.named("t_eval")),
+        [_] | [_, 1] => host_values(times).map_err(|e| e.named("t_eval")),
         shape => {
             let message = format!("Expected an [nt] or an [nt, 1] array, got the shape {shape:?}");
             Err(DiffsolRtError::from(DiffsolError::Other(message)).named("t_eval"))
@@ -353,7 +353,7 @@ where
     for<'b> &'b M: MatrixRef<M>,
 {
     fn matrix_type(&self) -> MatrixType {
-        MatrixType::from_diffsol::<M>()
+        M::matrix_type(self.problem.context())
     }
 
     fn nstates(&self) -> usize {
@@ -377,7 +377,7 @@ where
     }
 
     fn check(&self, linear_solver: LinearSolverType) -> Result<(), DiffsolRtError> {
-        validate_linear_solver::<M>(linear_solver)
+        validate_linear_solver::<M>(self.problem.context(), linear_solver)
     }
 
     fn set_atol(&mut self, atol: f64) {
