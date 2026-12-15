@@ -7,6 +7,7 @@ use crate::matrix_type::MatrixType;
 const MATRIX_TYPE_NALGEBRA: &[u8] = b"nalgebra_dense\0";
 const MATRIX_TYPE_FAER: &[u8] = b"faer_dense\0";
 const MATRIX_TYPE_FAER_SPARSE: &[u8] = b"faer_sparse\0";
+const MATRIX_TYPE_CUDA_DENSE: &[u8] = b"cuda_dense\0";
 
 /// The C value of `MatrixType::NalgebraDense`.
 pub const DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE: i32 = 0;
@@ -14,14 +15,49 @@ pub const DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE: i32 = 0;
 pub const DIFFSOL_MATRIX_TYPE_FAER_DENSE: i32 = 1;
 /// The C value of `MatrixType::FaerSparse`.
 pub const DIFFSOL_MATRIX_TYPE_FAER_SPARSE: i32 = 2;
+/// The C value of `MatrixType::CudaDense`. It is valid in all builds, but an ODE with it can only
+/// be made with the `cuda` feature.
+pub const DIFFSOL_MATRIX_TYPE_CUDA_DENSE: i32 = 3;
 
+/// The matrix type of the C value `value`, with device 0 for `CudaDense`.
 pub(crate) fn matrix_type_from_i32(value: i32) -> Option<MatrixType> {
     match value {
         DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE => Some(MatrixType::NalgebraDense),
         DIFFSOL_MATRIX_TYPE_FAER_DENSE => Some(MatrixType::FaerDense),
         DIFFSOL_MATRIX_TYPE_FAER_SPARSE => Some(MatrixType::FaerSparse),
+        DIFFSOL_MATRIX_TYPE_CUDA_DENSE => Some(MatrixType::CudaDense { device: 0 }),
         _ => None,
     }
+}
+
+/// The matrix type of the C value `matrix_type`, on the CUDA device `device` for `CudaDense`
+/// (ignored otherwise). Sets the error and returns `None` if either is invalid.
+pub(crate) fn matrix_type_with_device(matrix_type: i32, device: i32) -> Option<MatrixType> {
+    let Some(mut matrix_type) = matrix_type_from_i32(matrix_type) else {
+        c_invalid_arg!("invalid matrix_type");
+        return None;
+    };
+    if let MatrixType::CudaDense { device: d } = &mut matrix_type {
+        match usize::try_from(device) {
+            Ok(device) if device_exists(device) => *d = device,
+            _ => {
+                c_invalid_arg!(&format!("invalid device {device}"));
+                return None;
+            }
+        }
+    }
+    Some(matrix_type)
+}
+
+#[cfg(feature = "cuda")]
+fn device_exists(device: usize) -> bool {
+    cudarc::driver::CudaContext::device_count().is_ok_and(|n| device < n as usize)
+}
+
+/// Without the `cuda` feature, constructing the ODE reports the missing feature.
+#[cfg(not(feature = "cuda"))]
+fn device_exists(_: usize) -> bool {
+    true
 }
 
 pub(crate) fn matrix_type_to_i32(value: MatrixType) -> i32 {
@@ -29,6 +65,7 @@ pub(crate) fn matrix_type_to_i32(value: MatrixType) -> i32 {
         MatrixType::NalgebraDense => DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE,
         MatrixType::FaerDense => DIFFSOL_MATRIX_TYPE_FAER_DENSE,
         MatrixType::FaerSparse => DIFFSOL_MATRIX_TYPE_FAER_SPARSE,
+        MatrixType::CudaDense { .. } => DIFFSOL_MATRIX_TYPE_CUDA_DENSE,
     }
 }
 
@@ -39,7 +76,7 @@ pub(crate) fn matrix_type_to_i32(value: MatrixType) -> i32 {
 /// caller-provided pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_matrix_type_count() -> usize {
-    3
+    4
 }
 
 /// Return whether a matrix type enum value is valid.
@@ -68,6 +105,7 @@ pub unsafe extern "C" fn diffsol_matrix_type_name(value: i32) -> *const c_char {
         Some(MatrixType::NalgebraDense) => MATRIX_TYPE_NALGEBRA.as_ptr() as *const c_char,
         Some(MatrixType::FaerDense) => MATRIX_TYPE_FAER.as_ptr() as *const c_char,
         Some(MatrixType::FaerSparse) => MATRIX_TYPE_FAER_SPARSE.as_ptr() as *const c_char,
+        Some(MatrixType::CudaDense { .. }) => MATRIX_TYPE_CUDA_DENSE.as_ptr() as *const c_char,
         None => {
             c_invalid_arg!("invalid matrix_type");
             ptr::null()

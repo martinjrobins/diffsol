@@ -273,6 +273,11 @@ impl CudaContext {
         Self::from_stream(stream, kernels, sms)
     }
 
+    /// The ordinal of the device of this context.
+    pub fn ordinal(&self) -> usize {
+        self.stream.context().ordinal()
+    }
+
     /// Creates a new context on the given device, using its default stream.
     pub fn new(ordinal: usize) -> Result<Self, LaError> {
         let (device, kernels, sms) = Self::get_device_and_kernels(ordinal)?;

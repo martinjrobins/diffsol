@@ -94,11 +94,6 @@ pub fn null_err_at<T>(ptr: *const T, msg: &str, file: &'static str, line: u32) -
     }
 }
 
-#[inline]
-pub fn valid_f64_ptr(ptr: *const f64, len: usize) -> bool {
-    len == 0 || !ptr.is_null()
-}
-
 #[macro_export]
 macro_rules! c_invalid_arg {
     ($msg:expr) => {

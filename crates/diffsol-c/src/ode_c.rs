@@ -1,50 +1,20 @@
-use crate::c_api_utils::{valid_f64_ptr, DIFFSOL_BAD_ARG, DIFFSOL_ERR, DIFFSOL_OK};
+use crate::c_api_utils::{DIFFSOL_BAD_ARG, DIFFSOL_ERR, DIFFSOL_OK};
+use crate::error::DiffsolRtError;
 use crate::linear_solver_type_c::{linear_solver_from_i32, linear_solver_to_i32};
-use crate::matrix_type_c::matrix_type_from_i32;
 use crate::matrix_type_c::matrix_type_to_i32;
+use crate::matrix_type_c::matrix_type_with_device;
 use crate::ode::OdeWrapper;
 use crate::ode_solver_type_c::{ode_solver_from_i32, ode_solver_to_i32};
-use crate::scalar_type::ScalarType;
 use crate::solution_wrapper::SolutionWrapper;
 use crate::tensor::{Tensor, TensorView};
 use crate::vjp_checkpoint::VjpCheckpointWrapper;
 use crate::{c_error, c_invalid_arg};
 
-fn boxed_tensor(tensor: Tensor) -> *mut Tensor {
-    Box::into_raw(Box::new(tensor))
-}
-
-/// Return true if `ptr` can point to `len * nlanes` `f64` values: the count does not overflow,
-/// and `ptr` is not null unless the count is zero.
-fn valid_lanes_ptr(ptr: *const f64, len: usize, nlanes: usize) -> bool {
-    nlanes
-        .checked_mul(len)
-        .is_some_and(|count| valid_f64_ptr(ptr, count))
-}
-
-/// View `len * nlanes` `f64` values at `ptr` as a column-major `[len, nlanes]` array: lane `b`,
-/// value `k` is at index `b * len + k`.
-///
-/// # Safety
-/// `ptr` must point to `len * nlanes` valid `f64` values (see `valid_lanes_ptr`), which stay
-/// valid and do not change during `'a`.
-unsafe fn lanes_view<'a>(ptr: *const f64, len: usize, nlanes: usize) -> TensorView<'a> {
-    // SAFETY: the caller guarantees the values
-    unsafe { TensorView::new_col_major(ptr as *const u8, &[len, nlanes], ScalarType::F64) }
-}
-
-/// View `len` `f64` values at `ptr` as a `[len]` array.
-///
-/// # Safety
-/// `ptr` must point to `len` valid `f64` values (see `valid_f64_ptr`), which stay valid and do
-/// not change during `'a`.
-unsafe fn times_view<'a>(ptr: *const f64, len: usize) -> TensorView<'a> {
-    // SAFETY: the caller guarantees the values
-    unsafe { TensorView::new_col_major(ptr as *const u8, &[len], ScalarType::F64) }
-}
-
+/// Parse the enum values of an ODE constructor. `device` is only used, and checked, for the
+/// `cuda_dense` matrix type.
 pub(crate) fn parse_ode_new_common_args(
     matrix_type: i32,
+    device: i32,
     linear_solver: i32,
     ode_solver: i32,
 ) -> Option<(
@@ -52,13 +22,7 @@ pub(crate) fn parse_ode_new_common_args(
     crate::linear_solver_type::LinearSolverType,
     crate::ode_solver_type::OdeSolverType,
 )> {
-    let matrix_type = match matrix_type_from_i32(matrix_type) {
-        Some(value) => value,
-        None => {
-            c_invalid_arg!("invalid matrix_type");
-            return None;
-        }
-    };
+    let matrix_type = matrix_type_with_device(matrix_type, device)?;
     let linear_solver = match linear_solver_from_i32(linear_solver) {
         Some(value) => value,
         None => {
@@ -154,349 +118,191 @@ pub unsafe extern "C" fn diffsol_ode_get_options(
     DIFFSOL_OK
 }
 
+/// Read the input views `$view` that C code passed, or report the error and return
+/// `DIFFSOL_BAD_ARG` from the calling function.
+macro_rules! read_views {
+    ($fn_name:literal, $($view:ident),+) => {
+        $(
+            // SAFETY: the C caller guarantees the view and its data during the call
+            let $view = match unsafe { TensorView::from_c($view) } {
+                Ok(view) => view,
+                Err(err) => {
+                    let arg = stringify!($view);
+                    c_invalid_arg!(&format!("{}: invalid `{arg}`: {err}", $fn_name));
+                    return DIFFSOL_BAD_ARG;
+                }
+            };
+        )+
+    };
+}
+
 /// Evaluate the initial condition for an ODE.
 ///
-/// `params_ptr` holds a column-major `[params_len, params_lanes]` array: `params_lanes` lanes of
-/// `params_len` values each, with lane `b`, parameter `k` at `b * params_len + k`.
-/// `params_lanes` must be the number of lanes of the ODE (`diffsol_ode_get_nbatch`) or 1. One
-/// lane of parameters is used for all the lanes. All the functions that take lanes of values use
-/// this layout.
+/// `params` is a `[nparams, nlanes]` array: lane `b` is the parameters of lane `b` of the ODE.
+/// `nlanes` must be the number of lanes of the ODE (`diffsol_ode_get_nbatch`) or 1; one lane of
+/// parameters is used for all the lanes. Its scalar type must be that of the ODE for a CUDA ODE,
+/// where it must also be in device memory. diffsol waits for the stream of the view before it
+/// reads the values. All the functions that take lanes of values use this layout.
+/// `diffsol_tensor_view_col_major`, with the matrix type and device of the ODE, makes a view.
 ///
 /// The result is a `[nstates, nbatch]` array.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`
-/// must be either null with `params_len * params_lanes == 0` or point to
-/// `params_len * params_lanes` readable `f64` values. `out_tensor` must be a valid,
-/// writable pointer.
+/// `ode` must be a valid mutable pointer created by this library. Each view must be valid, with
+/// data that stays valid and unchanged during the call. `out_tensor` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_y0(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
+    params: *const TensorView,
     out_tensor: *mut *mut Tensor,
 ) -> i32 {
-    if ode.is_null()
-        || out_tensor.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-    {
+    if ode.is_null() || out_tensor.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_y0");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values, and the view lives only during the call
-    let params = unsafe { lanes_view(params_ptr, params_len, params_lanes) };
+    read_views!("diffsol_ode_y0", params);
     let ode = unsafe { &mut *ode };
-    match ode.y0(params) {
-        Ok(tensor) => {
-            let boxed = boxed_tensor(tensor);
-            unsafe {
-                *out_tensor = boxed;
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    write_boxed(ode.y0(params), out_tensor)
 }
 
 /// Evaluate the ODE right-hand side at a given time and state.
 ///
-/// `params_ptr` and `y_ptr` hold lanes of values, as for `diffsol_ode_y0`. The result is a
+/// `params` and `y` hold lanes of values, as for `diffsol_ode_y0`. The result is a
 /// `[nstates, nbatch]` array.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`
-/// and `y_ptr` must point to readable `f64` buffers of `len * lanes` values,
-/// unless that count is zero. `out_tensor` must be writable.
+/// As for `diffsol_ode_y0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_rhs(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
+    params: *const TensorView,
     t: f64,
-    y_ptr: *const f64,
-    y_len: usize,
-    y_lanes: usize,
+    y: *const TensorView,
     out_tensor: *mut *mut Tensor,
 ) -> i32 {
-    if ode.is_null()
-        || out_tensor.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-        || !valid_lanes_ptr(y_ptr, y_len, y_lanes)
-    {
+    if ode.is_null() || out_tensor.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_rhs");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values of each input, and the views live only during
-    // the call
-    let (params, y) = unsafe {
-        (
-            lanes_view(params_ptr, params_len, params_lanes),
-            lanes_view(y_ptr, y_len, y_lanes),
-        )
-    };
+    read_views!("diffsol_ode_rhs", params, y);
     let ode = unsafe { &mut *ode };
-    match ode.rhs(params, t, y) {
-        Ok(tensor) => {
-            let boxed = boxed_tensor(tensor);
-            unsafe {
-                *out_tensor = boxed;
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    write_boxed(ode.rhs(params, t, y), out_tensor)
 }
 
 /// Evaluate the ODE Jacobian-vector product at a given time and state.
 ///
-/// `params_ptr`, `y_ptr` and `v_ptr` hold lanes of values, as for `diffsol_ode_y0`. The result
-/// is a `[nstates, nbatch]` array.
+/// `params`, `y` and `v` hold lanes of values, as for `diffsol_ode_y0`. The result is a
+/// `[nstates, nbatch]` array.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`,
-/// `y_ptr`, and `v_ptr` must point to readable `f64` buffers of `len * lanes`
-/// values, unless that count is zero. `out_tensor` must be writable.
+/// As for `diffsol_ode_y0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_rhs_jac_mul(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
+    params: *const TensorView,
     t: f64,
-    y_ptr: *const f64,
-    y_len: usize,
-    y_lanes: usize,
-    v_ptr: *const f64,
-    v_len: usize,
-    v_lanes: usize,
+    y: *const TensorView,
+    v: *const TensorView,
     out_tensor: *mut *mut Tensor,
 ) -> i32 {
-    if ode.is_null()
-        || out_tensor.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-        || !valid_lanes_ptr(y_ptr, y_len, y_lanes)
-        || !valid_lanes_ptr(v_ptr, v_len, v_lanes)
-    {
+    if ode.is_null() || out_tensor.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_rhs_jac_mul");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values of each input, and the views live only during
-    // the call
-    let (params, y, v) = unsafe {
-        (
-            lanes_view(params_ptr, params_len, params_lanes),
-            lanes_view(y_ptr, y_len, y_lanes),
-            lanes_view(v_ptr, v_len, v_lanes),
-        )
-    };
+    read_views!("diffsol_ode_rhs_jac_mul", params, y, v);
     let ode = unsafe { &mut *ode };
-    match ode.rhs_jac_mul(params, t, y, v) {
-        Ok(tensor) => {
-            let boxed = boxed_tensor(tensor);
-            unsafe {
-                *out_tensor = boxed;
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    write_boxed(ode.rhs_jac_mul(params, t, y, v), out_tensor)
 }
 
 /// Solve an ODE up to a final time.
 ///
-/// `params_ptr` holds lanes of parameters, as for `diffsol_ode_y0`.
+/// `params` holds lanes of parameters, as for `diffsol_ode_y0`.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`
-/// must point to `params_len * params_lanes` readable `f64` values unless that
-/// count is zero. `out_solution` must be a valid, writable pointer.
+/// As for `diffsol_ode_y0`, with `out_solution` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_solve(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
+    params: *const TensorView,
     final_time: f64,
     out_solution: *mut *mut SolutionWrapper,
 ) -> i32 {
-    if ode.is_null()
-        || out_solution.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-    {
+    if ode.is_null() || out_solution.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_solve");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values, and the view lives only during the call
-    let params = unsafe { lanes_view(params_ptr, params_len, params_lanes) };
+    read_views!("diffsol_ode_solve", params);
     let ode = unsafe { &mut *ode };
-    match ode.solve(params, final_time) {
-        Ok(new_solution) => {
-            unsafe {
-                *out_solution = Box::into_raw(Box::new(new_solution));
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    write_boxed(ode.solve(params, final_time), out_solution)
 }
 
 /// Solve an ODE and sample the solution at requested times.
 ///
-/// `params_ptr` holds lanes of parameters, as for `diffsol_ode_y0`. All the lanes use the same
-/// `t_eval` times.
+/// `params` holds lanes of parameters, as for `diffsol_ode_y0`. `t_eval` is a `[nt]` array of
+/// times in host or device memory, the same for all the lanes.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`
-/// must point to `params_len * params_lanes` readable `f64` values and `t_eval_ptr`
-/// to `t_eval_len` readable `f64` values, unless the count is zero. `out_solution`
-/// must be writable.
+/// As for `diffsol_ode_y0`, with `out_solution` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_solve_dense(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
-    t_eval_ptr: *const f64,
-    t_eval_len: usize,
+    params: *const TensorView,
+    t_eval: *const TensorView,
     out_solution: *mut *mut SolutionWrapper,
 ) -> i32 {
-    if ode.is_null()
-        || out_solution.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-        || !valid_f64_ptr(t_eval_ptr, t_eval_len)
-    {
+    if ode.is_null() || out_solution.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_solve_dense");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values of each input, and the views live only during
-    // the call
-    let (params, t_eval) = unsafe {
-        (
-            lanes_view(params_ptr, params_len, params_lanes),
-            times_view(t_eval_ptr, t_eval_len),
-        )
-    };
+    read_views!("diffsol_ode_solve_dense", params, t_eval);
     let ode = unsafe { &mut *ode };
-    match ode.solve_dense(params, t_eval) {
-        Ok(new_solution) => {
-            unsafe {
-                *out_solution = Box::into_raw(Box::new(new_solution));
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    write_boxed(ode.solve_dense(params, t_eval), out_solution)
 }
 
 /// Solve an ODE and sample forward sensitivities at requested times.
 ///
-/// `params_ptr` holds lanes of parameters, as for `diffsol_ode_y0`. All the lanes use the same
-/// `t_eval` times.
+/// `params` and `t_eval` are as for `diffsol_ode_solve_dense`.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`
-/// must point to `params_len * params_lanes` readable `f64` values and `t_eval_ptr`
-/// to `t_eval_len` readable `f64` values, unless the count is zero. `out_solution`
-/// must be writable.
+/// As for `diffsol_ode_y0`, with `out_solution` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
-    t_eval_ptr: *const f64,
-    t_eval_len: usize,
+    params: *const TensorView,
+    t_eval: *const TensorView,
     out_solution: *mut *mut SolutionWrapper,
 ) -> i32 {
-    if ode.is_null()
-        || out_solution.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-        || !valid_f64_ptr(t_eval_ptr, t_eval_len)
-    {
+    if ode.is_null() || out_solution.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_solve_fwd_sens");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values of each input, and the views live only during
-    // the call
-    let (params, t_eval) = unsafe {
-        (
-            lanes_view(params_ptr, params_len, params_lanes),
-            times_view(t_eval_ptr, t_eval_len),
-        )
-    };
+    read_views!("diffsol_ode_solve_fwd_sens", params, t_eval);
     let ode = unsafe { &mut *ode };
-    match ode.solve_fwd_sens(params, t_eval) {
-        Ok(new_solution) => {
-            unsafe {
-                *out_solution = Box::into_raw(Box::new(new_solution));
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    write_boxed(ode.solve_fwd_sens(params, t_eval), out_solution)
 }
 
 /// Solve an ODE at requested times, and keep the solver state after each step for a later
 /// reverse-mode pass with `diffsol_ode_solve_vjp_bkwd`.
 ///
-/// `params_ptr` holds lanes of parameters, as for `diffsol_ode_y0`. All the lanes use the same
-/// `t_eval` times. On success, `out_solution` receives a solution (free it with
-/// `diffsol_solution_wrapper_free`) and `out_checkpoint` a checkpoint (free it with
-/// `diffsol_vjp_checkpoint_free`).
+/// `params` and `t_eval` are as for `diffsol_ode_solve_dense`. On success, `out_solution`
+/// receives a solution (free it with `diffsol_solution_wrapper_free`) and `out_checkpoint` a
+/// checkpoint (free it with `diffsol_vjp_checkpoint_free`).
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. `params_ptr`
-/// must point to `params_len * params_lanes` readable `f64` values and `t_eval_ptr`
-/// to `t_eval_len` readable `f64` values, unless the count is zero. `out_solution` and
-/// `out_checkpoint` must be writable.
+/// As for `diffsol_ode_y0`, with `out_solution` and `out_checkpoint` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
     ode: *mut OdeWrapper,
-    params_ptr: *const f64,
-    params_len: usize,
-    params_lanes: usize,
-    t_eval_ptr: *const f64,
-    t_eval_len: usize,
+    params: *const TensorView,
+    t_eval: *const TensorView,
     out_solution: *mut *mut SolutionWrapper,
     out_checkpoint: *mut *mut VjpCheckpointWrapper,
 ) -> i32 {
-    if ode.is_null()
-        || out_solution.is_null()
-        || out_checkpoint.is_null()
-        || !valid_lanes_ptr(params_ptr, params_len, params_lanes)
-        || !valid_f64_ptr(t_eval_ptr, t_eval_len)
-    {
+    if ode.is_null() || out_solution.is_null() || out_checkpoint.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_solve_vjp_fwd");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values of each input, and the views live only during
-    // the call
-    let (params, t_eval) = unsafe {
-        (
-            lanes_view(params_ptr, params_len, params_lanes),
-            times_view(t_eval_ptr, t_eval_len),
-        )
-    };
+    read_views!("diffsol_ode_solve_vjp_fwd", params, t_eval);
     let ode = unsafe { &mut *ode };
     match ode.solve_vjp_fwd(params, t_eval) {
         Ok((solution, checkpoint)) => {
@@ -516,56 +322,43 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
 /// Pull the gradient of a scalar objective with respect to the model outputs back through the
 /// steps of a forward pass of `diffsol_ode_solve_vjp_fwd`, to the parameters.
 ///
-/// `dgdu_ptr` holds a column-major `[nout, nt, dgdu_lanes]` array: lane `l`, time `i`, output
-/// `k` is at index `(l * nt + i) * nout + k`, with `nt` the number of times of the forward
-/// pass. `dgdu_lanes` is `ndirections * nbatch`, for `ndirections` objectives (directions) in
-/// one backward pass: lane `l = b * ndirections + d` is direction `d` of batch lane `b`.
-/// `dgdu_lanes` can also be 1, for one direction with the same values in all the batch lanes.
-/// On success, `out_tensor` receives a `[nparams, ndirections, nbatch]` gradient array (free it
-/// with `diffsol_tensor_free`).
+/// `dgdu` is a `[nout, nt, nlanes]` array, with `nt` the number of times of the forward pass.
+/// `nlanes` is `ndirections * nbatch`, for `ndirections` objectives (directions) in one backward
+/// pass: lane `l = b * ndirections + d` is direction `d` of batch lane `b`. `nlanes` can also be
+/// 1, for one direction with the same values in all the batch lanes. On success, `out_tensor`
+/// receives a `[nparams, ndirections, nbatch]` gradient array (free it with
+/// `diffsol_tensor_free`).
 ///
 /// The backward pass uses the method and the linear solver of the forward pass. The checkpoint
 /// does not change, so it can be used again.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library and `checkpoint` a valid
-/// pointer returned by `diffsol_ode_solve_vjp_fwd` for this ODE. `dgdu_ptr` must point to
-/// `nout * nt * dgdu_lanes` readable `f64` values, unless the count is zero. `out_tensor` must
-/// be writable.
+/// As for `diffsol_ode_y0`, and `checkpoint` must be a valid pointer returned by
+/// `diffsol_ode_solve_vjp_fwd` for this ODE.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
     ode: *mut OdeWrapper,
     checkpoint: *const VjpCheckpointWrapper,
-    dgdu_ptr: *const f64,
-    nout: usize,
-    nt: usize,
-    dgdu_lanes: usize,
+    dgdu: *const TensorView,
     out_tensor: *mut *mut Tensor,
 ) -> i32 {
-    if ode.is_null()
-        || checkpoint.is_null()
-        || out_tensor.is_null()
-        || !nout
-            .checked_mul(nt)
-            .is_some_and(|len| valid_lanes_ptr(dgdu_ptr, len, dgdu_lanes))
-    {
+    if ode.is_null() || checkpoint.is_null() || out_tensor.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_solve_vjp_bkwd");
         return DIFFSOL_BAD_ARG;
     }
-    // SAFETY: the C caller guarantees the values, and the view lives only during the call
-    let dgdu_eval = unsafe {
-        TensorView::new_col_major(
-            dgdu_ptr as *const u8,
-            &[nout, nt, dgdu_lanes],
-            ScalarType::F64,
-        )
-    };
+    read_views!("diffsol_ode_solve_vjp_bkwd", dgdu);
     let (ode, checkpoint) = unsafe { (&mut *ode, &*checkpoint) };
-    match ode.solve_vjp_bkwd(checkpoint, dgdu_eval) {
-        Ok(gradient) => {
-            unsafe {
-                *out_tensor = boxed_tensor(gradient);
-            }
+    write_boxed(ode.solve_vjp_bkwd(checkpoint, dgdu), out_tensor)
+}
+
+/// Write `result` to `out` (owned by the caller), or set the error.
+///
+/// # Safety
+/// `out` must be writable.
+unsafe fn write_boxed<T>(result: Result<T, DiffsolRtError>, out: *mut *mut T) -> i32 {
+    match result {
+        Ok(value) => {
+            unsafe { *out = Box::into_raw(Box::new(value)) };
             DIFFSOL_OK
         }
         Err(err) => {
@@ -1210,6 +1003,12 @@ pub unsafe extern "C" fn diffsol_ode_set_param_atol(
     }
 }
 
+/// A one-lane `[len, 1]` view of `values`, for the tests.
+#[cfg(test)]
+fn lanes(values: &[f64]) -> TensorView<'_> {
+    TensorView::from_slice(values, &[values.len(), 1])
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -1363,7 +1162,7 @@ mod tests {
     fn c_api_reports_enum_metadata() {
         clear_last_error();
         unsafe {
-            assert_eq!(diffsol_matrix_type_count(), 3);
+            assert_eq!(diffsol_matrix_type_count(), 4);
             assert_eq!(diffsol_ode_solver_type_count(), 4);
             assert_eq!(diffsol_linear_solver_type_count(), 3);
             assert_eq!(diffsol_scalar_type_count(), 2);
@@ -1421,7 +1220,7 @@ mod tests {
         clear_last_error();
         unsafe {
             let mut out_tensor = ptr::null_mut();
-            let status = diffsol_ode_y0(ptr::null_mut(), ptr::null(), 0, 1, &mut out_tensor);
+            let status = diffsol_ode_y0(ptr::null_mut(), ptr::null(), &mut out_tensor);
             assert_eq!(status, DIFFSOL_BAD_ARG);
             assert!(out_tensor.is_null());
             assert_last_error_contains("invalid arguments to diffsol_ode_y0");
@@ -1573,24 +1372,14 @@ mod tests {
 
             let mut y0_ptr = ptr::null_mut();
             assert_eq!(
-                diffsol_ode_y0(ode, params.as_ptr(), params.len(), 1, &mut y0_ptr),
+                diffsol_ode_y0(ode, &lanes(&params), &mut y0_ptr),
                 DIFFSOL_OK
             );
             assert_eq!(ffi_read_tensor_vector(y0_ptr), vec![LOGISTIC_X0]);
 
             let mut rhs_ptr = ptr::null_mut();
             assert_eq!(
-                diffsol_ode_rhs(
-                    ode,
-                    params.as_ptr(),
-                    params.len(),
-                    1,
-                    0.0,
-                    y.as_ptr(),
-                    y.len(),
-                    1,
-                    &mut rhs_ptr,
-                ),
+                diffsol_ode_rhs(ode, &lanes(&params), 0.0, &lanes(&y), &mut rhs_ptr,),
                 DIFFSOL_OK
             );
             assert_close(
@@ -1604,16 +1393,10 @@ mod tests {
             assert_eq!(
                 diffsol_ode_rhs_jac_mul(
                     ode,
-                    params.as_ptr(),
-                    params.len(),
-                    1,
+                    &lanes(&params),
                     0.0,
-                    y.as_ptr(),
-                    y.len(),
-                    1,
-                    v.as_ptr(),
-                    v.len(),
-                    1,
+                    &lanes(&y),
+                    &lanes(&v),
                     &mut rhs_jac_mul_ptr,
                 ),
                 DIFFSOL_OK
@@ -1627,14 +1410,7 @@ mod tests {
 
             let mut solve_solution_ptr: *mut SolutionWrapper = ptr::null_mut();
             assert_eq!(
-                diffsol_ode_solve(
-                    ode,
-                    params.as_ptr(),
-                    params.len(),
-                    1,
-                    1e-9,
-                    &mut solve_solution_ptr
-                ),
+                diffsol_ode_solve(ode, &lanes(&params), 1e-9, &mut solve_solution_ptr),
                 DIFFSOL_OK
             );
             assert!(!solve_solution_ptr.is_null());
@@ -1678,11 +1454,8 @@ mod tests {
             assert_eq!(
                 diffsol_ode_solve_dense(
                     ode,
-                    params.as_ptr(),
-                    params.len(),
-                    1,
-                    t_eval.as_ptr(),
-                    t_eval.len(),
+                    &lanes(&params),
+                    &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                     &mut solution_ptr,
                 ),
                 DIFFSOL_OK
@@ -1727,11 +1500,8 @@ mod tests {
             assert_eq!(
                 diffsol_ode_solve_dense(
                     hybrid_ode,
-                    params.as_ptr(),
-                    params.len(),
-                    1,
-                    hybrid_t_eval.as_ptr(),
-                    hybrid_t_eval.len(),
+                    &lanes(&params),
+                    &TensorView::from_slice(&hybrid_t_eval, &[hybrid_t_eval.len()]),
                     &mut hybrid_solution_ptr,
                 ),
                 DIFFSOL_OK
@@ -1788,11 +1558,8 @@ mod tests {
             assert_eq!(
                 diffsol_ode_solve_fwd_sens(
                     analysis_ode,
-                    params.as_ptr(),
-                    params.len(),
-                    1,
-                    t_eval.as_ptr(),
-                    t_eval.len(),
+                    &lanes(&params),
+                    &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                     &mut sens_solution_ptr,
                 ),
                 DIFFSOL_OK
@@ -1899,7 +1666,7 @@ mod external_dynamic_tests {
             let params = [2.0_f64];
             let mut y0_ptr = ptr::null_mut();
             assert_eq!(
-                diffsol_ode_y0(ode, params.as_ptr(), params.len(), 1, &mut y0_ptr),
+                diffsol_ode_y0(ode, &lanes(&params), &mut y0_ptr),
                 DIFFSOL_OK
             );
             assert_eq!(ffi_read_tensor_vector(y0_ptr), vec![LOGISTIC_X0]);
@@ -2176,24 +1943,14 @@ mod jit_tests {
 
                 let mut y0_ptr = ptr::null_mut();
                 assert_eq!(
-                    diffsol_ode_y0(ode, params.as_ptr(), params.len(), 1, &mut y0_ptr),
+                    diffsol_ode_y0(ode, &lanes(&params), &mut y0_ptr),
                     DIFFSOL_OK
                 );
                 assert_eq!(ffi_read_tensor_vector(y0_ptr), vec![LOGISTIC_X0]);
 
                 let mut rhs_ptr = ptr::null_mut();
                 assert_eq!(
-                    diffsol_ode_rhs(
-                        ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        0.0,
-                        y.as_ptr(),
-                        y.len(),
-                        1,
-                        &mut rhs_ptr,
-                    ),
+                    diffsol_ode_rhs(ode, &lanes(&params), 0.0, &lanes(&y), &mut rhs_ptr,),
                     DIFFSOL_OK
                 );
                 assert_close(
@@ -2207,16 +1964,10 @@ mod jit_tests {
                 assert_eq!(
                     diffsol_ode_rhs_jac_mul(
                         ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
+                        &lanes(&params),
                         0.0,
-                        y.as_ptr(),
-                        y.len(),
-                        1,
-                        v.as_ptr(),
-                        v.len(),
-                        1,
+                        &lanes(&y),
+                        &lanes(&v),
                         &mut rhs_jac_mul_ptr,
                     ),
                     DIFFSOL_OK
@@ -2237,11 +1988,8 @@ mod jit_tests {
                 assert_eq!(
                     diffsol_ode_solve_dense(
                         ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        t_eval.as_ptr(),
-                        t_eval.len(),
+                        &lanes(&params),
+                        &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                         &mut solution_ptr,
                     ),
                     DIFFSOL_OK
@@ -2294,11 +2042,8 @@ mod jit_tests {
                     assert_eq!(
                         diffsol_ode_solve_fwd_sens(
                             analysis_ode,
-                            params.as_ptr(),
-                            params.len(),
-                            1,
-                            t_eval.as_ptr(),
-                            t_eval.len(),
+                            &lanes(&params),
+                            &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                             &mut sens_solution_ptr,
                         ),
                         DIFFSOL_OK
@@ -2432,19 +2177,15 @@ mod jit_tests {
 
             let mut out_tensor = ptr::null_mut();
             assert_eq!(
-                diffsol_ode_y0(ptr::null_mut(), ptr::null(), 0, 1, &mut out_tensor),
+                diffsol_ode_y0(ptr::null_mut(), ptr::null(), &mut out_tensor),
                 DIFFSOL_BAD_ARG
             );
             assert_eq!(
                 diffsol_ode_rhs(
                     ptr::null_mut(),
                     ptr::null(),
-                    0,
-                    1,
                     0.0,
                     ptr::null(),
-                    0,
-                    1,
                     &mut out_tensor,
                 ),
                 DIFFSOL_BAD_ARG
@@ -2453,15 +2194,9 @@ mod jit_tests {
                 diffsol_ode_rhs_jac_mul(
                     ptr::null_mut(),
                     ptr::null(),
-                    0,
-                    1,
                     0.0,
                     ptr::null(),
-                    0,
-                    1,
                     ptr::null(),
-                    0,
-                    1,
                     &mut out_tensor,
                 ),
                 DIFFSOL_BAD_ARG
@@ -2533,14 +2268,7 @@ mod jit_tests {
                 let params = [2.0f64];
                 let mut solution_ptr: *mut SolutionWrapper = ptr::null_mut();
                 assert_eq!(
-                    diffsol_ode_solve(
-                        ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        1.0,
-                        &mut solution_ptr
-                    ),
+                    diffsol_ode_solve(ode, &lanes(&params), 1.0, &mut solution_ptr),
                     DIFFSOL_OK
                 );
                 ffi_free_solution(solution_ptr);
@@ -2550,11 +2278,8 @@ mod jit_tests {
                 assert_eq!(
                     diffsol_ode_solve_dense(
                         ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        t_eval.as_ptr(),
-                        t_eval.len(),
+                        &lanes(&params),
+                        &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                         &mut dense_solution_ptr,
                     ),
                     DIFFSOL_OK
@@ -2566,36 +2291,20 @@ mod jit_tests {
                 let v = [3.0f64];
                 let mut out_tensor = ptr::null_mut();
                 assert_eq!(
-                    diffsol_ode_y0(ode, no_params.as_ptr(), no_params.len(), 1, &mut out_tensor),
+                    diffsol_ode_y0(ode, &lanes(&no_params), &mut out_tensor),
                     DIFFSOL_ERR
                 );
                 assert_eq!(
-                    diffsol_ode_rhs(
-                        ode,
-                        no_params.as_ptr(),
-                        no_params.len(),
-                        1,
-                        0.0,
-                        y.as_ptr(),
-                        y.len(),
-                        1,
-                        &mut out_tensor,
-                    ),
+                    diffsol_ode_rhs(ode, &lanes(&no_params), 0.0, &lanes(&y), &mut out_tensor,),
                     DIFFSOL_ERR
                 );
                 assert_eq!(
                     diffsol_ode_rhs_jac_mul(
                         ode,
-                        no_params.as_ptr(),
-                        no_params.len(),
-                        1,
+                        &lanes(&no_params),
                         0.0,
-                        y.as_ptr(),
-                        y.len(),
-                        1,
-                        v.as_ptr(),
-                        v.len(),
-                        1,
+                        &lanes(&y),
+                        &lanes(&v),
                         &mut out_tensor,
                     ),
                     DIFFSOL_ERR
@@ -2603,23 +2312,18 @@ mod jit_tests {
 
                 let mut err_solution_ptr: *mut SolutionWrapper = ptr::null_mut();
                 assert_eq!(
-                    diffsol_ode_solve(
-                        ode,
-                        no_params.as_ptr(),
-                        no_params.len(),
-                        1,
-                        1.0,
-                        &mut err_solution_ptr,
-                    ),
+                    diffsol_ode_solve(ode, &lanes(&no_params), 1.0, &mut err_solution_ptr,),
                     DIFFSOL_ERR
                 );
                 assert_eq!(
-                    diffsol_ode_solve(
+                    diffsol_ode_solve(ode, &lanes(&no_params), 1.0, &mut err_solution_ptr,),
+                    DIFFSOL_ERR
+                );
+                assert_eq!(
+                    diffsol_ode_solve_dense(
                         ode,
-                        no_params.as_ptr(),
-                        no_params.len(),
-                        1,
-                        1.0,
+                        &lanes(&no_params),
+                        &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                         &mut err_solution_ptr,
                     ),
                     DIFFSOL_ERR
@@ -2627,23 +2331,8 @@ mod jit_tests {
                 assert_eq!(
                     diffsol_ode_solve_dense(
                         ode,
-                        no_params.as_ptr(),
-                        no_params.len(),
-                        1,
-                        t_eval.as_ptr(),
-                        t_eval.len(),
-                        &mut err_solution_ptr,
-                    ),
-                    DIFFSOL_ERR
-                );
-                assert_eq!(
-                    diffsol_ode_solve_dense(
-                        ode,
-                        no_params.as_ptr(),
-                        no_params.len(),
-                        1,
-                        t_eval.as_ptr(),
-                        t_eval.len(),
+                        &lanes(&no_params),
+                        &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                         &mut err_solution_ptr,
                     ),
                     DIFFSOL_ERR
@@ -2654,11 +2343,8 @@ mod jit_tests {
                     assert_eq!(
                         diffsol_ode_solve_fwd_sens(
                             ode,
-                            no_params.as_ptr(),
-                            no_params.len(),
-                            1,
-                            t_eval.as_ptr(),
-                            t_eval.len(),
+                            &lanes(&no_params),
+                            &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                             &mut err_solution_ptr,
                         ),
                         DIFFSOL_ERR
@@ -2666,11 +2352,8 @@ mod jit_tests {
                     assert_eq!(
                         diffsol_ode_solve_fwd_sens(
                             ode,
-                            no_params.as_ptr(),
-                            no_params.len(),
-                            1,
-                            t_eval.as_ptr(),
-                            t_eval.len(),
+                            &lanes(&no_params),
+                            &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                             &mut err_solution_ptr,
                         ),
                         DIFFSOL_ERR
@@ -2785,21 +2468,18 @@ mod jit_tests {
                     DIFFSOL_BAD_ARG
                 );
                 assert_eq!(
-                    diffsol_ode_solve(ode, params.as_ptr(), params.len(), 1, 1.0, ptr::null_mut()),
+                    diffsol_ode_solve(ode, &lanes(&params), 1.0, ptr::null_mut()),
                     DIFFSOL_BAD_ARG
                 );
                 assert_eq!(
-                    diffsol_ode_solve(ode, params.as_ptr(), params.len(), 1, 1.0, ptr::null_mut()),
+                    diffsol_ode_solve(ode, &lanes(&params), 1.0, ptr::null_mut()),
                     DIFFSOL_BAD_ARG
                 );
                 assert_eq!(
                     diffsol_ode_solve_dense(
                         ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        t_eval.as_ptr(),
-                        t_eval.len(),
+                        &lanes(&params),
+                        &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                         ptr::null_mut(),
                     ),
                     DIFFSOL_BAD_ARG
@@ -2807,11 +2487,8 @@ mod jit_tests {
                 assert_eq!(
                     diffsol_ode_solve_dense(
                         ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        t_eval.as_ptr(),
-                        t_eval.len(),
+                        &lanes(&params),
+                        &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                         ptr::null_mut(),
                     ),
                     DIFFSOL_BAD_ARG
@@ -2821,11 +2498,8 @@ mod jit_tests {
                     assert_eq!(
                         diffsol_ode_solve_fwd_sens(
                             ode,
-                            params.as_ptr(),
-                            params.len(),
-                            1,
-                            t_eval.as_ptr(),
-                            t_eval.len(),
+                            &lanes(&params),
+                            &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                             ptr::null_mut(),
                         ),
                         DIFFSOL_BAD_ARG
@@ -2833,11 +2507,8 @@ mod jit_tests {
                     assert_eq!(
                         diffsol_ode_solve_fwd_sens(
                             ode,
-                            params.as_ptr(),
-                            params.len(),
-                            1,
-                            t_eval.as_ptr(),
-                            t_eval.len(),
+                            &lanes(&params),
+                            &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                             ptr::null_mut(),
                         ),
                         DIFFSOL_BAD_ARG
@@ -2866,14 +2537,7 @@ mod jit_tests {
                 let params = [2.0f64];
                 let mut solution_ptr: *mut SolutionWrapper = ptr::null_mut();
                 assert_eq!(
-                    diffsol_ode_solve(
-                        ode,
-                        params.as_ptr(),
-                        params.len(),
-                        1,
-                        2.0,
-                        &mut solution_ptr
-                    ),
+                    diffsol_ode_solve(ode, &lanes(&params), 2.0, &mut solution_ptr),
                     DIFFSOL_OK
                 );
                 let mut ys_ptr = ptr::null_mut();
@@ -2905,11 +2569,8 @@ mod jit_tests {
                     assert_eq!(
                         diffsol_ode_solve_fwd_sens(
                             ode,
-                            params.as_ptr(),
-                            params.len(),
-                            1,
-                            t_eval.as_ptr(),
-                            t_eval.len(),
+                            &lanes(&params),
+                            &TensorView::from_slice(&t_eval, &[t_eval.len()]),
                             &mut sens_solution_ptr,
                         ),
                         DIFFSOL_OK

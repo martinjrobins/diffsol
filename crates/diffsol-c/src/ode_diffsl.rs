@@ -10,7 +10,7 @@ use diffsol::{
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
 use diffsol::{CodegenModule, CodegenModuleCompile, CodegenModuleJit, OdeBuilder};
 
-use crate::error::DiffsolRtError;
+use crate::error::{unsupported, DiffsolRtError};
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
 use crate::jit::JitBackendType;
 use crate::linear_solver_type::LinearSolverType;
@@ -21,7 +21,7 @@ use crate::ode_solver_type::OdeSolverType;
 use crate::scalar_type::ExternalScalar;
 use crate::scalar_type::{Scalar, ScalarType};
 use crate::solve::{GenericSolve, Solve};
-use crate::solve_eqn::{unsupported, EqnRequirement, SolveEqn};
+use crate::solve_eqn::{EqnRequirement, SolveEqn};
 
 /// A [`GenericSolve`] over DiffSL equations compiled with the code generation backend `CG`.
 pub(crate) type DiffSlSolve<M, CG> = GenericSolve<M, DiffSl<M, CG>>;
@@ -137,11 +137,7 @@ pub(crate) fn solve_factory_external(
                 diffsol::NalgebraMat<f64>,
                 diffsl::ExternalModule<f64>,
             >::from_external(deps, false)?),
-            _ => {
-                return Err(DiffsolRtError::from(DiffsolError::Other(
-                    "Unsupported scalar type for NalgebraDense".to_string(),
-                )));
-            }
+            _ => return unsupported("Unsupported scalar type for NalgebraDense"),
         },
         MatrixType::FaerDense => match scalar_type {
             #[cfg(feature = "diffsl-external-f32")]
@@ -154,11 +150,7 @@ pub(crate) fn solve_factory_external(
                 diffsol::FaerMat<f64>,
                 diffsl::ExternalModule<f64>,
             >::from_external(deps, false)?),
-            _ => {
-                return Err(DiffsolRtError::from(DiffsolError::Other(
-                    "Unsupported scalar type for FaerDense".to_string(),
-                )));
-            }
+            _ => return unsupported("Unsupported scalar type for FaerDense"),
         },
         MatrixType::FaerSparse => match scalar_type {
             #[cfg(feature = "diffsl-external-f32")]
@@ -171,12 +163,9 @@ pub(crate) fn solve_factory_external(
                 diffsol::FaerSparseMat<f64>,
                 diffsl::ExternalModule<f64>,
             >::from_external(deps, false)?),
-            _ => {
-                return Err(DiffsolRtError::from(DiffsolError::Other(
-                    "Unsupported scalar type for FaerSparse".to_string(),
-                )));
-            }
+            _ => return unsupported("Unsupported scalar type for FaerSparse"),
         },
+        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
     };
     Ok(solve)
 }
@@ -228,6 +217,7 @@ pub(crate) fn solve_factory_external_dynamic(
                 diffsl::ExternalDynModule<f64>,
             >::from_external_dynamic(path, deps, false)?),
         },
+        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
     };
     Ok(solve)
 }
@@ -305,6 +295,7 @@ where
                 Box::new(GenericSolve { problem })
             }
         },
+        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
     };
     Ok(solve)
 }
@@ -351,6 +342,7 @@ pub(crate) fn solve_factory_from_serialized_diffsl(
                 )?,
             ),
         },
+        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
     };
     Ok(solve)
 }
@@ -874,3 +866,5 @@ mod tests {
         assert_eq!(params.get_index(0), 2.0);
     }
 }
+
+const CUDA_UNSUPPORTED: &str = "DiffSL models are not supported with the cuda_dense matrix type";

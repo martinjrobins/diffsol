@@ -62,6 +62,12 @@
 //! A simple callback loops over `b`, `k` and `i`. A callback for a GPU can calculate all the
 //! lanes in one kernel.
 //!
+//! # CUDA
+//!
+//! With the `cuda_dense` matrix type, the views are in device memory. Launch the kernel on
+//! `y->device.stream` and return without waiting for it. Inputs and outputs of a solve are
+//! device tensors.
+//!
 //! The `root` and `reset` callbacks are not available with more than one lane (`nbatch > 1`).
 //!
 //! Each `*_adjoint` and `*_sens_adjoint` callback calculates the *negative* transposed product.
@@ -288,9 +294,9 @@ pub type DiffsolOdeCallbacksF32 = OdeCallbacksDesc<f32>;
 impl<T> OdeCallbacksDesc<T> {
     /// Check that `nbatch` is at least 1, and that the largest buffer of the solver (one
     /// vector for each lane and each parameter) has a size that does not overflow.
-    pub(crate) fn check_nbatch(&self, nbatch: usize) -> Result<(), String> {
+    pub(crate) fn check_nbatch(&self, nbatch: usize) -> Result<(), DiffsolRtError> {
         if nbatch == 0 {
-            return Err("nbatch must be greater than 0".to_string());
+            return Err(DiffsolError::Other("nbatch must be greater than 0".to_string()).into());
         }
         let len = self.nstates.max(self.nout).max(self.nparams).max(1);
         let bytes = nbatch
@@ -298,7 +304,9 @@ impl<T> OdeCallbacksDesc<T> {
             .and_then(|n| n.checked_mul(len))
             .and_then(|n| n.checked_mul(std::mem::size_of::<T>()));
         if bytes.is_none_or(|bytes| bytes > isize::MAX as usize) {
-            return Err(format!("nbatch {nbatch} is too large for this ODE"));
+            return Err(
+                DiffsolError::Other(format!("nbatch {nbatch} is too large for this ODE")).into(),
+            );
         }
         Ok(())
     }
@@ -430,13 +438,34 @@ impl<T> OdeCallbacksDesc<T> {
         }
         Ok(())
     }
+}
 
-    /// Free `user_data` with `free_user_data`, if set.
+/// The owner of `user_data`, which frees it with `free_user_data` (if set) when dropped.
+pub(crate) struct UserData {
+    user_data: *mut c_void,
+    free: OdeCallbackFreeFn,
+}
+
+// SAFETY: as for `OdeCallbacksDesc`
+unsafe impl Send for UserData {}
+
+impl UserData {
+    /// Take ownership of `callbacks.user_data`.
     ///
     /// # Safety
-    /// Must be called at most once per `user_data`, and only if nothing else owns it.
-    pub(crate) unsafe fn free_user_data(&self) {
-        if let Some(free) = self.free_user_data {
+    /// Nothing else may own `callbacks.user_data`.
+    pub(crate) unsafe fn own<T>(callbacks: &OdeCallbacksDesc<T>) -> Self {
+        Self {
+            user_data: callbacks.user_data,
+            free: callbacks.free_user_data,
+        }
+    }
+}
+
+impl Drop for UserData {
+    fn drop(&mut self) {
+        if let Some(free) = self.free {
+            // SAFETY: this is the only owner of `user_data`
             unsafe { free(self.user_data) };
         }
     }
@@ -453,6 +482,8 @@ mod sealed {
         ode::OdeWrapper, ode_callbacks::OdeCallbacksDesc, ode_solver_type::OdeSolverType,
     };
 
+    // `Sealed` cannot be named outside the crate, so its crate-private types are unreachable
+    #[allow(private_interfaces)]
     pub trait Sealed: Sized {
         /// Construct a solver from `callbacks`, with the scalar type `Self`.
         ///
@@ -461,6 +492,7 @@ mod sealed {
         /// [`OdeCallbacks::new`](crate::ode_callbacks::OdeCallbacks::new).
         unsafe fn new_ode(
             callbacks: OdeCallbacksDesc<Self>,
+            user_data: super::UserData,
             matrix_type: MatrixType,
             linear_solver: LinearSolverType,
             ode_solver: OdeSolverType,
@@ -470,8 +502,14 @@ mod sealed {
 }
 
 /// Return the default context of `C` with `nbatch` lanes.
-fn batch_context<C: Context>(nbatch: usize) -> Result<C, DiffsolError> {
-    Ok(C::default().clone_with_nbatch(nbatch)?)
+fn batch_context<C: Context>(nbatch: usize) -> Result<C, diffsol::LaError> {
+    C::default().clone_with_nbatch(nbatch)
+}
+
+/// Return the context of the CUDA device `device` (its default stream) with `nbatch` lanes.
+#[cfg(feature = "cuda")]
+fn cuda_context(device: usize, nbatch: usize) -> Result<diffsol::CudaContext, diffsol::LaError> {
+    diffsol::CudaContext::new(device)?.clone_with_nbatch(nbatch)
 }
 
 /// Build a [Solve] for the matrix type `matrix_type` and the scalar type `$t` from `callbacks`
@@ -479,47 +517,56 @@ fn batch_context<C: Context>(nbatch: usize) -> Result<C, DiffsolError> {
 ///
 /// The caller must satisfy the safety conditions of [OdeCallbacks::new].
 macro_rules! solve_for_matrix_type {
-    ($t:ty, $callbacks:expr, $matrix_type:expr, $nbatch:expr) => {{
+    ($t:ty, $callbacks:expr, $user_data:expr, $matrix_type:expr, $nbatch:expr) => {{
         let callbacks = $callbacks;
+        let user_data = $user_data;
         let nbatch = $nbatch;
-        // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
         match $matrix_type {
             MatrixType::NalgebraDense => {
-                let eqn = unsafe {
-                    OdeCallbacks::<diffsol::NalgebraMat<$t>>::new(callbacks, batch_context(nbatch)?)
-                };
+                let ctx = batch_context(nbatch)?;
+                let eqn =
+                    OdeCallbacks::<diffsol::NalgebraMat<$t>>::from_owned(callbacks, user_data, ctx);
                 Box::new(GenericSolve::from_eqn(eqn?)?) as Box<dyn Solve>
             }
             MatrixType::FaerDense => {
-                let eqn = unsafe {
-                    OdeCallbacks::<diffsol::FaerMat<$t>>::new(callbacks, batch_context(nbatch)?)
-                };
+                let ctx = batch_context(nbatch)?;
+                let eqn =
+                    OdeCallbacks::<diffsol::FaerMat<$t>>::from_owned(callbacks, user_data, ctx);
                 Box::new(GenericSolve::from_eqn(eqn?)?)
             }
             MatrixType::FaerSparse => {
-                let eqn = unsafe {
-                    OdeCallbacks::<diffsol::FaerSparseMat<$t>>::new(
-                        callbacks,
-                        batch_context(nbatch)?,
-                    )
-                };
+                let ctx = batch_context(nbatch)?;
+                let eqn = OdeCallbacks::<diffsol::FaerSparseMat<$t>>::from_owned(
+                    callbacks, user_data, ctx,
+                );
                 Box::new(GenericSolve::from_eqn(eqn?)?)
             }
+            #[cfg(feature = "cuda")]
+            MatrixType::CudaDense { device } => {
+                let ctx = cuda_context(device, nbatch)?;
+                let eqn =
+                    OdeCallbacks::<diffsol::CudaMat<$t>>::from_owned(callbacks, user_data, ctx);
+                Box::new(GenericSolve::from_eqn(eqn?)?)
+            }
+            #[cfg(not(feature = "cuda"))]
+            MatrixType::CudaDense { .. } => unreachable!("rejected by `OdeWrapper::new_callbacks`"),
         }
     }};
 }
 
 macro_rules! impl_callback_scalar {
     ($t:ty) => {
+        #[allow(private_interfaces)]
         impl sealed::Sealed for $t {
             unsafe fn new_ode(
                 callbacks: OdeCallbacksDesc<$t>,
+                user_data: UserData,
                 matrix_type: MatrixType,
                 linear_solver: LinearSolverType,
                 ode_solver: OdeSolverType,
                 nbatch: usize,
             ) -> Result<OdeWrapper, DiffsolRtError> {
-                let solve = solve_for_matrix_type!($t, callbacks, matrix_type, nbatch);
+                let solve = solve_for_matrix_type!($t, callbacks, user_data, matrix_type, nbatch);
                 OdeWrapper::build(
                     String::new(),
                     <$t as ToScalarType>::scalar_type(),
@@ -560,14 +607,26 @@ impl OdeWrapper {
         ode_solver: OdeSolverType,
         nbatch: usize,
     ) -> Result<Self, DiffsolRtError> {
-        if let Err(message) = callbacks.check_nbatch(nbatch) {
-            // ownership of `user_data` has passed to us, so free it on every failure path
-            // SAFETY: nothing else has taken ownership of `user_data` yet
-            unsafe { callbacks.free_user_data() };
-            return Err(DiffsolError::Other(message).into());
+        // SAFETY: the caller gives up `user_data`
+        let user_data = unsafe { UserData::own(&callbacks) };
+        callbacks.check_nbatch(nbatch)?;
+        #[cfg(not(feature = "cuda"))]
+        if matches!(matrix_type, MatrixType::CudaDense { .. }) {
+            return crate::error::unsupported(
+                "the cuda_dense matrix type needs the `cuda` feature",
+            );
         }
         // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
-        unsafe { T::new_ode(callbacks, matrix_type, linear_solver, ode_solver, nbatch) }
+        unsafe {
+            T::new_ode(
+                callbacks,
+                user_data,
+                matrix_type,
+                linear_solver,
+                ode_solver,
+                nbatch,
+            )
+        }
     }
 }
 
@@ -668,19 +727,12 @@ impl<M: Matrix> Default for Patterns<M> {
 /// ODE equations defined by C callbacks, see the [module documentation](self).
 pub struct OdeCallbacks<M: Matrix> {
     callbacks: OdeCallbacksDesc<M::T>,
+    _user_data: UserData,
     p: M::V,
     ctx: M::C,
     patterns: Patterns<M>,
     statistics: RefCell<OpStatistics>,
     error: Cell<Option<OdeCallbackError>>,
-}
-
-impl<M: Matrix> Drop for OdeCallbacks<M> {
-    fn drop(&mut self) {
-        // SAFETY: `OdeCallbacks` took ownership of `user_data` on construction, and is only
-        // dropped once
-        unsafe { self.callbacks.free_user_data() };
-    }
 }
 
 impl<M: CallbackMatrix> OdeCallbacks<M> {
@@ -704,15 +756,26 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
     /// - If `free_user_data` is not set, `user_data` must stay valid until the equations are
     ///   dropped.
     pub unsafe fn new(callbacks: OdeCallbacksDesc<M::T>, ctx: M::C) -> Result<Self, DiffsolError> {
+        // SAFETY: the caller gives up `user_data`
+        let user_data = unsafe { UserData::own(&callbacks) };
+        Self::from_owned(callbacks, user_data, ctx)
+    }
+
+    /// As [OdeCallbacks::new], with `user_data` already owned.
+    pub(crate) fn from_owned(
+        callbacks: OdeCallbacksDesc<M::T>,
+        user_data: UserData,
+        ctx: M::C,
+    ) -> Result<Self, DiffsolError> {
         let mut eqn = Self {
             p: M::V::zeros(callbacks.nparams, ctx.clone()),
             callbacks,
+            _user_data: user_data,
             ctx,
             patterns: Patterns::default(),
             statistics: RefCell::new(OpStatistics::default()),
             error: Cell::new(None),
         };
-        // `eqn` owns `user_data` from here on, so it is freed even if validation fails
         eqn.callbacks
             .validate()
             .map_err(|msg| DiffsolError::Other(format!("Invalid ODE callbacks: {msg}")))?;

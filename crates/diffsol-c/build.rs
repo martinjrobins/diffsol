@@ -9,7 +9,7 @@ use std::{env, fs, path::PathBuf};
 
 /// The features that the header defines a macro for, with the macro names. These must agree
 /// with the `[defines]` table in `cbindgen.toml`.
-const FEATURES: [(&str, &str); 7] = [
+const FEATURES: [(&str, &str); 8] = [
     ("external", "DIFFSOL_EXTERNAL"),
     ("diffsl-external-f64", "DIFFSOL_DIFFSL_EXTERNAL_F64"),
     ("diffsl-external-f32", "DIFFSOL_DIFFSL_EXTERNAL_F32"),
@@ -17,6 +17,7 @@ const FEATURES: [(&str, &str); 7] = [
     ("diffsl-cranelift", "DIFFSOL_DIFFSL_CRANELIFT"),
     ("diffsl-llvm", "DIFFSOL_DIFFSL_LLVM"),
     ("suitesparse", "DIFFSOL_SUITESPARSE"),
+    ("cuda", "DIFFSOL_CUDA"),
 ];
 
 /// The modules that define C functions with the `c_getter_simple!` and `c_setter_simple!`
@@ -39,7 +40,12 @@ fn main() {
         .map(|(_, define)| format!("#define {define} 1\n"))
         .collect();
     config.after_includes = Some(format!(
-        "\n/* The features of the library that this header was made with. */\n{defines}"
+        "\n/* The features of the library that this header was made with. */\n{defines}\n\
+         /* The CUDA handle types, as cuda.h declares them. Include cuda.h first, if at all. */\n\
+         #ifndef __cuda_cuda_h__\n\
+         typedef int CUdevice;\n\
+         typedef struct CUstream_st *CUstream;\n\
+         #endif\n"
     ));
 
     // parse the crate source directly: the C API does not use types of other crates, and

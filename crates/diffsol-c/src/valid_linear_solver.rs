@@ -4,14 +4,12 @@
 use diffsol::error::DiffsolError;
 use diffsol::{FaerScalar, NalgebraScalar};
 
-use crate::{
-    error::DiffsolRtError, linear_solver_type::LinearSolverType, matrix_type::MatrixKind,
-    matrix_type::MatrixType,
-};
+use crate::{error::DiffsolRtError, linear_solver_type::LinearSolverType, matrix_type::MatrixKind};
 
 pub(crate) fn validate_linear_solver<
     M: diffsol::Matrix + LuValidator<M> + KluValidator<M> + MatrixKind,
 >(
+    ctx: &M::C,
     linear_solver: LinearSolverType,
 ) -> Result<(), DiffsolRtError> {
     match linear_solver {
@@ -20,7 +18,7 @@ pub(crate) fn validate_linear_solver<
             if !<M as LuValidator<M>>::valid() {
                 return Err(DiffsolError::Other(format!(
                     "Lu solver not supported for {}",
-                    MatrixType::from_diffsol::<M>().get_name()
+                    M::matrix_type(ctx).get_name()
                 ))
                 .into());
             }
@@ -30,7 +28,7 @@ pub(crate) fn validate_linear_solver<
             if !<M as KluValidator<M>>::valid() {
                 return Err(DiffsolError::Other(format!(
                     "Klu solver not supported for {}",
-                    MatrixType::from_diffsol::<M>().get_name()
+                    M::matrix_type(ctx).get_name()
                 ))
                 .into());
             }
@@ -101,6 +99,19 @@ impl<T: NalgebraScalar> LuValidator<diffsol::NalgebraMat<T>> for diffsol::Nalgeb
 
 impl<T: FaerScalar> LuValidator<diffsol::FaerMat<T>> for diffsol::FaerMat<T> {
     type LS = diffsol::FaerLU<T>;
+    fn valid() -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<T: diffsol::ScalarCuda> KluValidator<diffsol::CudaMat<T>> for diffsol::CudaMat<T> {
+    type LS = diffsol::CudaLU<T>;
+}
+
+#[cfg(feature = "cuda")]
+impl<T: diffsol::ScalarCuda> LuValidator<diffsol::CudaMat<T>> for diffsol::CudaMat<T> {
+    type LS = diffsol::CudaLU<T>;
     fn valid() -> bool {
         true
     }

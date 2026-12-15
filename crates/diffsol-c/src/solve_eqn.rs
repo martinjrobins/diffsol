@@ -3,8 +3,10 @@
 //! With these hooks, the same runtime API can solve DiffSL equations and other equation types,
 //! for example [`OdeCallbacks`](crate::ode_callbacks::OdeCallbacks).
 
-use crate::{error::DiffsolRtError, ode_solver_type::OdeSolverType};
-use diffsol::error::DiffsolError;
+use crate::{
+    error::{unsupported, DiffsolRtError},
+    ode_solver_type::OdeSolverType,
+};
 
 /// What a solve needs from the equations. See [`SolveEqn::check_requirement`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,8 +39,4 @@ pub(crate) trait SolveEqn {
     fn take_error(&self) -> Option<String> {
         None
     }
-}
-
-pub(crate) fn unsupported(message: &str) -> Result<Vec<u8>, DiffsolRtError> {
-    Err(DiffsolError::Other(message.to_string()).into())
 }

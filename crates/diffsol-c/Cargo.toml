@@ -52,6 +52,7 @@ diffsl-llvm19-prefer-dynamic = ["diffsl-llvm19", "diffsol/diffsl-llvm19-prefer-d
 diffsl-llvm20-prefer-dynamic = ["diffsl-llvm20", "diffsol/diffsl-llvm20-prefer-dynamic"]
 diffsl-llvm21-prefer-dynamic = ["diffsl-llvm21", "diffsol/diffsl-llvm21-prefer-dynamic"]
 suitesparse = ["diffsol/suitesparse"]
+cuda = ["diffsol/cuda", "dep:cudarc"]
 
 [dependencies]
 diffsl = { workspace = true }
@@ -63,6 +64,7 @@ schemars = "1.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 paste = { workspace = true }
+cudarc = { workspace = true, optional = true, features = ["driver", "nvrtc", "std"] }
 
 [build-dependencies]
 cbindgen = { version = "0.29", default-features = false }

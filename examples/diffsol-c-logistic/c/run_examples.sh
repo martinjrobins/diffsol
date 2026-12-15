@@ -5,7 +5,8 @@
 #
 # <dir> is the directory where `cargo build -p diffsol-c` put the library and include/diffsol.h
 # (default: target/debug). The script compiles the DiffSL JIT example only if the library has a
-# JIT backend, and also runs it with LLVM if the library has LLVM. Each example returns a
+# JIT backend, also runs it with LLVM if the library has LLVM, and compiles the CUDA example
+# with nvcc if the library has the cuda feature. Each example returns a
 # non-zero exit code if its solution is not correct.
 #
 # On Windows (Git Bash), the script uses MSVC (`cl`), so run it in a developer environment. On
@@ -59,6 +60,14 @@ for example in "${examples[@]}"; do
     fi
     "$exe"
 done
+
+# the CUDA example needs a library with the cuda feature, nvcc and a GPU
+if has DIFFSOL_CUDA && ! $windows; then
+    echo "== logistic_callbacks_cuda"
+    nvcc "$here/logistic_callbacks_cuda.cu" -I"$lib/include" -L"$lib" -ldiffsol_c \
+        -Xlinker -rpath,"$lib" -o "$out/logistic_callbacks_cuda"
+    "$out/logistic_callbacks_cuda"
+fi
 
 # the JIT example uses Cranelift if the library has it; also run it with LLVM
 if has DIFFSOL_DIFFSL_LLVM; then

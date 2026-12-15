@@ -26,6 +26,17 @@ impl DiffsolRtError {
     }
 }
 
+/// An error for a feature that is not supported.
+pub(crate) fn unsupported<T>(message: &str) -> Result<T, DiffsolRtError> {
+    Err(DiffsolRtError(DiffsolError::Other(message.to_string())))
+}
+
+impl From<diffsol::LaError> for DiffsolRtError {
+    fn from(other: diffsol::LaError) -> Self {
+        DiffsolRtError(other.into())
+    }
+}
+
 impl From<DiffsolError> for DiffsolRtError {
     fn from(other: DiffsolError) -> Self {
         DiffsolRtError(other)

@@ -210,7 +210,7 @@ pub mod adjoint_checkpoint;
 /// - Return code constants: `DIFFSOL_OK` (0), `DIFFSOL_ERR` (-1), `DIFFSOL_BAD_ARG` (-2).
 /// - Conversion traits `CMapTo<Out>` / `CMapFrom<In>` for mapping between Rust and C types.
 /// - Helper functions for common patterns: `map_get`, `map_set`, `invalid_arg_at`, `error_at`,
-///   `null_err_at`, `valid_f64_ptr`.
+///   `null_err_at`.
 /// - Convenience macros: `c_invalid_arg!`, `c_error!`, `c_null_err!`, `c_getter_simple!`,
 ///   `c_setter_simple!`.
 ///
@@ -563,7 +563,7 @@ pub mod tensor_c;
 pub mod utils;
 /// Internal validation of linear solver compatibility with matrix types.
 ///
-/// Provides `validate_linear_solver::<M>(linear_solver)` which checks that a given
+/// Provides `validate_linear_solver::<M>(ctx, linear_solver)` which checks that a given
 /// [LinearSolverType] is compatible with a
 /// matrix type `M`. For example, KLU is only valid for `FaerSparseMat<f64>` when the
 /// `suitesparse` feature is enabled. Uses `LuValidator<M>` and `KluValidator<M>` traits

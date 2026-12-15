@@ -26,6 +26,15 @@ The crate is built as a C dynamic library and a Rust library
 - `diffsl-external-f64` / `diffsl-external-f32` / `diffsl-external-dynamic`:
   externally compiled DiffSL modules.
 - `suitesparse`: enable the KLU sparse direct solver (via `diffsol/suitesparse`).
+- `cuda`: the `cuda_dense` matrix type, which solves on an NVIDIA GPU with the C callbacks
+  (via `diffsol/cuda`; needs `nvcc`). The callbacks get views of device memory, and each view
+  has the `device` field `{ DIFFSOL_DEVICE_CUDA, id, stream }`. A callback launches its
+  kernel on that stream. In C, pass `DIFFSOL_MATRIX_TYPE_CUDA_DENSE` and the
+  device to `diffsol_ode_new_callbacks_f64/f32`; in Rust the matrix type is
+  `MatrixType::CudaDense { device }`. The params must be a device
+  tensor (`diffsol_tensor_view_col_major` with the same matrix type and device), and the
+  outputs are device tensors.
+  DiffSL models are not supported with `cuda_dense`.
 - `wasm`: WebAssembly support.
 
 ## Use from C

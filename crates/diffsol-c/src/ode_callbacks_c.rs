@@ -4,7 +4,7 @@ use crate::c_error;
 use crate::ode::OdeWrapper;
 use crate::ode_c::parse_ode_new_common_args;
 use crate::ode_callbacks::{
-    CallbackScalar, DiffsolOdeCallbacksF32, DiffsolOdeCallbacksF64, OdeCallbacksDesc,
+    CallbackScalar, DiffsolOdeCallbacksF32, DiffsolOdeCallbacksF64, OdeCallbacksDesc, UserData,
 };
 
 /// Shared implementation of the `diffsol_ode_new_callbacks_f64` and `diffsol_ode_new_callbacks_f32` constructors.
@@ -18,6 +18,7 @@ unsafe fn new_callbacks<T: CallbackScalar>(
     linear_solver: i32,
     ode_solver: i32,
     nbatch: usize,
+    device: i32,
 ) -> *mut OdeWrapper {
     if callbacks.is_null() {
         crate::c_invalid_arg!("callbacks is null");
@@ -26,20 +27,12 @@ unsafe fn new_callbacks<T: CallbackScalar>(
     // copy the descriptor: the caller's struct need not outlive this call
     let callbacks = unsafe { *callbacks };
     let Some((matrix_type, linear_solver, ode_solver)) =
-        parse_ode_new_common_args(matrix_type, linear_solver, ode_solver)
+        parse_ode_new_common_args(matrix_type, device, linear_solver, ode_solver)
     else {
-        // ownership of `user_data` has passed to us, so free it on every failure path
-        // SAFETY: nothing else has taken ownership of `user_data` yet
-        unsafe { callbacks.free_user_data() };
+        // SAFETY: the caller gave up `user_data`, which nothing else owns yet
+        drop(unsafe { UserData::own(&callbacks) });
         return ptr::null_mut();
     };
-    if let Err(message) = callbacks.check_nbatch(nbatch) {
-        crate::c_invalid_arg!(&message);
-        // SAFETY: nothing else has taken ownership of `user_data` yet
-        unsafe { callbacks.free_user_data() };
-        return ptr::null_mut();
-    }
-    // from here on `OdeCallbacks` owns `user_data`, and frees it if construction fails
     // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
     let ode = unsafe {
         OdeWrapper::new_callbacks(callbacks, matrix_type, linear_solver, ode_solver, nbatch)
@@ -67,6 +60,9 @@ unsafe fn new_callbacks<T: CallbackScalar>(
 /// `B` is `nbatch`, and `P` is 1 except in sensitivity and adjoint solves. A broadcast input has
 /// a stride of 0. The `root` and `reset` callbacks are not available when `nbatch > 1`.
 ///
+/// `device` is the CUDA device of the `DIFFSOL_MATRIX_TYPE_CUDA_DENSE` matrix type, which must
+/// exist; the other matrix types ignore it.
+///
 /// The library takes ownership of `callbacks->user_data`. If `callbacks->free_user_data` is not
 /// `NULL`, the library calls it one time. It calls it when `diffsol_ode_free` frees the wrapper.
 /// If the construction fails, it calls it before this function returns `NULL`.
@@ -85,8 +81,18 @@ pub unsafe extern "C" fn diffsol_ode_new_callbacks_f64(
     linear_solver: i32,
     ode_solver: i32,
     nbatch: usize,
+    device: i32,
 ) -> *mut OdeWrapper {
-    unsafe { new_callbacks(callbacks, matrix_type, linear_solver, ode_solver, nbatch) }
+    unsafe {
+        new_callbacks(
+            callbacks,
+            matrix_type,
+            linear_solver,
+            ode_solver,
+            nbatch,
+            device,
+        )
+    }
 }
 
 /// Construct an ODE wrapper from equations that `float` precision C callbacks give.
@@ -104,6 +110,16 @@ pub unsafe extern "C" fn diffsol_ode_new_callbacks_f32(
     linear_solver: i32,
     ode_solver: i32,
     nbatch: usize,
+    device: i32,
 ) -> *mut OdeWrapper {
-    unsafe { new_callbacks(callbacks, matrix_type, linear_solver, ode_solver, nbatch) }
+    unsafe {
+        new_callbacks(
+            callbacks,
+            matrix_type,
+            linear_solver,
+            ode_solver,
+            nbatch,
+            device,
+        )
+    }
 }
