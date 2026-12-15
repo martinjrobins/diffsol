@@ -36,6 +36,7 @@ pub unsafe extern "C" fn diffsol_alloc(size: usize, align: usize) -> *mut u8 {
         Ok(layout) => layout,
         Err(_) => return std::ptr::null_mut(),
     };
+    // SAFETY: `layout` has a non-zero size (`size == 0` returns above)
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
         return std::ptr::null_mut();
@@ -58,6 +59,8 @@ pub unsafe extern "C" fn diffsol_free(ptr: *mut u8, size: usize, align: usize) {
         Ok(layout) => layout,
         Err(_) => return,
     };
+    // SAFETY: the caller guarantees `ptr` came from `diffsol_alloc` with the same `size` and
+    // `align`, so `diffsol_alloc` used this same `layout`
     unsafe { dealloc(ptr, layout) };
 }
 
@@ -73,6 +76,8 @@ pub unsafe extern "C" fn diffsol_free_string(ptr: *mut c_char, size: usize) {
     }
 
     // Reconstruct the Vec from the raw pointer and drop it
+    // SAFETY: the caller guarantees `ptr` came from `diffsol_alloc_string` with the same
+    // `size`, which made it from a `Vec<u8>` (from `vec!`) with length and capacity `size`
     let _ = unsafe { Vec::from_raw_parts(ptr as *mut u8, size, size) };
     // Vec will be dropped here, freeing the memory
 }

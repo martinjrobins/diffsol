@@ -21,7 +21,7 @@ mod tests {
         let op = diagonal_op_n::<M>(n, 2.0, ctx);
         let mut s = LS::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let b = ctx.vector_from_element::<FaerVec<f64>>(n, 1.0);
         let x = s.solve(&b).unwrap();
         let a = M::from_diagonal(&b);
@@ -54,6 +54,10 @@ mod tests {
             ctx.par = par;
             faer::disable_global_parallelism();
             exercise::<FaerMat<f64>, super::lu::LU<f64>>(ctx);
+            // TODO: run under Miri again when dyn-stack has a fix. The sparse LU of faer uses
+            // `dyn_stack::MemStack::collect` (dyn-stack 0.13.2), which is UB under Tree Borrows:
+            // https://codeberg.org/sarah-quinones/dyn-stack
+            #[cfg(not(miri))]
             exercise::<FaerSparseMat<f64>, super::sparse_lu::FaerSparseLU<f64>>(ctx);
             exercise_dense(ctx);
             faer::set_global_parallelism(Par::Seq);

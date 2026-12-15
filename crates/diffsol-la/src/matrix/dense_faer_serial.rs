@@ -593,6 +593,10 @@ impl<T: FaerScalar> DenseMatrix for FaerMat<T> {
         // column i of every batch: batch b holds it at physical column b * nc + i, so the
         // batches are `nc` columns apart in the underlying (padded) storage
         let stride = self.data.col_stride() * nc as isize;
+        // SAFETY: `i < nc` (asserted above) and the storage has `nc * nb` columns, so element
+        // `(r, b)` at `ptr + r * row_stride + b * stride` is element `(r, b * nc + i)` of
+        // `self.data`, which is in bounds. The view borrows `self` mutably, so nothing else
+        // can alias it, and the `nb` columns it selects are distinct.
         let data = unsafe {
             MatMut::from_raw_parts_mut(
                 self.data.rb_mut().ptr_at_mut(0, i),
@@ -633,6 +637,9 @@ impl<T: FaerScalar> DenseMatrix for FaerMat<T> {
         // column i of every batch: batch b holds it at physical column b * nc + i, so the
         // batches are `nc` columns apart in the underlying (padded) storage
         let stride = self.data.col_stride() * nc as isize;
+        // SAFETY: `i < nc` (asserted above) and the storage has `nc * nb` columns, so element
+        // `(r, b)` at `ptr + r * row_stride + b * stride` is element `(r, b * nc + i)` of
+        // `self.data`, which is in bounds. The view borrows `self` immutably for its lifetime.
         let data = unsafe {
             MatRef::from_raw_parts(
                 self.data.rb().ptr_at(0, i),
@@ -685,16 +692,13 @@ impl<T: FaerScalar> DenseMatrix for FaerMat<T> {
                     // run and stages as a single copy
                     let col = self.data.rb().col(base + j);
                     let src = &col.try_as_col_major().unwrap().as_slice()[row..][..rows];
-                    // SAFETY: `MaybeUninit<T>` is layout-compatible with `T`, and
-                    // `j * rows + rows <= rows * ncols <= MUL_COLS_TILE` (see below), so the
-                    // destination run is in bounds; the two buffers cannot overlap.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src.as_ptr(),
-                            buf.as_mut_ptr().add(j * rows) as *mut T,
-                            rows,
-                        );
-                    }
+                    // SAFETY: `j * rows + rows <= rows * ncols <= MUL_COLS_TILE` (see below),
+                    // so the offset stays in `buf`.
+                    let dst = unsafe { buf.as_mut_ptr().add(j * rows) } as *mut T;
+                    // SAFETY: `MaybeUninit<T>` is layout-compatible with `T`, the destination
+                    // run of `rows` values is in bounds (see above), and the two buffers cannot
+                    // overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, rows) };
                 }
                 // SAFETY: the loop above initialised `buf[..rows * ncols]`, and
                 // `rows * ncols <= tile * ncols <= MUL_COLS_TILE` -- the `.max(1)` branch

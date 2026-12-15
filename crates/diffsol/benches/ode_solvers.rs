@@ -86,6 +86,7 @@ macro_rules! bench_sundials {
     ($g:ident, $name:ident, $solver:ident) => {
         #[cfg(feature = "sundials")]
         $g.bench_function(stringify!($name), |b| {
+            // SAFETY: the SUNDIALS benchmark takes no pointers and has no preconditions
             b.iter(|| unsafe { sundials_benches::$solver() })
         });
     };
@@ -96,6 +97,7 @@ macro_rules! bench_sundials_rt {
         $(
             #[cfg(feature = "sundials")]
             $g.bench_function(concat!(stringify!($name), "_", $N), |b| {
+                // SAFETY: the SUNDIALS benchmark takes no pointers and has no preconditions
                 b.iter(|| unsafe { sundials_benches::$solver($N) })
             });
         )+

@@ -12,6 +12,8 @@ pub unsafe extern "C" fn diffsol_vjp_checkpoint_free(checkpoint: *mut VjpCheckpo
         c_invalid_arg!("VJP checkpoint is null");
         return;
     }
+    // SAFETY: `checkpoint` is not null, and the caller guarantees it came from `Box::into_raw` in
+    // this library and was not freed before
     unsafe {
         drop(Box::from_raw(checkpoint));
     }

@@ -1469,10 +1469,12 @@ pub(crate) mod tests {
 
     pub fn test_rand<V: Vector>() {
         let v = V::rand(3, 0.5, Default::default());
-        assert_eq!(
-            v.clone_as_vec(),
-            fv::<V>(&[0.5f64.sin(), 1.0f64.sin(), 1.5f64.sin()])
+        // `sin` is not exact, and under Miri each call to it can have a different error
+        let expect = V::from_vec(
+            fv::<V>(&[0.5f64.sin(), 1.0f64.sin(), 1.5f64.sin()]),
+            Default::default(),
         );
+        v.assert_eq_eps(&expect, 16.0);
         assert_ne!(
             v.clone_as_vec(),
             V::rand(3, 0.7, Default::default()).clone_as_vec()
@@ -1786,10 +1788,8 @@ pub(crate) mod tests {
         assert_eq!(ctx.nbatch(), 2);
         let v = V::rand(3, 0.5, ctx);
         assert_eq!(v.len(), 3);
-        assert_eq!(
-            v.clone_as_vec(),
-            V::rand(6, 0.5, Default::default()).clone_as_vec()
-        );
+        // `sin` is not exact, and under Miri each call to it can have a different error
+        v.assert_eq_eps(&V::rand(6, 0.5, Default::default()), 16.0);
     }
 
     pub fn test_batched_from_vec_bad_length<V: Vector>(ctx: V::C) {

@@ -746,16 +746,13 @@ impl<T: NalgebraScalar> DenseMatrix for NalgebraMat<T> {
                 let rows = tile.min(nrows - row);
                 for j in 0..ncols {
                     let src = &data[base + j * nrows + row..][..rows];
-                    // SAFETY: `MaybeUninit<T>` is layout-compatible with `T`, and
-                    // `j * rows + rows <= rows * ncols <= MUL_COLS_TILE` (see below), so the
-                    // destination run is in bounds; the two buffers cannot overlap.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src.as_ptr(),
-                            buf.as_mut_ptr().add(j * rows) as *mut T,
-                            rows,
-                        );
-                    }
+                    // SAFETY: `j * rows + rows <= rows * ncols <= MUL_COLS_TILE` (see below),
+                    // so the offset stays in `buf`.
+                    let dst = unsafe { buf.as_mut_ptr().add(j * rows) } as *mut T;
+                    // SAFETY: `MaybeUninit<T>` is layout-compatible with `T`, the destination
+                    // run of `rows` values is in bounds (see above), and the two buffers cannot
+                    // overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, rows) };
                 }
                 // SAFETY: the loop above initialised `buf[..rows * ncols]`, and
                 // `rows * ncols <= tile * ncols <= MUL_COLS_TILE` -- the `.max(1)` branch

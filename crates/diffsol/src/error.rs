@@ -46,6 +46,8 @@ pub enum OdeSolverError {
     StopTimeBeforeCurrentTime { stop_time: f64, state_time: f64 },
     #[error("Mass matrix not supported for this solver")]
     MassMatrixNotSupported,
+    #[error("Mass matrix has a non-zero entry at ({row}, {col}) in the row or column of an algebraic state (a zero on the diagonal). This form of mass matrix is not supported")]
+    MassMatrixAlgebraicOffDiagonal { row: usize, col: usize },
     #[error("Stop time is at the current state time")]
     StopTimeAtCurrentTime,
     #[error("A stop time cannot be set with a fixed step size (OdeSolverOptions::fixed_step): use step()")]

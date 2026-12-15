@@ -25,11 +25,14 @@ pub trait NonLinearSolver<M: Matrix>: Default {
     fn is_jacobian_set(&self) -> bool;
 
     /// Reset the approximation of the Jacobian matrix.
+    ///
+    /// Returns an error if the linear solver cannot factorise the new Jacobian, for example if
+    /// it is structurally singular.
     fn reset_jacobian<C: NonLinearOpJacobian<V = M::V, T = M::T, M = M, C = M::C>>(
         &mut self,
         op: &C,
         x: &M::V,
-    );
+    ) -> Result<(), NlError>;
 
     /// Clear the approximation of the Jacobian matrix.
     fn clear_jacobian(&mut self);
@@ -233,7 +236,7 @@ pub mod tests {
         for (eps, converges) in [(0.0, true), (0.05, true), (1.5, false)] {
             let mut s = NewtonNonlinearSolver::new(NalgebraLU::default(), NoLineSearch);
             s.set_problem(&op);
-            s.reset_jacobian(&LinearOp2::<M>::new(eps), &x_lin);
+            s.reset_jacobian(&LinearOp2::<M>::new(eps), &x_lin).unwrap();
             for transpose in [false, true] {
                 let b = if transpose {
                     vec![1.0, 5.0]
@@ -273,7 +276,7 @@ pub mod tests {
         let mut s = NewtonNonlinearSolver::new(NalgebraLU::default(), NoLineSearch);
         s.set_problem(&op);
         let mut convergence = Convergence::new(rtol, &atol);
-        s.reset_jacobian(&op, &x0);
+        s.reset_jacobian(&op, &x0).unwrap();
         let x = s.solve(&op, &x0, &x0, &mut convergence).unwrap();
         let tol = x.clone() * scale(rtol) + &atol;
         x.assert_eq(&expected, &tol);

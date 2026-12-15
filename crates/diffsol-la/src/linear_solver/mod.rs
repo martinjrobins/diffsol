@@ -1,4 +1,4 @@
-use crate::{error::LaError, LinearOp, Matrix};
+use crate::{error::LaError, LinearOp, Matrix, MatrixLinearOp};
 
 #[cfg(feature = "nalgebra")]
 pub mod nalgebra;
@@ -24,7 +24,14 @@ pub trait LinearSolver<M: Matrix>: Default {
     ///
     /// The operator is assumed to have the same sparsity as that given to
     /// [Self::set_sparsity].
-    fn set_linearisation<C: LinearOp<V = M::V, T = M::T, M = M, C = M::C>>(&mut self, op: &C);
+    ///
+    /// Returns an error if the factorisation fails, for example if the matrix is
+    /// structurally singular. After an error, a solve returns an error until a later call to
+    /// this function succeeds.
+    fn set_linearisation<C: LinearOp<V = M::V, T = M::T, M = M, C = M::C>>(
+        &mut self,
+        op: &C,
+    ) -> Result<(), LaError>;
 
     /// Set the sparsity of the problem to be solved, any previous problem is discarded.
     ///
@@ -32,9 +39,22 @@ pub trait LinearSolver<M: Matrix>: Default {
     /// the sparsity pattern of the matrix to be solved.
     fn set_sparsity<C: LinearOp<V = M::V, T = M::T, M = M, C = M::C>>(&mut self, op: &C);
 
+    /// Set the sparsity of the problem from the matrix `a` and factorise it: the same as
+    /// [Self::set_sparsity] and then [Self::set_linearisation] with a [MatrixLinearOp].
+    ///
+    /// To factorise a new matrix with the same sparsity, call [Self::set_linearisation] with a
+    /// [MatrixLinearOp] only.
+    ///
+    /// Returns an error if the factorisation fails.
+    fn set_matrix(&mut self, a: &M) -> Result<(), LaError> {
+        let op = MatrixLinearOp(a);
+        self.set_sparsity(&op);
+        self.set_linearisation(&op)
+    }
+
     /// Solve the problem `Ax = b` and return the solution `x`.
     ///
-    /// Panics if [Self::set_linearisation] has not been called previously.
+    /// Returns an error if [Self::set_linearisation] has not been called previously.
     fn solve(&self, b: &M::V) -> Result<M::V, LaError> {
         let mut b = b.clone();
         self.solve_in_place(&mut b)?;
@@ -47,6 +67,23 @@ pub trait LinearSolver<M: Matrix>: Default {
     ///
     /// Returns an error if [Self::set_linearisation] has not been called previously.
     fn solve_transpose_in_place(&self, b: &mut M::V) -> Result<(), LaError>;
+}
+
+/// Solve `a x = b` (or `a^T x = b` if `transpose`) in place in `b` with a new linear solver of
+/// type `LS` (see [LinearSolver::set_matrix]). `b` can have more batch lanes than `a`: the
+/// factorisation is broadcast over them.
+pub fn solve_with_matrix<LS: LinearSolver<M>, M: Matrix>(
+    a: &M,
+    b: &mut M::V,
+    transpose: bool,
+) -> Result<(), LaError> {
+    let mut solver = LS::default();
+    solver.set_matrix(a)?;
+    if transpose {
+        solver.solve_transpose_in_place(b)
+    } else {
+        solver.solve_in_place(b)
+    }
 }
 
 /// The shared [LinearSolver] tests for solver `$LS` on matrix `$M`, with `$ctx2` a context of
@@ -66,6 +103,14 @@ macro_rules! generate_lu_tests {
             #[test]
             fn [<test_transpose_lu_ $suffix>]() {
                 $crate::linear_solver::tests::test_transpose_lu_solve::<$M, $LS>($ctx2);
+            }
+            #[test]
+            fn [<test_singular_lu_ $suffix>]() {
+                $crate::linear_solver::tests::test_singular_lu_solve::<$M, $LS>(Default::default());
+            }
+            #[test]
+            fn [<test_singular_batched_lu_ $suffix>]() {
+                $crate::linear_solver::tests::test_singular_lu_solve::<$M, $LS>($ctx2);
             }
             #[test]
             #[should_panic(expected = "incompatible nbatch")]
@@ -99,7 +144,6 @@ pub(crate) mod tests {
     }
 
     /// Create an `nstates`-square diagonal operator `A = diag(value, ..., value)`.
-    #[cfg_attr(not(feature = "cuda-oxide"), allow(dead_code))]
     pub fn diagonal_op_n<M: Matrix>(nstates: IndexType, value: f64, ctx: M::C) -> DiagonalOp<M> {
         use num_traits::FromPrimitive;
         let v = M::T::from_f64(value).unwrap();
@@ -132,7 +176,7 @@ pub(crate) mod tests {
         let op = diagonal_op::<M>(2.0);
         let mut s = LS::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let b = M::V::from_vec(vec![f(2.0), f(4.0)], Default::default());
         let x = s.solve(&b).unwrap();
         x.assert_eq_eps(
@@ -151,7 +195,7 @@ pub(crate) mod tests {
         let op = batched_diagonal_op::<M>(&[2.0, 5.0], ctx2);
         let mut s = LS::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let b = M::V::from_vec((1..=8).map(|i| f(i as f64)).collect(), wide.clone());
         let x = s.solve(&b).unwrap();
         let expected = M::V::from_vec(
@@ -182,10 +226,8 @@ pub(crate) mod tests {
         let matrix =
             M::try_from_triplets(3, 3, indices, values.iter().map(|&v| f(v)).collect(), ctx2)
                 .unwrap();
-        let op = DiagonalOp { matrix };
         let mut s = LS::default();
-        s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_matrix(&matrix).unwrap();
         let rhs = |a: [f64; 3], b: [f64; 3]| {
             M::V::from_vec(
                 [a, a, b, b].iter().flatten().map(|&v| f(v)).collect(),
@@ -204,6 +246,38 @@ pub(crate) mod tests {
         b.assert_eq_eps(&expected, 100.0);
     }
 
+    /// A structurally singular `n = 20` identity with no `(n-1, n-1)` entry: the factorisation
+    /// and the solves return an error and do not panic. Then the same solver recovers after a
+    /// non-singular problem is set. `n` is above `BATCHED_SMALL_N` so that cuda covers both its
+    /// per-lane (nbatch 1) and batched (nbatch > 1) factorisations.
+    pub fn test_singular_lu_solve<M: Matrix, LS: LinearSolver<M>>(ctx: M::C) {
+        use num_traits::FromPrimitive;
+        let f = |x: f64| M::T::from_f64(x).unwrap();
+        let n = 20;
+        let matrix = M::try_from_triplets(
+            n,
+            n,
+            (0..n - 1).map(|i| (i, i)).collect(),
+            vec![f(1.0); (n - 1) * ctx.nbatch()],
+            ctx.clone(),
+        )
+        .unwrap();
+        let op = DiagonalOp { matrix };
+        let mut s = LS::default();
+        s.set_sparsity(&op);
+        assert!(s.set_linearisation(&op).is_err());
+        let b = M::V::from_element(n, f(1.0), ctx.clone());
+        assert!(s.solve(&b).is_err());
+        let mut bt = b.clone();
+        assert!(s.solve_transpose_in_place(&mut bt).is_err());
+
+        let op = diagonal_op_n::<M>(n, 2.0, ctx.clone());
+        s.set_sparsity(&op);
+        s.set_linearisation(&op).unwrap();
+        let x = s.solve(&b).unwrap();
+        x.assert_eq_eps(&M::V::from_element(n, f(0.5), ctx), 100.0);
+    }
+
     /// More factorizations than right-hand side batches would leave factorizations unused, so
     /// the solve panics rather than silently dropping them.
     pub fn test_narrow_state_lu_solve<M: Matrix, LS: LinearSolver<M>>(ctx2: M::C) {
@@ -211,7 +285,7 @@ pub(crate) mod tests {
         let op = batched_diagonal_op::<M>(&[2.0, 3.0, 4.0, 5.0], wide);
         let mut s = LS::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let mut b = M::V::zeros(2, ctx2);
         s.solve_in_place(&mut b).unwrap();
     }

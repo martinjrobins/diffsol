@@ -19,6 +19,7 @@ use std::ptr;
 
 use crate::c_error;
 #[cfg(any(
+    feature = "external",
     feature = "diffsl-external-dynamic",
     feature = "diffsl-cranelift",
     feature = "diffsl-llvm",
@@ -47,23 +48,40 @@ pub struct DiffsolDepPair {
     pub col: usize,
 }
 
+/// Copy `deps_len` dependency pairs at `deps_ptr` into a `Vec`. A zero length gives an empty
+/// `Vec`.
+///
+/// Return `None`, and set the last error, if `deps_ptr` is null with a length that is not zero,
+/// if `deps_ptr` is not aligned for [`DiffsolDepPair`], or if `deps_len` pairs do not fit in
+/// memory.
+///
+/// # Safety
+/// If `deps_ptr` is not null and `deps_len` is not zero, `deps_ptr` must point to `deps_len`
+/// valid [`DiffsolDepPair`] values.
 #[cfg(any(feature = "external", feature = "diffsl-external-dynamic"))]
 unsafe fn dependency_pairs_from_raw_parts(
     deps_ptr: *const DiffsolDepPair,
     deps_len: usize,
-) -> Vec<(usize, usize)> {
-    if deps_ptr.is_null() || deps_len == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(deps_ptr, deps_len) }
-            .iter()
-            .map(|pair| (pair.row, pair.col))
-            .collect()
+) -> Option<Vec<(usize, usize)>> {
+    if deps_len == 0 {
+        return Some(Vec::new());
     }
+    if !crate::c_api_utils::valid_slice_ptr(deps_ptr, deps_len) {
+        c_invalid_arg!("dependency pointer is null or not aligned, or the length is too large");
+        return None;
+    }
+    // SAFETY: `deps_ptr` is not null, aligned, and `deps_len` pairs fit in memory (checked
+    // above), so the caller guarantees `deps_len` valid values at `deps_ptr`
+    let pairs = unsafe { std::slice::from_raw_parts(deps_ptr, deps_len) };
+    Some(pairs.iter().map(|pair| (pair.row, pair.col)).collect())
 }
 
+/// Read the DiffSL code and the enum arguments of `diffsol_ode_new_jit`.
+///
+/// # Safety
+/// `code` must be null or a valid, null-terminated string for the duration of this call.
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
-fn parse_ode_new_jit_args(
+unsafe fn parse_ode_new_jit_args(
     code: *const c_char,
     matrix_type: i32,
     linear_solver: i32,
@@ -78,6 +96,8 @@ fn parse_ode_new_jit_args(
         c_invalid_arg!("code is null");
         return None;
     }
+    // SAFETY: `code` is not null (checked above), so the caller guarantees it is a valid,
+    // null-terminated string
     let code = unsafe { CStr::from_ptr(code) };
     let code = match code.to_str() {
         Ok(value) => value.to_owned(),
@@ -91,8 +111,12 @@ fn parse_ode_new_jit_args(
     Some((code, matrix_type, linear_solver, ode_solver))
 }
 
+/// Read the library path and the enum arguments of `diffsol_ode_new_external_dynamic`.
+///
+/// # Safety
+/// `path` must be null or a valid, null-terminated string for the duration of this call.
 #[cfg(feature = "diffsl-external-dynamic")]
-fn parse_ode_new_external_dynamic_args(
+unsafe fn parse_ode_new_external_dynamic_args(
     path: *const c_char,
     matrix_type: i32,
     linear_solver: i32,
@@ -107,6 +131,8 @@ fn parse_ode_new_external_dynamic_args(
         c_invalid_arg!("path is null");
         return None;
     }
+    // SAFETY: `path` is not null (checked above), so the caller guarantees it is a valid,
+    // null-terminated string
     let path = unsafe { CStr::from_ptr(path) };
     let path = match path.to_str() {
         Ok(value) => PathBuf::from(value),
@@ -124,9 +150,9 @@ fn parse_ode_new_external_dynamic_args(
 /// Construct an external-backed ODE wrapper.
 ///
 /// # Safety
-/// Dependency pointers must be either null with length `0` or point to valid
-/// memory containing [`DiffsolDepPair`] values for the specified lengths for the
-/// duration of this call.
+/// Each dependency pointer must point to its number of readable [`DiffsolDepPair`] values during
+/// this call. It can be null if its length is zero. The function rejects a null pointer with a
+/// length that is not zero, and a pointer that is not aligned for [`DiffsolDepPair`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_new_external(
     matrix_type: i32,
@@ -145,12 +171,27 @@ pub unsafe extern "C" fn diffsol_ode_new_external(
         return ptr::null_mut();
     };
 
-    let rhs_state_deps =
-        unsafe { dependency_pairs_from_raw_parts(rhs_state_deps_ptr, rhs_state_deps_len) };
-    let rhs_input_deps =
-        unsafe { dependency_pairs_from_raw_parts(rhs_input_deps_ptr, rhs_input_deps_len) };
-    let mass_state_deps =
-        unsafe { dependency_pairs_from_raw_parts(mass_state_deps_ptr, mass_state_deps_len) };
+    // SAFETY: the caller guarantees that `rhs_state_deps_ptr` is null with length 0, or points to
+    // `rhs_state_deps_len` valid values
+    let Some(rhs_state_deps) =
+        (unsafe { dependency_pairs_from_raw_parts(rhs_state_deps_ptr, rhs_state_deps_len) })
+    else {
+        return ptr::null_mut();
+    };
+    // SAFETY: the caller guarantees that `rhs_input_deps_ptr` is null with length 0, or points to
+    // `rhs_input_deps_len` valid values
+    let Some(rhs_input_deps) =
+        (unsafe { dependency_pairs_from_raw_parts(rhs_input_deps_ptr, rhs_input_deps_len) })
+    else {
+        return ptr::null_mut();
+    };
+    // SAFETY: the caller guarantees that `mass_state_deps_ptr` is null with length 0, or points to
+    // `mass_state_deps_len` valid values
+    let Some(mass_state_deps) =
+        (unsafe { dependency_pairs_from_raw_parts(mass_state_deps_ptr, mass_state_deps_len) })
+    else {
+        return ptr::null_mut();
+    };
 
     let scalar_type = ScalarType::F64;
     match OdeWrapper::new_external(
@@ -174,10 +215,16 @@ pub unsafe extern "C" fn diffsol_ode_new_external(
 /// Construct a dynamic-library-backed ODE wrapper.
 ///
 /// # Safety
-/// `path` must be a valid, null-terminated UTF-8 string for the duration of
-/// this call. Dependency pointers must be either null with length `0` or point
-/// to valid memory containing [`DiffsolDepPair`] values for the specified lengths
-/// for the duration of this call.
+/// `path` must be null or a valid, null-terminated string during this call. The function rejects a
+/// null `path`, or one that is not UTF-8. Each dependency pointer must point to its number of
+/// readable [`DiffsolDepPair`] values during this call. It can be null if its length is zero. The
+/// function rejects a null dependency pointer with a length that is not zero, and one that is not
+/// aligned for [`DiffsolDepPair`].
+///
+/// `path` must name a trusted DiffSL model library that was compiled for this version of the
+/// library. The function loads the library and runs its code. The function cannot check that the
+/// library is safe, or that its symbols have the correct signatures: a different library is
+/// undefined behaviour.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_new_external_dynamic(
     path: *const c_char,
@@ -191,18 +238,35 @@ pub unsafe extern "C" fn diffsol_ode_new_external_dynamic(
     mass_state_deps_ptr: *const DiffsolDepPair,
     mass_state_deps_len: usize,
 ) -> *mut OdeWrapper {
-    let Some((path, matrix_type, linear_solver, ode_solver)) =
+    // SAFETY: the caller guarantees that `path` is a valid, null-terminated string
+    let args = unsafe {
         parse_ode_new_external_dynamic_args(path, matrix_type, linear_solver, ode_solver)
-    else {
+    };
+    let Some((path, matrix_type, linear_solver, ode_solver)) = args else {
         return ptr::null_mut();
     };
 
-    let rhs_state_deps =
-        unsafe { dependency_pairs_from_raw_parts(rhs_state_deps_ptr, rhs_state_deps_len) };
-    let rhs_input_deps =
-        unsafe { dependency_pairs_from_raw_parts(rhs_input_deps_ptr, rhs_input_deps_len) };
-    let mass_state_deps =
-        unsafe { dependency_pairs_from_raw_parts(mass_state_deps_ptr, mass_state_deps_len) };
+    // SAFETY: the caller guarantees that `rhs_state_deps_ptr` is null with length 0, or points to
+    // `rhs_state_deps_len` valid values
+    let Some(rhs_state_deps) =
+        (unsafe { dependency_pairs_from_raw_parts(rhs_state_deps_ptr, rhs_state_deps_len) })
+    else {
+        return ptr::null_mut();
+    };
+    // SAFETY: the caller guarantees that `rhs_input_deps_ptr` is null with length 0, or points to
+    // `rhs_input_deps_len` valid values
+    let Some(rhs_input_deps) =
+        (unsafe { dependency_pairs_from_raw_parts(rhs_input_deps_ptr, rhs_input_deps_len) })
+    else {
+        return ptr::null_mut();
+    };
+    // SAFETY: the caller guarantees that `mass_state_deps_ptr` is null with length 0, or points to
+    // `mass_state_deps_len` valid values
+    let Some(mass_state_deps) =
+        (unsafe { dependency_pairs_from_raw_parts(mass_state_deps_ptr, mass_state_deps_len) })
+    else {
+        return ptr::null_mut();
+    };
 
     let scalar_type = ScalarType::F64;
     match OdeWrapper::new_external_dynamic(
@@ -227,9 +291,8 @@ pub unsafe extern "C" fn diffsol_ode_new_external_dynamic(
 /// Construct a JIT-backed ODE wrapper from DiffSL source code.
 ///
 /// # Safety
-/// `code` must be a valid, null-terminated UTF-8 string for the duration of
-/// this call. The backend and solver enum values must be valid values defined by
-/// this library.
+/// `code` must be null or a valid, null-terminated string during this call. The function rejects a
+/// null `code`, code that is not UTF-8, and enum values that are not valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_new_jit(
     code: *const c_char,
@@ -238,9 +301,9 @@ pub unsafe extern "C" fn diffsol_ode_new_jit(
     linear_solver: i32,
     ode_solver: i32,
 ) -> *mut OdeWrapper {
-    let Some((code, matrix_type, linear_solver, ode_solver)) =
-        parse_ode_new_jit_args(code, matrix_type, linear_solver, ode_solver)
-    else {
+    // SAFETY: the caller guarantees that `code` is a valid, null-terminated string
+    let args = unsafe { parse_ode_new_jit_args(code, matrix_type, linear_solver, ode_solver) };
+    let Some((code, matrix_type, linear_solver, ode_solver)) = args else {
         return ptr::null_mut();
     };
     let jit_backend = match jit_backend_from_i32(jit_backend) {

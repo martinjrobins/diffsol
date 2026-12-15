@@ -62,6 +62,20 @@ struct OdeWrapperSnapshot {
     ode_options: OdeSolverOptionsSnapshot,
 }
 
+/// Check a new tolerance value before it is set. The value must be finite and not negative, and it
+/// cannot be zero when the other tolerance of its pair (`partner`) is zero, because the error
+/// weight of the solution would then be zero.
+fn check_tolerance(name: &str, value: f64, partner: Option<f64>) -> Result<(), DiffsolRtError> {
+    let message = if !value.is_finite() || value < 0.0 {
+        format!("{name} must be finite and not negative, got {value}")
+    } else if value == 0.0 && partner == Some(0.0) {
+        format!("{name} cannot be zero when the matching relative or absolute tolerance is zero")
+    } else {
+        return Ok(());
+    };
+    Err(DiffsolRtError::from(diffsol::error::DiffsolError::Other(message)).named(name))
+}
+
 impl OdeWrapper {
     fn guard(&self) -> Result<std::sync::MutexGuard<'_, Ode>, DiffsolRtError> {
         self.0.lock().map_err(|_| {
@@ -213,7 +227,9 @@ impl OdeWrapper {
     }
 
     pub fn set_rtol(&self, value: f64) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_rtol(value);
+        let mut guard = self.guard()?;
+        check_tolerance("rtol", value, Some(guard.solve.atol()))?;
+        guard.solve.set_rtol(value);
         Ok(())
     }
 
@@ -223,7 +239,9 @@ impl OdeWrapper {
     }
 
     pub fn set_atol(&self, value: f64) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_atol(value);
+        let mut guard = self.guard()?;
+        check_tolerance("atol", value, Some(guard.solve.rtol()))?;
+        guard.solve.set_atol(value);
         Ok(())
     }
 
@@ -263,7 +281,11 @@ impl OdeWrapper {
     }
 
     pub fn set_sens_rtol(&self, value: Option<f64>) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_sens_rtol(value);
+        let mut guard = self.guard()?;
+        if let Some(value) = value {
+            check_tolerance("sens_rtol", value, guard.solve.sens_atol())?;
+        }
+        guard.solve.set_sens_rtol(value);
         Ok(())
     }
 
@@ -273,7 +295,11 @@ impl OdeWrapper {
     }
 
     pub fn set_sens_atol(&self, value: Option<f64>) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_sens_atol(value);
+        let mut guard = self.guard()?;
+        if let Some(value) = value {
+            check_tolerance("sens_atol", value, guard.solve.sens_rtol())?;
+        }
+        guard.solve.set_sens_atol(value);
         Ok(())
     }
 
@@ -283,7 +309,11 @@ impl OdeWrapper {
     }
 
     pub fn set_out_rtol(&self, value: Option<f64>) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_out_rtol(value);
+        let mut guard = self.guard()?;
+        if let Some(value) = value {
+            check_tolerance("out_rtol", value, guard.solve.out_atol())?;
+        }
+        guard.solve.set_out_rtol(value);
         Ok(())
     }
 
@@ -293,7 +323,11 @@ impl OdeWrapper {
     }
 
     pub fn set_out_atol(&self, value: Option<f64>) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_out_atol(value);
+        let mut guard = self.guard()?;
+        if let Some(value) = value {
+            check_tolerance("out_atol", value, guard.solve.out_rtol())?;
+        }
+        guard.solve.set_out_atol(value);
         Ok(())
     }
 
@@ -303,7 +337,11 @@ impl OdeWrapper {
     }
 
     pub fn set_param_rtol(&self, value: Option<f64>) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_param_rtol(value);
+        let mut guard = self.guard()?;
+        if let Some(value) = value {
+            check_tolerance("param_rtol", value, guard.solve.param_atol())?;
+        }
+        guard.solve.set_param_rtol(value);
         Ok(())
     }
 
@@ -313,7 +351,11 @@ impl OdeWrapper {
     }
 
     pub fn set_param_atol(&self, value: Option<f64>) -> Result<(), DiffsolRtError> {
-        self.guard()?.solve.set_param_atol(value);
+        let mut guard = self.guard()?;
+        if let Some(value) = value {
+            check_tolerance("param_atol", value, guard.solve.param_rtol())?;
+        }
+        guard.solve.set_param_atol(value);
         Ok(())
     }
 
@@ -898,6 +940,44 @@ mod dynamic_tests {
             ode_solver,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn tolerance_setters_reject_invalid_values() {
+        let ode = make_ode(MatrixType::NalgebraDense, OdeSolverType::Bdf);
+        ode.set_rtol(1e-6).unwrap();
+        ode.set_atol(1e-6).unwrap();
+
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(ode.set_rtol(bad).is_err(), "rtol {bad} must be rejected");
+            assert!(ode.set_atol(bad).is_err(), "atol {bad} must be rejected");
+            assert!(ode.set_sens_rtol(Some(bad)).is_err());
+            assert!(ode.set_sens_atol(Some(bad)).is_err());
+            assert!(ode.set_out_rtol(Some(bad)).is_err());
+            assert!(ode.set_out_atol(Some(bad)).is_err());
+            assert!(ode.set_param_rtol(Some(bad)).is_err());
+            assert!(ode.set_param_atol(Some(bad)).is_err());
+        }
+        // a rejected value does not change the tolerance
+        assert_eq!(ode.get_rtol().unwrap(), 1e-6);
+        assert_eq!(ode.get_atol().unwrap(), 1e-6);
+
+        // one tolerance of a pair can be zero, but not both
+        ode.set_rtol(0.0).unwrap();
+        let err = ode.set_atol(0.0).unwrap_err();
+        assert!(err.to_string().contains("atol"), "{err}");
+        assert_eq!(ode.get_atol().unwrap(), 1e-6);
+        ode.set_rtol(1e-6).unwrap();
+        ode.set_atol(0.0).unwrap();
+        assert!(ode.set_rtol(0.0).is_err());
+
+        ode.set_sens_atol(Some(1e-6)).unwrap();
+        ode.set_sens_rtol(Some(0.0)).unwrap();
+        assert!(ode.set_sens_atol(Some(0.0)).is_err());
+        assert_eq!(ode.get_sens_atol().unwrap(), Some(1e-6));
+        // with no relative tolerance there is no pair to check
+        ode.set_sens_rtol(None).unwrap();
+        ode.set_sens_atol(Some(0.0)).unwrap();
     }
 
     #[test]

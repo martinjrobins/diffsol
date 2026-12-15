@@ -14,6 +14,25 @@ pub fn all_ode_solvers() -> [OdeSolverType; 4] {
     ]
 }
 
+/// True when the tests run under Miri and `DIFFSOL_MIRI_FULL` was not set at compile time.
+///
+/// For the full tests under Miri, compile with the variable set:
+/// `DIFFSOL_MIRI_FULL=1 cargo +nightly miri test ...`.
+pub const MIRI_REDUCED: bool = cfg!(miri) && option_env!("DIFFSOL_MIRI_FULL").is_none();
+
+/// All the `items`. If [`MIRI_REDUCED`], only the item at index `pick` (modulo the length).
+///
+/// A test that loops over matrix types and solvers uses the same `pick` for both, so that it
+/// uses one pair. Give each test a different `pick`, so that the tests together use each
+/// matrix type and each solver.
+pub fn test_items<T: Copy>(items: &[T], pick: usize) -> Vec<T> {
+    if MIRI_REDUCED {
+        vec![items[pick % items.len()]]
+    } else {
+        items.to_vec()
+    }
+}
+
 pub fn available_jit_backends() -> Vec<JitBackendType> {
     let backends: &[JitBackendType] = &[
         #[cfg(feature = "diffsl-cranelift")]

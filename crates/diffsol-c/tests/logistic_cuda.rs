@@ -84,6 +84,7 @@ impl Operand {
 /// Launch the kernel `{name}_{f32|f64}` over the `[nk, nb]` lanes of `y`, with the operands
 /// `inputs` and then `y`, on the stream of `y`. Returns 0 on success.
 unsafe fn launch<T: Scalar>(name: &str, inputs: &[View<'_>], y: ViewMut<'_>) -> i32 {
+    // SAFETY: the library passes a valid output view
     let y = unsafe { &mut *y };
     let Some((_, stream)) = y.device().as_cuda() else {
         return 1;
@@ -98,6 +99,7 @@ unsafe fn launch<T: Scalar>(name: &str, inputs: &[View<'_>], y: ViewMut<'_>) -> 
     let mut operands: Vec<Operand> = inputs
         .iter()
         .map(|&v| {
+            // SAFETY: the library passes valid input views
             let v = unsafe { &*v };
             Operand::new(v.data_ptr(), v.strides(), size)
         })
@@ -145,6 +147,7 @@ macro_rules! logistic_callbacks {
                 y: ViewMut,
                 _: *mut c_void,
             ) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_rhs", &[x, p], y) }
             }
             pub unsafe extern "C" fn rhs_jac(
@@ -155,6 +158,7 @@ macro_rules! logistic_callbacks {
                 y: ViewMut,
                 _: *mut c_void,
             ) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_rhs_jac", &[x, p, v], y) }
             }
             pub unsafe extern "C" fn rhs_sens(
@@ -165,6 +169,7 @@ macro_rules! logistic_callbacks {
                 y: ViewMut,
                 _: *mut c_void,
             ) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_rhs_sens", &[x, p, v], y) }
             }
             pub unsafe extern "C" fn rhs_adjoint(
@@ -175,6 +180,7 @@ macro_rules! logistic_callbacks {
                 y: ViewMut,
                 _: *mut c_void,
             ) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_rhs_adjoint", &[x, p, v], y) }
             }
             pub unsafe extern "C" fn rhs_sens_adjoint(
@@ -185,9 +191,11 @@ macro_rules! logistic_callbacks {
                 y: ViewMut,
                 _: *mut c_void,
             ) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_rhs_sens_adjoint", &[x, p, v], y) }
             }
             pub unsafe extern "C" fn init(p: View, _t: T, y: ViewMut, _: *mut c_void) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_init", &[p], y) }
             }
             pub unsafe extern "C" fn init_sens(
@@ -197,6 +205,7 @@ macro_rules! logistic_callbacks {
                 y: ViewMut,
                 _: *mut c_void,
             ) -> i32 {
+                // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_init_sens", &[p, v], y) }
             }
         }
@@ -301,10 +310,10 @@ impl HostCopy {
             .sum::<usize>()
             + size;
         let mut bytes = vec![0u8; nbytes];
-        unsafe {
-            result::memcpy_dtoh_async(&mut bytes, tensor.data_ptr() as u64, stream).unwrap();
-            result::stream::synchronize(stream).unwrap();
-        }
+        // SAFETY: the tensor holds `nbytes` bytes of device memory from its data pointer
+        unsafe { result::memcpy_dtoh_async(&mut bytes, tensor.data_ptr() as u64, stream) }.unwrap();
+        // SAFETY: `stream` is the stream of the tensor
+        unsafe { result::stream::synchronize(stream) }.unwrap();
         let values = bytes
             .chunks_exact(size)
             .map(|c| match tensor.dtype() {
@@ -433,6 +442,7 @@ fn host_params_are_rejected() {
 
 /// A `free_user_data` that counts its calls in the `AtomicUsize` at `ud`.
 unsafe extern "C" fn count_free(ud: *mut c_void) {
+    // SAFETY: `counted_desc` sets `ud` to a counter that outlives the ODE
     unsafe { &*(ud as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -490,17 +500,21 @@ fn c_api_constructs_on_a_device() {
     // SAFETY: as in `make_ode`
     let ode = unsafe { diffsol_ode_new_callbacks_f64(&desc, CUDA, LS, BDF, 1, 0) };
     assert!(!ode.is_null());
+    // SAFETY: `ode` is a valid ODE (not null)
     let ode_ref = unsafe { &*ode };
     assert_eq!(
         ode_ref.get_matrix_type().unwrap(),
         MatrixType::CudaDense { device: 0 }
     );
+    // SAFETY: `ode` is a valid ODE
     assert_eq!(unsafe { diffsol_ode_get_matrix_type(ode) }, CUDA);
     check_c_views(ode);
+    // SAFETY: `ode` is a valid ODE, freed once
     unsafe { diffsol_ode_free(ode) };
     for device in [1000, -1] {
         let frees = AtomicUsize::new(0);
         let desc = counted_desc(&frees);
+        // SAFETY: as in `make_ode`
         let ode = unsafe { diffsol_ode_new_callbacks_f64(&desc, CUDA, LS, BDF, 1, device) };
         assert!(ode.is_null(), "device {device}");
         assert_eq!(frees.load(Ordering::SeqCst), 1, "device {device}");
@@ -524,32 +538,40 @@ fn check_c_views(ode: *mut OdeWrapper) {
     let (ptr, _) = params.data.device_ptr(&params.stream);
     let shape = [1usize, 1];
     let mut p = MaybeUninit::uninit();
+    // SAFETY: `params` holds the value on device 0, and `out` is writable
     let view = |device, out| unsafe {
         diffsol_tensor_view_col_major(ptr as *const u8, F64, 2, shape.as_ptr(), CUDA, device, out)
     };
     assert_eq!(view(1000, p.as_mut_ptr()), DIFFSOL_BAD_ARG);
     assert_eq!(view(0, p.as_mut_ptr()), DIFFSOL_OK);
+    // SAFETY: the call above succeeded, so it wrote the view
     let p = unsafe { p.assume_init() };
     assert!(p.device().as_cuda().is_some());
 
     let mut y0 = std::ptr::null_mut();
+    // SAFETY: `ode` and `p` are valid
     assert_eq!(unsafe { diffsol_ode_y0(ode, &p, &mut y0) }, DIFFSOL_OK);
     let mut y = MaybeUninit::uninit();
     assert_eq!(
+        // SAFETY: `y0` is a valid tensor, and `y` is writable
         unsafe { diffsol_tensor_view(y0, y.as_mut_ptr()) },
         DIFFSOL_OK
     );
+    // SAFETY: the call above succeeded, so it wrote the view
     let y = unsafe { y.assume_init() };
+    // SAFETY: `y0` is a valid tensor
     assert_eq!(y.device(), unsafe { &*y0 }.device());
     let mut rhs = std::ptr::null_mut();
     assert_eq!(
+        // SAFETY: `ode`, `p` and `y` are valid
         unsafe { diffsol_ode_rhs(ode, &p, 0.0, &y, &mut rhs) },
         DIFFSOL_OK
     );
+    // SAFETY: `rhs` is a valid tensor
     let value = HostCopy::new(unsafe { &*rhs }).at(&[0, 0]);
     assert_close(value, r * LOGISTIC_X0 * (1.0 - LOGISTIC_X0), 1e-12, "rhs");
-    unsafe {
-        diffsol_tensor_free(rhs);
-        diffsol_tensor_free(y0);
-    }
+    // SAFETY: `rhs` is a valid tensor, freed once
+    unsafe { diffsol_tensor_free(rhs) };
+    // SAFETY: `y0` is a valid tensor, freed once, after its view `y` is last used
+    unsafe { diffsol_tensor_free(y0) };
 }

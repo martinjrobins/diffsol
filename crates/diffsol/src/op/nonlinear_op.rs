@@ -18,34 +18,30 @@ pub trait NonLinearOp: Op {
         self.call_inplace(x, t, &mut y);
         y
     }
-}
 
-pub trait NonLinearOpTimePartial: NonLinearOp {
     /// Compute the partial time derivative `∂F/∂t(x, t)` and store it in `y`.
     ///
     /// The default implementation estimates the derivative using a central finite difference
-    /// at the supplied state and time.
-    fn time_derive_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        let eps_sqrt = Self::T::EPSILON.sqrt();
-        let h = (Self::T::one() + t.abs()) * eps_sqrt;
-        let mut y_plus = Self::V::zeros(self.nout(), self.context().clone());
+    /// at the supplied state and time. The step is `h = (1 + |t|) * EPSILON^(1/3)`, which balances
+    /// the truncation and round-off errors of a central difference. Override this method to
+    /// supply an exact value.
+    fn time_partial_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+        let h = (Self::T::one() + t.abs()) * Self::T::EPSILON.cbrt();
         let mut y_minus = Self::V::zeros(self.nout(), self.context().clone());
-        self.call_inplace(x, t + h, &mut y_plus);
+        self.call_inplace(x, t + h, y);
         self.call_inplace(x, t - h, &mut y_minus);
-        y.copy_from(&y_plus);
         *y -= &y_minus;
         *y *= scale(Self::T::one() / (h + h));
     }
 
     /// Compute the partial time derivative `∂F/∂t(x, t)` and return it.
-    fn time_derive(&self, x: &Self::V, t: Self::T) -> Self::V {
+    /// Use [Self::time_partial_inplace] for a non-allocating version.
+    fn time_partial(&self, x: &Self::V, t: Self::T) -> Self::V {
         let mut y = Self::V::zeros(self.nout(), self.context().clone());
-        self.time_derive_inplace(x, t, &mut y);
+        self.time_partial_inplace(x, t, &mut y);
         y
     }
 }
-
-impl<T: NonLinearOp> NonLinearOpTimePartial for T {}
 
 pub trait NonLinearOpSens: NonLinearOp {
     /// Compute the product of the gradient of F wrt a parameter vector p with a given vector `J_p(x, t) * v`.
@@ -230,7 +226,7 @@ mod tests {
     use crate::{
         context::nalgebra::NalgebraContext, matrix::dense_nalgebra_serial::NalgebraMat,
         DenseMatrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-        NonLinearOpSensAdjoint, NonLinearOpTimePartial, Op, Vector,
+        NonLinearOpSensAdjoint, Op, Vector,
     };
 
     type M = NalgebraMat<f64>;
@@ -420,13 +416,13 @@ mod tests {
         };
         let x = crate::NalgebraVec::from_vec(vec![1.0, 2.0], NalgebraContext::default());
 
-        op.time_derive(&x, 0.5).assert_eq_st(
+        op.time_partial(&x, 0.5).assert_eq_st(
             &crate::NalgebraVec::from_vec(vec![1.0, -3.0], NalgebraContext::default()),
             1e-8,
         );
 
         let mut y = crate::NalgebraVec::zeros(2, NalgebraContext::default());
-        op.time_derive_inplace(&x, 0.5, &mut y);
+        op.time_partial_inplace(&x, 0.5, &mut y);
         y.assert_eq_st(
             &crate::NalgebraVec::from_vec(vec![1.0, -3.0], NalgebraContext::default()),
             1e-8,

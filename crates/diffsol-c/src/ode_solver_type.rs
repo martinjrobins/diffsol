@@ -393,11 +393,17 @@ where
         problem.eqn_mut().set_model_index(model_index);
         let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
         // TODO: remove clone here
-        let adjoint_eqn = problem.adjoint_equations(
+        let mut adjoint_eqn = problem.adjoint_equations(
             vec![previous_checkpointing],
             Some(fwd_solver),
             nout_override,
         )?;
+        // the reset changes the adjoint state, and the equations of the previous segment can be
+        // different, so make the state consistent with the new adjoint equations
+        state.as_mut().set_consistent::<BwdLS, _>(&*problem)?;
+        state
+            .as_mut()
+            .set_consistent_augmented::<BwdLS, _, _>(&*problem, &mut adjoint_eqn)?;
 
         adjoint = BwdTag::solver_adjoint_from_state::<BwdLS, _>(&*problem, state, adjoint_eqn)?;
     }

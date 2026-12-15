@@ -98,12 +98,15 @@ pub trait NonLinearSolver<M: Matrix>: Default {
     fn is_jacobian_set(&self) -> bool;
 
     /// Reset the approximation of the Jacobian matrix.
+    ///
+    /// Returns an error if the linear solver cannot factorise the new Jacobian, for example if
+    /// it is structurally singular.
     fn reset_jacobian<C: TimeAwareNonLinearOpJacobian<V = M::V, T = M::T, M = M, C = M::C>>(
         &mut self,
         op: &C,
         x: &M::V,
         t: M::T,
-    );
+    ) -> Result<(), DiffsolError>;
 
     /// Clear the approximation of the Jacobian matrix.
     fn clear_jacobian(&mut self);
@@ -188,8 +191,8 @@ impl<M: Matrix, S: NlNonLinearSolver<M>> NonLinearSolver<M> for S {
         op: &C,
         x: &M::V,
         t: M::T,
-    ) {
-        NlNonLinearSolver::reset_jacobian(self, &NonLinearisedRef::at(op, t), x);
+    ) -> Result<(), DiffsolError> {
+        NlNonLinearSolver::reset_jacobian(self, &NonLinearisedRef::at(op, t), x).map_err(Into::into)
     }
 
     fn clear_jacobian(&mut self) {
@@ -344,7 +347,7 @@ pub mod tests {
         solver.set_problem(&op);
         let mut convergence = Convergence::new(rtol, atol);
         let t = C::T::zero();
-        solver.reset_jacobian(&op, &solns[0].x0, t);
+        solver.reset_jacobian(&op, &solns[0].x0, t).unwrap();
         for soln in solns {
             let x = solver
                 .solve(&op, &soln.x0, t, &soln.x0, &mut convergence)

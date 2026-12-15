@@ -2,9 +2,9 @@ use crate::{
     matrix::Matrix,
     ode_solver::problem::OdeSolverSolution,
     scalar::{scale, Scalar},
-    ConstantOp, Context, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpTimePartial, OdeBuilder,
-    OdeEquations, OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens,
-    OdeSolverProblem, Op, Vector,
+    ConstantOp, Context, NonLinearOpJacobian, NonLinearOpSens, OdeBuilder, OdeEquations,
+    OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem,
+    Op, Vector,
 };
 use num_traits::{FromPrimitive, One, Zero};
 
@@ -462,11 +462,9 @@ pub fn exponential_decay_with_algebraic_with_reset_problem_sens<M: Matrix + 'sta
             T = M::T,
             C = M::C,
             Reset: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                       + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                       + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
             Root: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>
-                      + NonLinearOpTimePartial<M = M, V = M::V, T = M::T, C = M::C>,
+                      + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
         >,
     >,
     OdeSolverSolution<M::V>,

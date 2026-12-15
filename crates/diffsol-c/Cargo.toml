@@ -83,3 +83,6 @@ features = ["diffsl-cranelift", "diffsl-external-dynamic", "diffsl-external-f64"
 
 [dev-dependencies]
 ndarray = { version = "0.17" }
+
+[lints]
+workspace = true

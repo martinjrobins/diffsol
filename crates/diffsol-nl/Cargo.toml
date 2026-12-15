@@ -25,3 +25,6 @@ log = "0.4"
 
 [dev-dependencies]
 paste = { workspace = true }
+
+[lints]
+workspace = true

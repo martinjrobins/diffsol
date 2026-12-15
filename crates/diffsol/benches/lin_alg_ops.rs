@@ -1231,7 +1231,7 @@ where
             let mut s = LS::default();
             s.set_sparsity(&op);
             b.iter(|| {
-                s.set_linearisation(&op);
+                s.set_linearisation(&op).unwrap();
                 ctx.synchronize();
             })
         });
@@ -1268,7 +1268,7 @@ where
             let op = identity_op::<M>(ns, ctx.clone());
             let mut s = LS::default();
             s.set_sparsity(&op);
-            s.set_linearisation(&op);
+            s.set_linearisation(&op).unwrap();
             let mut x = M::V::from_element(ns, 1.0, rhs_ctx);
             b.iter(|| {
                 if transpose {
@@ -1307,7 +1307,7 @@ where
             let op = identity_op::<M>(ns, ctx.clone());
             let mut s = LS::default();
             s.set_sparsity(&op);
-            s.set_linearisation(&op);
+            s.set_linearisation(&op).unwrap();
             let mut x = M::V::from_element(ns, 1.0, ctx.clone());
             let mut x_aug = M::V::from_element(ns, 1.0, aug_ctx);
             b.iter(|| {
@@ -1418,7 +1418,7 @@ where
             let mut s =
                 NewtonNonlinearSolver::<M, LS, NoLineSearch>::new(LS::default(), NoLineSearch);
             s.set_problem(&op);
-            s.reset_jacobian(&op, &x0);
+            s.reset_jacobian(&op, &x0).unwrap();
             let mut x = x0.clone();
             let mut x_aug = x0_aug.clone();
             let mut convergence = Convergence::new(1e-6, &atol);

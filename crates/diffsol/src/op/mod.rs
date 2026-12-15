@@ -27,7 +27,6 @@ pub mod linear_closure_autodiff;
 pub mod linear_closure_with_adjoint;
 pub mod linear_op;
 pub mod linearise;
-pub mod matrix;
 pub mod nonlinear_op;
 pub mod sdirk;
 pub mod stoch;
@@ -198,6 +197,9 @@ impl<C: NonLinearOp> NonLinearOp for &C {
     fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
         C::call_inplace(*self, x, t, y)
     }
+    fn time_partial_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+        C::time_partial_inplace(*self, x, t, y)
+    }
 }
 
 impl<C: NonLinearOpJacobian> NonLinearOpJacobian for &C {
@@ -359,6 +361,9 @@ mod tests {
             self.stats.borrow_mut().increment_call();
             y.copy_from(x);
         }
+        fn time_partial_inplace(&self, _x: &Self::V, _t: Self::T, y: &mut Self::V) {
+            y.copy_from(&Self::V::from_vec(vec![5.0, -6.0], self.ctx));
+        }
     }
 
     impl NonLinearOpJacobian for ForwardingOp {
@@ -458,6 +463,13 @@ mod tests {
         let mut y = crate::NalgebraVec::zeros(2, NalgebraContext::default());
         NonLinearOp::call_inplace(&&op, &x, 0.0, &mut y);
         y.assert_eq_st(&x, 1e-12);
+
+        // the override must pass through the &C wrapper, not fall back to finite differences
+        let expected_dt = crate::NalgebraVec::from_vec(vec![5.0, -6.0], NalgebraContext::default());
+        NonLinearOp::time_partial_inplace(&&op, &x, 0.0, &mut y);
+        y.assert_eq_st(&expected_dt, 1e-12);
+        NonLinearOp::time_partial(&&op, &x, 0.0).assert_eq_st(&expected_dt, 1e-12);
+        op.time_partial(&x, 0.0).assert_eq_st(&expected_dt, 1e-12);
 
         op.jac_mul_inplace(&x, 0.0, &x, &mut y);
         y.assert_eq_st(&x, 1e-12);

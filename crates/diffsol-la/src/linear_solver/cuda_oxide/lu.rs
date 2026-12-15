@@ -23,8 +23,8 @@ use cudarc::cusolver::sys::{
 
 use crate::context::{broadcast_batch, cuda_oxide::copy_at};
 use crate::cuda_common::{
-    batched_factor, batched_solve, check, getrf, getrf_batched, getrf_buffer_size, getrs,
-    getrs_batched, lane_ptrs,
+    batched_factor, batched_solve, check, check_factor_info, getrf, getrf_batched,
+    getrf_buffer_size, getrs, getrs_batched, lane_ptrs,
 };
 #[cfg(test)]
 use crate::cuda_common::{BATCHED_MIN_SOLVE_LANES, BATCHED_SMALL_N};
@@ -67,11 +67,13 @@ impl<T: ScalarCuda> Default for OxideLU<T> {
     fn default() -> Self {
         let handle = {
             let mut handle = MaybeUninit::uninit();
-            // SAFETY: `handle` is a valid out-pointer; the status is checked.
-            unsafe {
-                check(cusolverDnCreate(handle.as_mut_ptr()), "cusolverDnCreate");
-                handle.assume_init()
-            }
+            // SAFETY: `handle` is a valid out-pointer.
+            check(
+                unsafe { cusolverDnCreate(handle.as_mut_ptr()) },
+                "cusolverDnCreate",
+            );
+            // SAFETY: `check` panics unless `cusolverDnCreate` succeeded, so it wrote the handle.
+            unsafe { handle.assume_init() }
         };
         Self {
             matrix: None,
@@ -282,12 +284,12 @@ impl<T: ScalarCuda> OxideLU<T> {
                         n,
                         transpose,
                         nrhs,
-                        a.add(lu_b * nrows * ncols),
+                        a.wrapping_add(lu_b * nrows * ncols),
                         lda,
-                        piv.add(lu_b * nrows),
-                        xp.add(b * x_nstates),
+                        piv.wrapping_add(lu_b * nrows),
+                        xp.wrapping_add(b * x_nstates),
                         n,
-                        info.add(lu_b),
+                        info.wrapping_add(lu_b),
                     ),
                     "getrs",
                 );
@@ -349,13 +351,14 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
     fn set_linearisation<C: LinearOp<T = T, V = OxideVec<T>, M = OxideMat<T>, C = OxideContext>>(
         &mut self,
         op: &C,
-    ) {
+    ) -> Result<(), LaError> {
         op.matrix_inplace(self.matrix.as_mut().expect("Matrix not set"));
         let matrix = self.matrix.as_ref().unwrap();
         let ctx = op.context();
         let nbatch = ctx.nbatch();
         let nrows = matrix.nrows();
         let ncols = matrix.ncols();
+        self.linearisation_set = false;
         self.bind_stream(ctx);
 
         let m = c_int::try_from(nrows).unwrap();
@@ -412,11 +415,11 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
                             self.handle,
                             m,
                             n,
-                            a.add(b * nrows * ncols),
+                            a.wrapping_add(b * nrows * ncols),
                             lda,
                             ws,
-                            piv.add(b * nrows),
-                            info.add(b),
+                            piv.wrapping_add(b * nrows),
+                            info.wrapping_add(b),
                         ),
                         "getrf",
                     );
@@ -424,7 +427,16 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
             }
         }
         self.piv_dirty.set(true);
+        let nfo = self
+            .nfo
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .to_host_vec(&ctx.stream)
+            .expect("Failed to copy info");
+        check_factor_info(&nfo)?;
         self.linearisation_set = true;
+        Ok(())
     }
 
     fn solve_in_place(&self, x: &mut OxideVec<T>) -> Result<(), LaError> {
@@ -440,7 +452,6 @@ impl<T: ScalarCuda> LinearSolver<OxideMat<T>> for OxideLU<T> {
 mod tests {
     use super::*;
     use crate::linear_solver::tests::{batched_diagonal_op, diagonal_op_n};
-    use num_traits::FromPrimitive;
 
     crate::linear_solver::generate_lu_tests!(
         f64,
@@ -465,7 +476,7 @@ mod tests {
         let op = batched_diagonal_op::<OxideMat<T>>(&[2.0, 4.0, 5.0, 8.0], ctx.clone());
         let mut s = OxideLU::<T>::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let rhs: Vec<f64> = (1..=8).map(|i| i as f64).collect();
         let b = OxideVec::from_vec(fv(&rhs), ctx.clone());
         let x = s.solve(&b).unwrap();
@@ -491,7 +502,7 @@ mod tests {
         let op = diagonal_op_n::<OxideMat<T>>(n, 2.0, OxideContext::default());
         let mut s = OxideLU::<T>::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
         let wide = OxideContext::default().with_nbatch(BATCHED_MIN_SOLVE_LANES);
         let b = OxideVec::from_element(n, T::from_f64(4.0).unwrap(), wide.clone());
         let x = s.solve(&b).unwrap();
@@ -536,7 +547,7 @@ mod tests {
         let op = crate::linear_solver::tests::DiagonalOp { matrix };
         let mut s = OxideLU::<T>::default();
         s.set_sparsity(&op);
-        s.set_linearisation(&op);
+        s.set_linearisation(&op).unwrap();
 
         let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
         let mul = |transpose: bool| -> Vec<f64> {

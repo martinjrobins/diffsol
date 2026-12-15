@@ -29,6 +29,8 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_free(solution: *mut SolutionWr
         c_invalid_arg!("solution wrapper is null");
         return;
     }
+    // SAFETY: `solution` is not null, and the caller guarantees it came from `Box::into_raw` in
+    // this library and was not freed before
     unsafe {
         drop(Box::from_raw(solution));
     }
@@ -37,8 +39,9 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_free(solution: *mut SolutionWr
 /// Return the recorded solution values as a array.
 ///
 /// # Safety
-/// `solution` must be a valid pointer created by this library. `out_tensor`
-/// must be a valid, writable pointer to receive ownership of the returned array.
+/// `solution` must be null or a valid pointer created by this library that is not freed.
+/// `out_tensor` must be null or valid and writable, to receive ownership of the returned array. The
+/// function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_solution_wrapper_get_ys(
     solution: *const SolutionWrapper,
@@ -48,9 +51,13 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_get_ys(
         c_invalid_arg!("invalid arguments to diffsol_solution_wrapper_get_ys");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `solution` is not null (checked above), and the caller guarantees it is a valid
+    // pointer created by this library
     let solution = unsafe { &*solution };
     match solution.get_ys() {
         Ok(tensor) => {
+            // SAFETY: `out_tensor` is not null (checked above), and the caller guarantees it is
+            // valid and writable
             unsafe {
                 *out_tensor = boxed_tensor(tensor);
             }
@@ -66,8 +73,9 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_get_ys(
 /// Return the recorded solution times as a array.
 ///
 /// # Safety
-/// `solution` must be a valid pointer created by this library. `out_tensor`
-/// must be a valid, writable pointer to receive ownership of the returned array.
+/// `solution` must be null or a valid pointer created by this library that is not freed.
+/// `out_tensor` must be null or valid and writable, to receive ownership of the returned array. The
+/// function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_solution_wrapper_get_ts(
     solution: *const SolutionWrapper,
@@ -77,9 +85,13 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_get_ts(
         c_invalid_arg!("invalid arguments to diffsol_solution_wrapper_get_ts");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `solution` is not null (checked above), and the caller guarantees it is a valid
+    // pointer created by this library
     let solution = unsafe { &*solution };
     match solution.get_ts() {
         Ok(tensor) => {
+            // SAFETY: `out_tensor` is not null (checked above), and the caller guarantees it is
+            // valid and writable
             unsafe {
                 *out_tensor = boxed_tensor(tensor);
             }
@@ -95,8 +107,10 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_get_ts(
 /// Return the recorded forward sensitivities as a list of arrays.
 ///
 /// # Safety
-/// `solution` must be a valid pointer created by this library. `out_sens` and
-/// `out_sens_len` must be valid, writable pointers to receive the result.
+/// `solution` must be null or a valid pointer created by this library that is not freed. `out_sens`
+/// and `out_sens_len` must each be null or valid and writable. The function rejects a null pointer:
+/// it sets the last error and returns an error value. Free the list with
+/// `diffsol_tensor_list_free`, with the length from `out_sens_len`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_solution_wrapper_get_sens(
     solution: *const SolutionWrapper,
@@ -107,14 +121,18 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_get_sens(
         c_invalid_arg!("invalid arguments to diffsol_solution_wrapper_get_sens");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `solution` is not null (checked above), and the caller guarantees it is a valid
+    // pointer created by this library
     let solution = unsafe { &*solution };
     match solution.get_sens() {
         Ok(sens) => {
             let (sens_ptr, sens_len) = boxed_tensor_list(sens);
-            unsafe {
-                *out_sens = sens_ptr;
-                *out_sens_len = sens_len;
-            }
+            // SAFETY: `out_sens` is not null (checked above), and the caller guarantees it is
+            // valid and writable
+            unsafe { *out_sens = sens_ptr };
+            // SAFETY: `out_sens_len` is not null (checked above), and the caller guarantees it
+            // is valid and writable
+            unsafe { *out_sens_len = sens_len };
             DIFFSOL_OK
         }
         Err(err) => {

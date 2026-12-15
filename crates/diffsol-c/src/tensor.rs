@@ -405,10 +405,9 @@ mod cuda {
         ) -> Result<Vec<S>, cudarc::driver::DriverError> {
             let mut host = vec![S::default(); len];
             // SAFETY: the caller of the C API guarantees `len` contiguous values at `ptr`
-            unsafe {
-                result::memcpy_dtoh_async(&mut host, ptr as u64, stream)?;
-                result::stream::synchronize(stream)?;
-            }
+            unsafe { result::memcpy_dtoh_async(&mut host, ptr as u64, stream) }?;
+            // SAFETY: `stream` is the stream of the view, a stream of this device
+            unsafe { result::stream::synchronize(stream) }?;
             Ok(host)
         }
         Ok(match layout.dtype {
@@ -681,6 +680,22 @@ pub struct RawLayout {
     device: Device,
 }
 
+/// [RawLayout] as C may have written it, with any `dtype` value.
+#[repr(C)]
+struct CRawLayout {
+    ptr: *const u8,
+    dtype: i32,
+    ndim: usize,
+    shape: [usize; MAX_NDIM],
+    strides: [usize; MAX_NDIM],
+    device: Device,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<CRawLayout>() == std::mem::size_of::<RawLayout>()
+        && std::mem::align_of::<CRawLayout>() == std::mem::align_of::<RawLayout>()
+);
+
 impl RawLayout {
     /// A layout with a shape and strides (in bytes), or an error if they do not obey the layout
     /// rules.
@@ -913,10 +928,11 @@ impl RawLayout {
         if len == 0 {
             return &[];
         }
-        // SAFETY: the index is in range, and the layout rules make the `len` values of the column
-        // adjacent and aligned. The caller guarantees that they are valid values of type `T`
-        // during `'a`
-        unsafe { std::slice::from_raw_parts(self.ptr.add(offset) as *const T, len) }
+        // SAFETY: the caller guarantees the index is in range, so `offset` is in the data
+        let start = unsafe { self.ptr.add(offset) } as *const T;
+        // SAFETY: the layout rules make the `len` values of the column adjacent and aligned. The
+        // caller guarantees that they are valid values of type `T` during `'a`
+        unsafe { std::slice::from_raw_parts(start, len) }
     }
     /// The column `[:, index...]`, one slice of `shape[0]` values.
     ///
@@ -1303,11 +1319,16 @@ impl<'a> TensorView<'a> {
         if view.is_null() {
             return Err(layout_error("The tensor view is null".to_string()));
         }
-        // read the fields through a raw pointer: C may have written an invalid `dtype`
-        let l = unsafe { &raw const (*view).layout };
-        let (ptr, ndim, shape, strides, device) =
-            unsafe { ((*l).ptr, (*l).ndim, (*l).shape, (*l).strides, (*l).device) };
-        let dtype = unsafe { (&raw const (*l).dtype).cast::<i32>().read() };
+        // SAFETY: the caller guarantees a valid view, and `CRawLayout` has the layout of
+        // `RawLayout` with `dtype` as a plain integer, so any value C wrote is valid
+        let CRawLayout {
+            ptr,
+            dtype,
+            ndim,
+            shape,
+            strides,
+            device,
+        } = unsafe { view.cast::<CRawLayout>().read() };
         let Some(dtype) = crate::scalar_type_c::scalar_type_from_i32(dtype) else {
             return Err(layout_error(format!("Invalid dtype {dtype}")));
         };

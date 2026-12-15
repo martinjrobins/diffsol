@@ -42,14 +42,20 @@ pub(crate) fn parse_ode_new_common_args(
 /// Free a list of arrays previously returned by this library.
 ///
 /// # Safety
-/// `list` must be either null or a pointer returned by this library for a list
-/// of length `len`. Each pointed-to element remains owned separately.
+/// `list` must be null, or a list that this library returned and that is not freed. `len` must be
+/// the length that the library returned with the list, for example `out_sens_len` of
+/// `diffsol_solution_wrapper_get_sens`. The library cannot check `len`: a different value is
+/// undefined behaviour. This function frees only the list. Free each array in it with
+/// `diffsol_tensor_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_tensor_list_free(list: *mut *mut Tensor, len: usize) {
     if list.is_null() {
         c_invalid_arg!("tensor list is null");
         return;
     }
+    // SAFETY: `list` is not null (checked above). The `# Safety` contract says that this library
+    // returned it for a list of length `len`, so it came from `Box::into_raw` of a boxed slice of
+    // `len` pointers, and it was not freed before
     unsafe {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(list, len)));
     }
@@ -66,6 +72,8 @@ pub unsafe extern "C" fn diffsol_ode_free(ode: *mut OdeWrapper) {
         c_invalid_arg!("ode is null");
         return;
     }
+    // SAFETY: `ode` is not null (checked above). The `# Safety` contract says that this library
+    // returned it (from `Box::into_raw`), and that it was not freed before
     unsafe {
         drop(Box::from_raw(ode));
     }
@@ -74,9 +82,10 @@ pub unsafe extern "C" fn diffsol_ode_free(ode: *mut OdeWrapper) {
 /// Return a handle to the initial-condition solver options for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_options` must be
-/// a valid, writable pointer to receive ownership of the returned options
-/// object.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_options` must be null or valid and
+/// writable, to receive ownership of the returned options object. The function rejects a null
+/// pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_ic_options(
     ode: *const OdeWrapper,
@@ -85,9 +94,13 @@ pub unsafe extern "C" fn diffsol_ode_get_ic_options(
     if ode.is_null() || out_options.is_null() {
         return c_invalid_arg!("invalid arguments to diffsol_ode_get_ic_options");
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     let options = ode.get_ic_options();
     let boxed = Box::new(options);
+    // SAFETY: `out_options` is not null (checked above), and the `# Safety` contract says that
+    // it is writable
     unsafe {
         *out_options = Box::into_raw(boxed);
     }
@@ -97,9 +110,10 @@ pub unsafe extern "C" fn diffsol_ode_get_ic_options(
 /// Return a handle to the ODE solver options for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_options` must be
-/// a valid, writable pointer to receive ownership of the returned options
-/// object.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_options` must be null or valid and
+/// writable, to receive ownership of the returned options object. The function rejects a null
+/// pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_options(
     ode: *const OdeWrapper,
@@ -108,9 +122,13 @@ pub unsafe extern "C" fn diffsol_ode_get_options(
     if ode.is_null() || out_options.is_null() {
         return c_invalid_arg!("invalid arguments to diffsol_ode_get_options");
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     let options = ode.get_options();
     let boxed = Box::new(options);
+    // SAFETY: `out_options` is not null (checked above), and the `# Safety` contract says that
+    // it is writable
     unsafe {
         *out_options = Box::into_raw(boxed);
     }
@@ -161,8 +179,10 @@ pub unsafe extern "C" fn diffsol_ode_y0(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_y0", params);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
-    write_boxed(ode.y0(params), out_tensor)
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    unsafe { write_boxed(ode.y0(params), out_tensor) }
 }
 
 /// Evaluate the ODE right-hand side at a given time and state.
@@ -185,8 +205,10 @@ pub unsafe extern "C" fn diffsol_ode_rhs(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_rhs", params, y);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
-    write_boxed(ode.rhs(params, t, y), out_tensor)
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    unsafe { write_boxed(ode.rhs(params, t, y), out_tensor) }
 }
 
 /// Evaluate the ODE Jacobian-vector product at a given time and state.
@@ -210,8 +232,10 @@ pub unsafe extern "C" fn diffsol_ode_rhs_jac_mul(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_rhs_jac_mul", params, y, v);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
-    write_boxed(ode.rhs_jac_mul(params, t, y, v), out_tensor)
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    unsafe { write_boxed(ode.rhs_jac_mul(params, t, y, v), out_tensor) }
 }
 
 /// Solve an ODE up to a final time.
@@ -232,8 +256,10 @@ pub unsafe extern "C" fn diffsol_ode_solve(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve", params);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
-    write_boxed(ode.solve(params, final_time), out_solution)
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    unsafe { write_boxed(ode.solve(params, final_time), out_solution) }
 }
 
 /// Solve an ODE and sample the solution at requested times.
@@ -255,8 +281,10 @@ pub unsafe extern "C" fn diffsol_ode_solve_dense(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve_dense", params, t_eval);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
-    write_boxed(ode.solve_dense(params, t_eval), out_solution)
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    unsafe { write_boxed(ode.solve_dense(params, t_eval), out_solution) }
 }
 
 /// Solve an ODE and sample forward sensitivities at requested times.
@@ -277,8 +305,10 @@ pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve_fwd_sens", params, t_eval);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
-    write_boxed(ode.solve_fwd_sens(params, t_eval), out_solution)
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    unsafe { write_boxed(ode.solve_fwd_sens(params, t_eval), out_solution) }
 }
 
 /// Solve an ODE at requested times, and keep the solver state after each step for a later
@@ -303,11 +333,18 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve_vjp_fwd", params, t_eval);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &mut *ode };
     match ode.solve_vjp_fwd(params, t_eval) {
         Ok((solution, checkpoint)) => {
+            // SAFETY: `out_solution` is not null (checked above), and the `# Safety` contract
+            // says that it is writable
             unsafe {
                 *out_solution = Box::into_raw(Box::new(solution));
+            }
+            // SAFETY: `out_checkpoint` is not null (checked above), and the `# Safety` contract
+            // says that it is writable
+            unsafe {
                 *out_checkpoint = Box::into_raw(Box::new(checkpoint));
             }
             DIFFSOL_OK
@@ -347,8 +384,13 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve_vjp_bkwd", dgdu);
-    let (ode, checkpoint) = unsafe { (&mut *ode, &*checkpoint) };
-    write_boxed(ode.solve_vjp_bkwd(checkpoint, dgdu), out_tensor)
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &mut *ode };
+    // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
+    let checkpoint = unsafe { &*checkpoint };
+    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it
+    // is writable
+    unsafe { write_boxed(ode.solve_vjp_bkwd(checkpoint, dgdu), out_tensor) }
 }
 
 /// Write `result` to `out` (owned by the caller), or set the error.
@@ -358,6 +400,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
 unsafe fn write_boxed<T>(result: Result<T, DiffsolRtError>, out: *mut *mut T) -> i32 {
     match result {
         Ok(value) => {
+            // SAFETY: the caller guarantees that `out` is writable
             unsafe { *out = Box::into_raw(Box::new(value)) };
             DIFFSOL_OK
         }
@@ -371,7 +414,9 @@ unsafe fn write_boxed<T>(result: Result<T, DiffsolRtError>, out: *mut *mut T) ->
 /// Return the number of lanes (independent copies of the system) of an ODE in `out_value`.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_value` must be writable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_value` must be null or valid and writable.
+/// The function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_nbatch(
     ode: *const OdeWrapper,
@@ -381,9 +426,13 @@ pub unsafe extern "C" fn diffsol_ode_get_nbatch(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_nbatch");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_nbatch() {
         Ok(value) => {
+            // SAFETY: `out_value` is not null (checked above), and the `# Safety` contract says
+            // that it is writable
             unsafe {
                 *out_value = value;
             }
@@ -399,13 +448,17 @@ pub unsafe extern "C" fn diffsol_ode_get_nbatch(
 /// Return the matrix type configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_matrix_type(ode: *const OdeWrapper) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return -1;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_matrix_type() {
         Ok(value) => matrix_type_to_i32(value),
@@ -419,13 +472,17 @@ pub unsafe extern "C" fn diffsol_ode_get_matrix_type(ode: *const OdeWrapper) -> 
 /// Return the ODE solver enum configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_ode_solver(ode: *const OdeWrapper) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return -1;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_ode_solver() {
         Ok(value) => ode_solver_to_i32(value),
@@ -439,7 +496,9 @@ pub unsafe extern "C" fn diffsol_ode_get_ode_solver(ode: *const OdeWrapper) -> i
 /// Set the ODE solver enum for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_ode_solver(ode: *mut OdeWrapper, value: i32) -> i32 {
     if ode.is_null() {
@@ -453,7 +512,9 @@ pub unsafe extern "C" fn diffsol_ode_set_ode_solver(ode: *mut OdeWrapper, value:
             return DIFFSOL_BAD_ARG;
         }
     };
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_ode_solver(value) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -463,13 +524,17 @@ pub unsafe extern "C" fn diffsol_ode_set_ode_solver(ode: *mut OdeWrapper, value:
 /// Return the linear solver enum configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_linear_solver(ode: *const OdeWrapper) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return -1;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_linear_solver() {
         Ok(value) => linear_solver_to_i32(value),
@@ -483,7 +548,9 @@ pub unsafe extern "C" fn diffsol_ode_get_linear_solver(ode: *const OdeWrapper) -
 /// Set the linear solver enum for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_linear_solver(ode: *mut OdeWrapper, value: i32) -> i32 {
     if ode.is_null() {
@@ -497,7 +564,9 @@ pub unsafe extern "C" fn diffsol_ode_set_linear_solver(ode: *mut OdeWrapper, val
             return DIFFSOL_BAD_ARG;
         }
     };
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_linear_solver(value) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -507,17 +576,22 @@ pub unsafe extern "C" fn diffsol_ode_set_linear_solver(ode: *mut OdeWrapper, val
 /// Return the relative tolerance configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_value` must be a
-/// valid, writable pointer.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_value` must be null or valid and writable.
+/// The function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_rtol(ode: *const OdeWrapper, out_value: *mut f64) -> i32 {
     if ode.is_null() || out_value.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_get_rtol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_rtol() {
         Ok(value) => {
+            // SAFETY: `out_value` is not null (checked above), and the `# Safety` contract says
+            // that it is writable
             unsafe {
                 *out_value = value;
             }
@@ -530,14 +604,18 @@ pub unsafe extern "C" fn diffsol_ode_get_rtol(ode: *const OdeWrapper, out_value:
 /// Set the relative tolerance for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_rtol(ode: *mut OdeWrapper, value: f64) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_rtol(value) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -547,17 +625,22 @@ pub unsafe extern "C" fn diffsol_ode_set_rtol(ode: *mut OdeWrapper, value: f64) 
 /// Return the absolute tolerance configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_value` must be a
-/// valid, writable pointer.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_value` must be null or valid and writable.
+/// The function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_atol(ode: *const OdeWrapper, out_value: *mut f64) -> i32 {
     if ode.is_null() || out_value.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_get_atol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_atol() {
         Ok(value) => {
+            // SAFETY: `out_value` is not null (checked above), and the `# Safety` contract says
+            // that it is writable
             unsafe {
                 *out_value = value;
             }
@@ -570,14 +653,18 @@ pub unsafe extern "C" fn diffsol_ode_get_atol(ode: *const OdeWrapper, out_value:
 /// Set the absolute tolerance for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_atol(ode: *mut OdeWrapper, value: f64) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_atol(value) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -587,17 +674,22 @@ pub unsafe extern "C" fn diffsol_ode_set_atol(ode: *mut OdeWrapper, value: f64) 
 /// Return the initial time configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_value` must be a
-/// valid, writable pointer.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_value` must be null or valid and writable.
+/// The function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_t0(ode: *const OdeWrapper, out_value: *mut f64) -> i32 {
     if ode.is_null() || out_value.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_get_t0");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_t0() {
         Ok(value) => {
+            // SAFETY: `out_value` is not null (checked above), and the `# Safety` contract says
+            // that it is writable
             unsafe {
                 *out_value = value;
             }
@@ -610,14 +702,18 @@ pub unsafe extern "C" fn diffsol_ode_get_t0(ode: *const OdeWrapper, out_value: *
 /// Set the initial time for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_t0(ode: *mut OdeWrapper, value: f64) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_t0(value) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -627,17 +723,22 @@ pub unsafe extern "C" fn diffsol_ode_set_t0(ode: *mut OdeWrapper, value: f64) ->
 /// Return the initial step size configured for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_value` must be a
-/// valid, writable pointer.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_value` must be null or valid and writable.
+/// The function rejects a null pointer: it sets the last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_h0(ode: *const OdeWrapper, out_value: *mut f64) -> i32 {
     if ode.is_null() || out_value.is_null() {
         c_invalid_arg!("invalid arguments to diffsol_ode_get_h0");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_h0() {
         Ok(value) => {
+            // SAFETY: `out_value` is not null (checked above), and the `# Safety` contract says
+            // that it is writable
             unsafe {
                 *out_value = value;
             }
@@ -650,14 +751,18 @@ pub unsafe extern "C" fn diffsol_ode_get_h0(ode: *const OdeWrapper, out_value: *
 /// Set the initial step size for an ODE.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_h0(ode: *mut OdeWrapper, value: f64) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_h0(value) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -667,8 +772,10 @@ pub unsafe extern "C" fn diffsol_ode_set_h0(ode: *mut OdeWrapper, value: f64) ->
 /// Return whether output equations are integrated alongside state equations.
 ///
 /// # Safety
-/// `ode` must be a valid pointer created by this library. `out_value` must be a
-/// valid, writable pointer. The value is written as 0 for false and 1 for true.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_value` must be null or valid and writable.
+/// The function rejects a null pointer: it sets the last error and returns an error value. The
+/// value is written as 0 for false and 1 for true.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_integrate_out(
     ode: *const OdeWrapper,
@@ -678,9 +785,13 @@ pub unsafe extern "C" fn diffsol_ode_get_integrate_out(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_integrate_out");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_integrate_out() {
         Ok(value) => {
+            // SAFETY: `out_value` is not null (checked above), and the `# Safety` contract says
+            // that it is writable
             unsafe {
                 *out_value = i32::from(value);
             }
@@ -693,38 +804,50 @@ pub unsafe extern "C" fn diffsol_ode_get_integrate_out(
 /// Set whether output equations are integrated alongside state equations.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. Any non-zero
-/// `value` is treated as true.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value. Any non-zero `value` is treated as true.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_integrate_out(ode: *mut OdeWrapper, value: i32) -> i32 {
     if ode.is_null() {
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_integrate_out(value != 0) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
     }
 }
 
+/// Write `value` as a flag (0 or 1) to `out_is_some` and a value (0.0 for `None`) to `out_value`.
+///
+/// # Safety
+/// `out_is_some` and `out_value` must be valid, writable pointers.
 unsafe fn write_optional_f64(value: Option<f64>, out_is_some: *mut i32, out_value: *mut f64) {
-    match value {
-        Some(value) => unsafe {
-            *out_is_some = 1;
-            *out_value = value;
-        },
-        None => unsafe {
-            *out_is_some = 0;
-            *out_value = 0.0;
-        },
+    let (is_some, value) = match value {
+        Some(value) => (1, value),
+        None => (0, 0.0),
+    };
+    // SAFETY: the caller guarantees that `out_is_some` is valid and writable
+    unsafe {
+        *out_is_some = is_some;
+    }
+    // SAFETY: the caller guarantees that `out_value` is valid and writable
+    unsafe {
+        *out_value = value;
     }
 }
 
 /// Return the optional sensitivity relative tolerance.
 ///
 /// # Safety
-/// All pointers must be valid and writable where applicable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_is_some` and `out_value` must each be null
+/// or valid and writable. The function rejects a null pointer: it sets the last error and returns
+/// an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_sens_rtol(
     ode: *const OdeWrapper,
@@ -735,9 +858,13 @@ pub unsafe extern "C" fn diffsol_ode_get_sens_rtol(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_sens_rtol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_sens_rtol() {
         Ok(value) => {
+            // SAFETY: `out_is_some` and `out_value` are not null (checked above), and the
+            // `# Safety` contract says that they are writable
             unsafe {
                 write_optional_f64(value, out_is_some, out_value);
             }
@@ -750,7 +877,9 @@ pub unsafe extern "C" fn diffsol_ode_get_sens_rtol(
 /// Set the optional sensitivity relative tolerance.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_sens_rtol(
     ode: *mut OdeWrapper,
@@ -761,7 +890,9 @@ pub unsafe extern "C" fn diffsol_ode_set_sens_rtol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_sens_rtol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -771,7 +902,10 @@ pub unsafe extern "C" fn diffsol_ode_set_sens_rtol(
 /// Return the optional sensitivity absolute tolerance.
 ///
 /// # Safety
-/// All pointers must be valid and writable where applicable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_is_some` and `out_value` must each be null
+/// or valid and writable. The function rejects a null pointer: it sets the last error and returns
+/// an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_sens_atol(
     ode: *const OdeWrapper,
@@ -782,9 +916,13 @@ pub unsafe extern "C" fn diffsol_ode_get_sens_atol(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_sens_atol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_sens_atol() {
         Ok(value) => {
+            // SAFETY: `out_is_some` and `out_value` are not null (checked above), and the
+            // `# Safety` contract says that they are writable
             unsafe {
                 write_optional_f64(value, out_is_some, out_value);
             }
@@ -797,7 +935,9 @@ pub unsafe extern "C" fn diffsol_ode_get_sens_atol(
 /// Set the optional sensitivity absolute tolerance.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_sens_atol(
     ode: *mut OdeWrapper,
@@ -808,7 +948,9 @@ pub unsafe extern "C" fn diffsol_ode_set_sens_atol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_sens_atol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -818,7 +960,10 @@ pub unsafe extern "C" fn diffsol_ode_set_sens_atol(
 /// Return the optional output relative tolerance.
 ///
 /// # Safety
-/// All pointers must be valid and writable where applicable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_is_some` and `out_value` must each be null
+/// or valid and writable. The function rejects a null pointer: it sets the last error and returns
+/// an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_out_rtol(
     ode: *const OdeWrapper,
@@ -829,9 +974,13 @@ pub unsafe extern "C" fn diffsol_ode_get_out_rtol(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_out_rtol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_out_rtol() {
         Ok(value) => {
+            // SAFETY: `out_is_some` and `out_value` are not null (checked above), and the
+            // `# Safety` contract says that they are writable
             unsafe {
                 write_optional_f64(value, out_is_some, out_value);
             }
@@ -844,7 +993,9 @@ pub unsafe extern "C" fn diffsol_ode_get_out_rtol(
 /// Set the optional output relative tolerance.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_out_rtol(
     ode: *mut OdeWrapper,
@@ -855,7 +1006,9 @@ pub unsafe extern "C" fn diffsol_ode_set_out_rtol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_out_rtol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -865,7 +1018,10 @@ pub unsafe extern "C" fn diffsol_ode_set_out_rtol(
 /// Return the optional output absolute tolerance.
 ///
 /// # Safety
-/// All pointers must be valid and writable where applicable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_is_some` and `out_value` must each be null
+/// or valid and writable. The function rejects a null pointer: it sets the last error and returns
+/// an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_out_atol(
     ode: *const OdeWrapper,
@@ -876,9 +1032,13 @@ pub unsafe extern "C" fn diffsol_ode_get_out_atol(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_out_atol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_out_atol() {
         Ok(value) => {
+            // SAFETY: `out_is_some` and `out_value` are not null (checked above), and the
+            // `# Safety` contract says that they are writable
             unsafe {
                 write_optional_f64(value, out_is_some, out_value);
             }
@@ -891,7 +1051,9 @@ pub unsafe extern "C" fn diffsol_ode_get_out_atol(
 /// Set the optional output absolute tolerance.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_out_atol(
     ode: *mut OdeWrapper,
@@ -902,7 +1064,9 @@ pub unsafe extern "C" fn diffsol_ode_set_out_atol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_out_atol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -912,7 +1076,10 @@ pub unsafe extern "C" fn diffsol_ode_set_out_atol(
 /// Return the optional adjoint parameter relative tolerance.
 ///
 /// # Safety
-/// All pointers must be valid and writable where applicable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_is_some` and `out_value` must each be null
+/// or valid and writable. The function rejects a null pointer: it sets the last error and returns
+/// an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_param_rtol(
     ode: *const OdeWrapper,
@@ -923,9 +1090,13 @@ pub unsafe extern "C" fn diffsol_ode_get_param_rtol(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_param_rtol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_param_rtol() {
         Ok(value) => {
+            // SAFETY: `out_is_some` and `out_value` are not null (checked above), and the
+            // `# Safety` contract says that they are writable
             unsafe {
                 write_optional_f64(value, out_is_some, out_value);
             }
@@ -938,7 +1109,9 @@ pub unsafe extern "C" fn diffsol_ode_get_param_rtol(
 /// Set the optional adjoint parameter relative tolerance.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_param_rtol(
     ode: *mut OdeWrapper,
@@ -949,7 +1122,9 @@ pub unsafe extern "C" fn diffsol_ode_set_param_rtol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_param_rtol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -959,7 +1134,10 @@ pub unsafe extern "C" fn diffsol_ode_set_param_rtol(
 /// Return the optional adjoint parameter absolute tolerance.
 ///
 /// # Safety
-/// All pointers must be valid and writable where applicable.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. `out_is_some` and `out_value` must each be null
+/// or valid and writable. The function rejects a null pointer: it sets the last error and returns
+/// an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_get_param_atol(
     ode: *const OdeWrapper,
@@ -970,9 +1148,13 @@ pub unsafe extern "C" fn diffsol_ode_get_param_atol(
         c_invalid_arg!("invalid arguments to diffsol_ode_get_param_atol");
         return DIFFSOL_BAD_ARG;
     }
+    // SAFETY: `ode` is not null (checked above), and the `# Safety` contract says that it is a
+    // valid pointer created by this library
     let ode = unsafe { &*ode };
     match ode.get_param_atol() {
         Ok(value) => {
+            // SAFETY: `out_is_some` and `out_value` are not null (checked above), and the
+            // `# Safety` contract says that they are writable
             unsafe {
                 write_optional_f64(value, out_is_some, out_value);
             }
@@ -985,7 +1167,9 @@ pub unsafe extern "C" fn diffsol_ode_get_param_atol(
 /// Set the optional adjoint parameter absolute tolerance.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library.
+/// `ode` must be null or a valid pointer created by this library that is not freed. More than one
+/// thread can use the same `ode` at the same time. The function rejects a null pointer: it sets the
+/// last error and returns an error value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_set_param_atol(
     ode: *mut OdeWrapper,
@@ -996,7 +1180,9 @@ pub unsafe extern "C" fn diffsol_ode_set_param_atol(
         c_invalid_arg!("ode is null");
         return DIFFSOL_BAD_ARG;
     }
-    let ode = unsafe { &mut *ode };
+    // SAFETY: `ode` is not null (checked above) and, by the `# Safety` contract, came from this
+    // library. A shared reference is enough (see the module docs).
+    let ode = unsafe { &*ode };
     match ode.set_param_atol((value_is_some != 0).then_some(value)) {
         Ok(()) => DIFFSOL_OK,
         Err(err) => c_error!(&format!("{}", err)),
@@ -1011,13 +1197,8 @@ fn lanes(values: &[f64]) -> TensorView<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CStr;
     use std::ptr;
 
-    use crate::error_c::{
-        diffsol_error_code, diffsol_last_error_file, diffsol_last_error_line,
-        diffsol_last_error_message,
-    };
     #[cfg(feature = "diffsl-external-f64")]
     use crate::initial_condition_options::InitialConditionSolverOptions;
     #[cfg(feature = "diffsl-external-f64")]
@@ -1062,7 +1243,6 @@ mod tests {
         diffsol_solution_wrapper_get_sens, diffsol_solution_wrapper_get_ts,
         diffsol_solution_wrapper_get_ys,
     };
-    use crate::test_support::clear_last_error;
     #[cfg(feature = "diffsl-external-f64")]
     use crate::test_support::{
         assert_close, ffi_free_solution, ffi_read_tensor_1d, ffi_read_tensor_list_matrices,
@@ -1070,6 +1250,7 @@ mod tests {
         logistic_state_dr, mass_state_deps, rhs_input_deps, rhs_state_deps, ASSERT_TOL,
         LOGISTIC_X0,
     };
+    use crate::test_support::{assert_last_error_contains, c_string, clear_last_error};
 
     use super::*;
     #[cfg(any(
@@ -1080,51 +1261,6 @@ mod tests {
     ))]
     #[allow(unused_imports)]
     use crate::ode_diffsl_c::*;
-
-    unsafe fn c_string(ptr: *const std::os::raw::c_char) -> String {
-        assert!(!ptr.is_null(), "expected non-null C string");
-        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned()
-    }
-
-    unsafe fn assert_last_error_set() {
-        assert_eq!(
-            unsafe { diffsol_error_code() },
-            1,
-            "expected last error to be set"
-        );
-        let message_ptr = unsafe { diffsol_last_error_message() };
-        assert!(
-            !message_ptr.is_null(),
-            "expected last error message to be set"
-        );
-        let message = unsafe { c_string(message_ptr) };
-        assert!(
-            !message.is_empty(),
-            "expected last error message to be non-empty"
-        );
-        let file_ptr = unsafe { diffsol_last_error_file() };
-        assert!(!file_ptr.is_null(), "expected last error file to be set");
-        assert!(
-            unsafe { diffsol_last_error_line() } > 0,
-            "expected last error line to be > 0"
-        );
-    }
-
-    unsafe fn assert_last_error_contains(expected_substring: &str) {
-        unsafe { assert_last_error_set() };
-        let message_ptr = unsafe { diffsol_last_error_message() };
-        let message = unsafe { c_string(message_ptr) };
-        assert!(
-            message.contains(expected_substring),
-            "expected last error message to contain {expected_substring:?}, got {message:?}"
-        );
-        let file_ptr = unsafe { diffsol_last_error_file() };
-        assert!(!file_ptr.is_null(), "expected last error file to be set");
-        assert!(
-            unsafe { diffsol_last_error_line() } > 0,
-            "expected last error line to be > 0"
-        );
-    }
 
     #[cfg(feature = "diffsl-external-f64")]
     fn to_dep_pairs(values: &[(usize, usize)]) -> Vec<DiffsolDepPair> {
@@ -1239,6 +1375,21 @@ mod tests {
             );
             assert!(ode.is_null());
             assert_last_error_contains("invalid matrix_type");
+
+            clear_last_error();
+            let ode = diffsol_ode_new_external(
+                matrix_type_to_i32(MatrixType::NalgebraDense),
+                linear_solver_to_i32(LinearSolverType::Default),
+                ode_solver_to_i32(OdeSolverType::Bdf),
+                ptr::null(),
+                3,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+            );
+            assert!(ode.is_null());
+            assert_last_error_contains("dependency pointer is null");
         }
     }
 
@@ -1831,11 +1982,11 @@ mod jit_tests {
         match expected {
             Some(expected) => {
                 assert_eq!(is_some, 1, "{name} is_some");
-                assert_close(value, expected, ASSERT_TOL, name);
+                assert_eq!(value, expected, "{name}");
             }
             None => {
                 assert_eq!(is_some, 0, "{name} is_some");
-                assert_close(value, 0.0, ASSERT_TOL, name);
+                assert_eq!(value, 0.0, "{name}");
             }
         }
     }
@@ -1899,13 +2050,13 @@ mod jit_tests {
                 assert_eq!(integrate_out, 0);
 
                 assert_eq!(diffsol_ode_set_sens_rtol(ode, 1, 1e-6), DIFFSOL_OK);
-                assert_eq!(diffsol_ode_set_sens_atol(ode, 1, 1e-6), DIFFSOL_OK);
+                assert_eq!(diffsol_ode_set_sens_atol(ode, 1, 1e-7), DIFFSOL_OK);
                 assert_eq!(diffsol_ode_set_out_rtol(ode, 1, 2e-3), DIFFSOL_OK);
                 assert_eq!(diffsol_ode_set_out_atol(ode, 1, 2e-4), DIFFSOL_OK);
                 assert_eq!(diffsol_ode_set_param_rtol(ode, 1, 3e-3), DIFFSOL_OK);
                 assert_eq!(diffsol_ode_set_param_atol(ode, 1, 3e-4), DIFFSOL_OK);
                 assert_optional_f64(diffsol_ode_get_sens_rtol, ode, Some(1e-6), "jit sens rtol");
-                assert_optional_f64(diffsol_ode_get_sens_atol, ode, Some(1e-6), "jit sens atol");
+                assert_optional_f64(diffsol_ode_get_sens_atol, ode, Some(1e-7), "jit sens atol");
                 assert_optional_f64(diffsol_ode_get_out_rtol, ode, Some(2e-3), "jit out rtol");
                 assert_optional_f64(diffsol_ode_get_out_atol, ode, Some(2e-4), "jit out atol");
                 assert_optional_f64(
@@ -1947,6 +2098,21 @@ mod jit_tests {
                     DIFFSOL_OK
                 );
                 assert_eq!(ffi_read_tensor_vector(y0_ptr), vec![LOGISTIC_X0]);
+
+                let storage = [0.0f64; 2];
+                let misaligned = (storage.as_ptr() as *const u8).wrapping_add(1) as *const f64;
+                // a view that C filled with a misaligned pointer (the first field of the view)
+                let mut bad_view = lanes(&params);
+                // SAFETY: the view starts with its data pointer
+                (&raw mut bad_view)
+                    .cast::<*const u8>()
+                    .write(misaligned as *const u8);
+                let mut bad_ptr = ptr::null_mut();
+                assert_eq!(
+                    diffsol_ode_y0(ode, &bad_view, &mut bad_ptr),
+                    DIFFSOL_BAD_ARG
+                );
+                assert!(bad_ptr.is_null());
 
                 let mut rhs_ptr = ptr::null_mut();
                 assert_eq!(
