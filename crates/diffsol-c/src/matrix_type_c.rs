@@ -30,31 +30,35 @@ pub(crate) fn matrix_type_from_i32(value: i32) -> Option<MatrixType> {
     }
 }
 
-/// The matrix type of the C value `matrix_type`. For `CudaDense`, this is on the CUDA device
-/// `device`, which must exist; `None` (for a constructor that does not take a device) and builds
-/// without the `cuda` feature leave the device unchecked, so that the constructor reports the
-/// real reason that it cannot use `CudaDense`. Sets the error and returns `None` if an argument
-/// is invalid.
+/// The matrix type of `matrix_type`, on CUDA device `device` for `CudaDense`. `None` skips the
+/// device. Sets the error and returns `None` if an argument is invalid.
 pub(crate) fn matrix_type_with_device(matrix_type: i32, device: Option<i32>) -> Option<MatrixType> {
     let Some(matrix_type) = matrix_type_from_i32(matrix_type) else {
         c_invalid_arg!("invalid matrix_type");
         return None;
     };
-    #[cfg(feature = "cuda")]
-    if let (MatrixType::CudaDense { .. }, Some(device)) = (matrix_type, device) {
-        let exists =
-            |d: usize| cudarc::driver::CudaContext::device_count().is_ok_and(|n| d < n as usize);
-        return match usize::try_from(device) {
-            Ok(device) if exists(device) => Some(MatrixType::CudaDense { device }),
-            _ => {
-                c_invalid_arg!(&format!("invalid device {device}"));
-                None
-            }
-        };
+    let (MatrixType::CudaDense { .. }, Some(device)) = (matrix_type, device) else {
+        return Some(matrix_type);
+    };
+    match usize::try_from(device) {
+        Ok(device) if cuda_device_exists(device) => Some(MatrixType::CudaDense { device }),
+        // without `cuda`, the constructor reports the missing feature
+        _ if cfg!(not(feature = "cuda")) => Some(matrix_type),
+        _ => {
+            c_invalid_arg!(&format!("invalid device {device}"));
+            None
+        }
     }
-    #[cfg(not(feature = "cuda"))]
-    let _ = device;
-    Some(matrix_type)
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_device_exists(device: usize) -> bool {
+    cudarc::driver::CudaContext::device_count().is_ok_and(|n| device < n as usize)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn cuda_device_exists(_device: usize) -> bool {
+    true
 }
 
 pub(crate) fn matrix_type_to_i32(value: MatrixType) -> i32 {

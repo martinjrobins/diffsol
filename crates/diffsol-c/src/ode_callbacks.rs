@@ -66,7 +66,7 @@
 //!
 //! With the `cuda_dense` matrix type, the views are in device memory. Launch the kernel on
 //! `y->device.stream` and return without waiting for it. Inputs and outputs of a solve are
-//! device tensors.
+//! device tensors, except `t_eval`, which can be in host or device memory.
 //!
 //! The `root` and `reset` callbacks are not available with more than one lane (`nbatch > 1`).
 //!
@@ -733,6 +733,14 @@ pub struct OdeCallbacks<M: Matrix> {
     patterns: Patterns<M>,
     statistics: RefCell<OpStatistics>,
     error: Cell<Option<OdeCallbackError>>,
+}
+
+impl<M: Matrix> Drop for OdeCallbacks<M> {
+    fn drop(&mut self) {
+        // finish the queued kernels before `user_data` is freed; a failed sync (a device error)
+        // must not unwind through the C API
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ctx.synchronize()));
+    }
 }
 
 impl<M: CallbackMatrix> OdeCallbacks<M> {

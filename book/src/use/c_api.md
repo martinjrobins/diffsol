@@ -251,7 +251,8 @@ stream, or synchronize the stream that wrote it before the call: the solver does
 non-blocking stream, and could read the data before it is written.
 The library copies the params during the call, so you can free them after it. The times can
 be in host or device memory. The solution arrays are in device memory: copy them to the host
-to read them.
+to read them. Work on their stream (`device.stream` of the array) may still be writing them, so
+read them on that stream or synchronize it first.
 
 ```cpp
 {{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_cuda.cu:solve}}

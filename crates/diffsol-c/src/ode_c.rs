@@ -159,11 +159,16 @@ macro_rules! read_views {
 ///
 /// `params` is a `[nparams, nlanes]` array: lane `b` is the parameters of lane `b` of the ODE.
 /// `nlanes` must be the number of lanes of the ODE (`diffsol_ode_get_nbatch`) or 1; one lane of
-/// parameters is used for all the lanes. Its scalar type must be that of the ODE for a CUDA ODE,
-/// where it must also be in device memory. diffsol waits for the stream of the view before it
-/// reads the values: for a view from `diffsol_tensor_view_col_major` this is the default stream,
-/// so synchronize any other stream that wrote the data first. All the functions that take lanes of values use this layout.
-/// `diffsol_tensor_view_col_major`, with the matrix type and device of the ODE, makes a view.
+/// parameters is used for all the lanes. All the functions that take lanes of values use this
+/// layout. `diffsol_tensor_view_col_major`, with the matrix type and device of the ODE, makes a
+/// view.
+///
+/// For a CUDA ODE, the inputs must be in device memory with the scalar type of the ODE. diffsol
+/// waits for the stream of each input view before it reads it: for a view from
+/// `diffsol_tensor_view_col_major` this is the default stream, so synchronize any other stream
+/// that wrote the data first. The results are device tensors that work on their stream
+/// (`tensor->device.stream`) may still be writing: wait for that stream before reading them on
+/// another stream.
 ///
 /// The result is a `[nstates, nbatch]` array.
 ///
@@ -184,7 +189,7 @@ pub unsafe extern "C" fn diffsol_ode_y0(
     read_views!("diffsol_ode_y0", params);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.y0(params), out_tensor) }
 }
 
@@ -210,7 +215,7 @@ pub unsafe extern "C" fn diffsol_ode_rhs(
     read_views!("diffsol_ode_rhs", params, y);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.rhs(params, t, y), out_tensor) }
 }
 
@@ -237,7 +242,7 @@ pub unsafe extern "C" fn diffsol_ode_rhs_jac_mul(
     read_views!("diffsol_ode_rhs_jac_mul", params, y, v);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.rhs_jac_mul(params, t, y, v), out_tensor) }
 }
 
@@ -261,7 +266,7 @@ pub unsafe extern "C" fn diffsol_ode_solve(
     read_views!("diffsol_ode_solve", params);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.solve(params, final_time), out_solution) }
 }
 
@@ -286,7 +291,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_dense(
     read_views!("diffsol_ode_solve_dense", params, t_eval);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.solve_dense(params, t_eval), out_solution) }
 }
 
@@ -310,7 +315,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
     read_views!("diffsol_ode_solve_fwd_sens", params, t_eval);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.solve_fwd_sens(params, t_eval), out_solution) }
 }
 
@@ -391,8 +396,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
     let ode = unsafe { &*ode };
     // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
     let checkpoint = unsafe { &*checkpoint };
-    // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it
-    // is writable
+    // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.solve_vjp_bkwd(checkpoint, dgdu), out_tensor) }
 }
 

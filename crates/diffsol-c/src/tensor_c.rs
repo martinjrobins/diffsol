@@ -260,4 +260,28 @@ mod tests {
             DIFFSOL_BAD_ARG
         );
     }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn a_cuda_view_keeps_its_device_without_the_cuda_feature() {
+        let values = [1.0f64];
+        let shape = [1usize];
+        let mut view = MaybeUninit::uninit();
+        // SAFETY: `values` and `shape` are valid, and `view` is writable
+        let status = unsafe {
+            diffsol_tensor_view_col_major(
+                values.as_ptr() as *const u8,
+                DIFFSOL_SCALAR_TYPE_F64,
+                1,
+                shape.as_ptr(),
+                crate::matrix_type_c::DIFFSOL_MATRIX_TYPE_CUDA_DENSE,
+                1,
+                view.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, DIFFSOL_OK);
+        // SAFETY: the call succeeded, so it wrote the view
+        let view = unsafe { view.assume_init() };
+        assert_eq!(view.device(), Device::cuda(1, ptr::null_mut()));
+    }
 }
