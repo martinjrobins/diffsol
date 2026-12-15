@@ -828,6 +828,19 @@ fn cuda_matrix_type_without_the_feature_is_rejected_and_user_data_is_freed() {
     ));
     assert!(err.contains("cuda"), "{err}");
     assert_eq!(frees.load(Ordering::SeqCst), 1);
+
+    // through C, a device that would be invalid does not hide the missing feature
+    let (ud, frees) = new_user_data(0);
+    let desc = f64_callbacks::desc(ud);
+    let ode = unsafe { diffsol_ode_new_callbacks_f64(&desc, 3, 0, 0, 1, -1) };
+    assert!(ode.is_null());
+    let message =
+        unsafe { std::ffi::CStr::from_ptr(diffsol_c::error_c::diffsol_last_error_message()) };
+    assert!(
+        message.to_str().unwrap().contains("`cuda` feature"),
+        "{message:?}"
+    );
+    assert_eq!(frees.load(Ordering::SeqCst), 1);
 }
 
 #[test]

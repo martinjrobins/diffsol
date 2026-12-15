@@ -10,11 +10,10 @@ use crate::tensor::{Tensor, TensorView};
 use crate::vjp_checkpoint::VjpCheckpointWrapper;
 use crate::{c_error, c_invalid_arg};
 
-/// Parse the enum values of an ODE constructor. `device` is only used, and checked, for the
-/// `cuda_dense` matrix type.
+/// Parse the enum values of an ODE constructor, see [matrix_type_with_device] for `device`.
 pub(crate) fn parse_ode_new_common_args(
     matrix_type: i32,
-    device: i32,
+    device: Option<i32>,
     linear_solver: i32,
     ode_solver: i32,
 ) -> Option<(
@@ -142,7 +141,8 @@ macro_rules! read_views {
 /// `nlanes` must be the number of lanes of the ODE (`diffsol_ode_get_nbatch`) or 1; one lane of
 /// parameters is used for all the lanes. Its scalar type must be that of the ODE for a CUDA ODE,
 /// where it must also be in device memory. diffsol waits for the stream of the view before it
-/// reads the values. All the functions that take lanes of values use this layout.
+/// reads the values: for a view from `diffsol_tensor_view_col_major` this is the default stream,
+/// so synchronize any other stream that wrote the data first. All the functions that take lanes of values use this layout.
 /// `diffsol_tensor_view_col_major`, with the matrix type and device of the ODE, makes a view.
 ///
 /// The result is a `[nstates, nbatch]` array.

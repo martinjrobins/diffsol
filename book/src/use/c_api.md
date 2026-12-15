@@ -246,7 +246,9 @@ Create the solver with the CUDA matrix type and the device:
 
 The params must be in the memory of the same device. Make their view with
 `diffsol_tensor_view_col_major`, with the CUDA matrix type and the device. The view uses the
-default stream of the device, so write the data on that stream, or synchronize before the call.
+legacy default stream of the device, which the solver also uses. Write the data on that
+stream, or synchronize the stream that wrote it before the call: the solver does not wait for a
+non-blocking stream, and could read the data before it is written.
 The library copies the params during the call, so you can free them after it. The times can
 be in host or device memory. The solution arrays are in device memory: copy them to the host
 to read them.

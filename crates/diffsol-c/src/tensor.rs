@@ -554,7 +554,8 @@ fn col_major_strides<const N: usize>(size: usize, shape: [usize; N]) -> [usize; 
     let mut stride = size;
     for (s, n) in strides.iter_mut().zip(shape) {
         *s = stride;
-        stride *= n;
+        // an overflow saturates, and then fails the extent check of `check_layout`
+        stride = stride.saturating_mul(n);
     }
     strides
 }
@@ -589,10 +590,28 @@ fn check_layout(
             strides.len()
         )));
     }
-    if ptr.is_null() && shape.iter().product::<usize>() > 0 {
-        return Err(layout_error("The data pointer is null".to_string()));
-    }
     let size = scalar_size(dtype);
+    let too_large = || layout_error(format!("The shape {shape:?} is too large"));
+    let count = shape
+        .iter()
+        .try_fold(1usize, |count, &n| count.checked_mul(n))
+        .ok_or_else(too_large)?;
+    if count > 0 {
+        // the bytes from the first value to the end of the last one
+        let extent = shape
+            .iter()
+            .zip(strides)
+            .try_fold(size, |extent, (&n, &stride)| {
+                (n - 1).checked_mul(stride)?.checked_add(extent)
+            })
+            .filter(|&extent| extent <= isize::MAX as usize)
+            .ok_or_else(too_large)?;
+        if ptr.is_null() || (ptr as usize).checked_add(extent).is_none() {
+            return Err(layout_error(
+                "The data pointer is null or out of range".to_string(),
+            ));
+        }
+    }
     if shape[0] > 1 && strides[0] != size {
         return Err(layout_error(format!(
             "The values of a column are not adjacent: strides[0] is {} bytes, expected {size}",
@@ -1491,7 +1510,10 @@ impl<'a> TensorViewMut<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Device, FromTensor, Tensor, TensorLayout, TensorView, TensorViewMut, ToTensor};
+    use super::{
+        Device, FromTensor, MatrixType, ScalarType, Tensor, TensorLayout, TensorView,
+        TensorViewMut, ToTensor,
+    };
 
     #[test]
     fn host_tensors_are_on_the_cpu_and_device_tensors_are_not_read() {
@@ -1513,6 +1535,17 @@ mod tests {
         let mut view = tensor.view();
         view.layout.device = bad;
         assert!(unsafe { TensorView::from_c(&view) }.is_err());
+        for shape in [[usize::MAX, 2, 1], [1 << 63, 2, 1]] {
+            let view = unsafe {
+                TensorView::try_col_major(
+                    std::ptr::null(),
+                    &shape,
+                    ScalarType::F64,
+                    MatrixType::NalgebraDense,
+                )
+            };
+            assert!(view.is_err(), "{shape:?}");
+        }
         let mut null = tensor.view();
         null.layout.ptr = std::ptr::null();
         assert!(unsafe { TensorView::from_c(&null) }.is_err());

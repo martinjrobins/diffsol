@@ -27,7 +27,7 @@ unsafe fn new_callbacks<T: CallbackScalar>(
     // copy the descriptor: the caller's struct need not outlive this call
     let callbacks = unsafe { *callbacks };
     let Some((matrix_type, linear_solver, ode_solver)) =
-        parse_ode_new_common_args(matrix_type, device, linear_solver, ode_solver)
+        parse_ode_new_common_args(matrix_type, Some(device), linear_solver, ode_solver)
     else {
         // SAFETY: the caller gave up `user_data`, which nothing else owns yet
         drop(unsafe { UserData::own(&callbacks) });

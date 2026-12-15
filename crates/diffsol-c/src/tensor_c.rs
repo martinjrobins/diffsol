@@ -146,6 +146,10 @@ pub unsafe extern "C" fn diffsol_tensor_view(
 /// host memory, or for `DIFFSOL_MATRIX_TYPE_CUDA_DENSE` the memory of the CUDA device `device`
 /// (which the other matrix types ignore).
 ///
+/// A CUDA view uses the legacy default stream of the device, which the solver also uses. Write
+/// the data on that stream, or synchronize the stream that wrote it (for example a non-blocking
+/// stream) before the view is used, else the solver can read the data before it is written.
+///
 /// Returns `DIFFSOL_OK`, or `DIFFSOL_BAD_ARG` if an argument is invalid (for example `ptr` is not
 /// aligned for `dtype`).
 ///
@@ -165,7 +169,7 @@ pub unsafe extern "C" fn diffsol_tensor_view_col_major(
         c_invalid_arg!("invalid dtype");
         return DIFFSOL_BAD_ARG;
     };
-    let Some(matrix_type) = matrix_type_with_device(matrix_type, device) else {
+    let Some(matrix_type) = matrix_type_with_device(matrix_type, Some(device)) else {
         return DIFFSOL_BAD_ARG;
     };
     if out_view.is_null() || shape.is_null() || ndim == 0 || ndim > MAX_NDIM {
