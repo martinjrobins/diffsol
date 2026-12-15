@@ -511,6 +511,82 @@ mod cuda {
             Ok(m)
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use diffsol::{Context, CudaContext, Vector};
+
+        fn ctx(nbatch: usize) -> CudaContext {
+            CudaContext::default().clone_with_nbatch(nbatch).unwrap()
+        }
+
+        fn host<L: TensorLayout>(value: &L) -> Vec<f64> {
+            // SAFETY: the layout shows the data of `value`, which is borrowed during the call
+            host_values(unsafe { TensorView::from_layout(value.tensor_layout()) }).unwrap()
+        }
+
+        /// `layout` with the shape `shape` and the strides `strides`, on `device`.
+        fn relayout(
+            layout: RawLayout,
+            shape: &[usize],
+            strides: &[usize],
+            device: Device,
+        ) -> RawLayout {
+            RawLayout::valid(layout.ptr, shape, strides, layout.dtype).on_device(device)
+        }
+
+        fn from_tensor_err(layout: RawLayout, nbatch: usize) -> String {
+            // SAFETY: the layouts in these tests reach only the values of their source vector
+            let view = unsafe { TensorView::from_layout(layout) };
+            CudaVec::<f64>::from_tensor(view, &ctx(nbatch))
+                .unwrap_err()
+                .to_string()
+        }
+
+        #[test]
+        fn a_matrix_input_is_broadcast_to_each_lane() {
+            let src = CudaVec::<f64>::from_vec(vec![1.0, 2.0, 3.0, 4.0], ctx(1));
+            let layout = src.tensor_layout();
+            let layout = relayout(layout, &[2, 2, 1], &[8, 16, 32], layout.device);
+            // SAFETY: the layout shows the 4 values of `src`
+            let view = unsafe { TensorView::from_layout(layout) };
+            let m = CudaMat::<f64>::from_tensor(view, &ctx(2)).unwrap();
+            assert_eq!(host(&m), [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]);
+        }
+
+        #[test]
+        fn invalid_device_inputs_are_rejected() {
+            let src = CudaVec::<f64>::from_vec(vec![1.0, 2.0, 3.0, 4.0], ctx(1));
+            let layout = src.tensor_layout();
+            // two lanes of one value, with a gap between them
+            let gaps = relayout(layout, &[1, 2], &[8, 16], layout.device);
+            let err = from_tensor_err(gaps, 2);
+            assert!(err.contains("contiguous"), "{err}");
+            let (_, stream) = layout.device.as_cuda().unwrap();
+            let other = relayout(layout, &[4, 1], &[8, 32], Device::cuda(1, stream));
+            assert!(from_tensor_err(other, 1).contains("device 1"));
+        }
+
+        #[test]
+        fn the_stream_of_an_input_is_waited_for() {
+            let values: Vec<f64> = (0..1024).map(f64::from).collect();
+            let ctx = ctx(1);
+            let probe = CudaVec::<f64>::zeros(1, ctx.clone());
+            let stream = probe.inner().context().new_stream().unwrap();
+            let data = stream.clone_htod(&values).unwrap();
+            // SAFETY: the layout shows the values of `data`
+            let view = unsafe { TensorView::from_layout(cuda_layout(&data, [values.len(), 1])) };
+            let v = CudaVec::<f64>::from_tensor(view, &ctx).unwrap();
+            assert_eq!(host(&v), values);
+        }
+
+        #[test]
+        fn single_precision_device_values_are_read() {
+            let v = CudaVec::<f32>::from_vec(vec![0.5, 1.5], ctx(1));
+            assert_eq!(host(&v), [0.5, 1.5]);
+        }
+    }
 }
 
 impl<V: TensorLayout + Send + Sync + 'static> ToTensor for V {
@@ -2139,5 +2215,22 @@ mod tests {
         assert_eq!(tensor.shape(), &[3]);
         assert_eq!(tensor.column::<f64>(&[]).unwrap(), &[1.0, 2.0, 3.0]);
         assert_eq!(tensor.columns::<f64>().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn views_that_c_wrote_are_checked() {
+        let values = [1.0f64, 2.0];
+        let check = |edit: &dyn Fn(&mut super::CRawLayout), expect: &str| {
+            let view = TensorView::from_slice(&values, &[2]);
+            // SAFETY: a view has the layout of `CRawLayout`, as C sees it
+            let mut c_view = unsafe { (&raw const view).cast::<super::CRawLayout>().read() };
+            edit(&mut c_view);
+            // SAFETY: the view points to `values`, and C may write any `dtype`
+            let err = unsafe { TensorView::from_c((&raw const c_view).cast()) }.unwrap_err();
+            assert!(err.to_string().contains(expect), "{err}");
+        };
+        check(&|l| l.dtype = 99, "Invalid dtype 99");
+        check(&|l| l.ndim = 0, "1 to 3 axes");
+        check(&|l| l.ndim = super::MAX_NDIM + 1, "1 to 3 axes");
     }
 }

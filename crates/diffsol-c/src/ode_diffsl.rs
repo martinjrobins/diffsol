@@ -865,6 +865,32 @@ mod tests {
         solve.problem.eqn.get_params(&mut params);
         assert_eq!(params.get_index(0), 2.0);
     }
+
+    #[test]
+    fn diffsl_factories_reject_the_cuda_matrix_type() {
+        use super::*;
+        let cuda = MatrixType::CudaDense { device: 0 };
+        let check = |result: Result<Box<dyn Solve>, DiffsolRtError>| {
+            let err = result.err().expect("cuda_dense must be rejected");
+            assert!(err.to_string().contains(CUDA_UNSUPPORTED), "{err}");
+        };
+        let backend = crate::test_support::available_jit_backends()[0];
+        check(solve_factory_jit("", backend, cuda, ScalarType::F64));
+        check(solve_factory_from_serialized_diffsl(
+            &[],
+            cuda,
+            ScalarType::F64,
+        ));
+        #[cfg(feature = "diffsl-external-dynamic")]
+        check(solve_factory_external_dynamic(
+            PathBuf::from("missing"),
+            vec![],
+            vec![],
+            vec![],
+            cuda,
+            ScalarType::F64,
+        ));
+    }
 }
 
 const CUDA_UNSUPPORTED: &str = "DiffSL models are not supported with the cuda_dense matrix type";

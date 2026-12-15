@@ -261,6 +261,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_device_of_a_tensor() {
+        let tensor = Tensor::from_vec(vec![1.0f64], &[1]);
+        let mut device = MaybeUninit::uninit();
+        // SAFETY: `tensor` is valid, and `device` is writable
+        let status = unsafe { diffsol_tensor_device(&tensor, device.as_mut_ptr()) };
+        assert_eq!(status, DIFFSOL_OK);
+        // SAFETY: the call succeeded, so it wrote the device
+        assert_eq!(unsafe { device.assume_init() }, Device::CPU);
+        // SAFETY: null pointers are rejected
+        let status = unsafe { diffsol_tensor_device(ptr::null(), device.as_mut_ptr()) };
+        assert_eq!(status, DIFFSOL_BAD_ARG);
+    }
+
+    #[test]
+    fn invalid_col_major_views_are_rejected() {
+        let values = [1.0f64, 2.0];
+        let misaligned = (values.as_ptr() as *const u8).wrapping_add(1);
+        let view_status = |ptr: *const u8, dtype: i32, ndim: usize, shape: *const usize| {
+            let mut view = MaybeUninit::uninit();
+            // SAFETY: `ptr` and `shape` are null or point to the arrays above, and `view` is
+            // writable
+            unsafe {
+                diffsol_tensor_view_col_major(
+                    ptr,
+                    dtype,
+                    ndim,
+                    shape,
+                    DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE,
+                    -1,
+                    view.as_mut_ptr(),
+                )
+            }
+        };
+        let ptr = values.as_ptr() as *const u8;
+        let shape = [2usize];
+        assert_eq!(view_status(ptr, 99, 1, shape.as_ptr()), DIFFSOL_BAD_ARG);
+        assert_eq!(
+            view_status(ptr, DIFFSOL_SCALAR_TYPE_F64, 1, ptr::null()),
+            DIFFSOL_BAD_ARG
+        );
+        assert_eq!(
+            view_status(ptr, DIFFSOL_SCALAR_TYPE_F64, 0, shape.as_ptr()),
+            DIFFSOL_BAD_ARG
+        );
+        assert_eq!(
+            view_status(misaligned, DIFFSOL_SCALAR_TYPE_F64, 1, shape.as_ptr()),
+            DIFFSOL_BAD_ARG
+        );
+    }
+
     #[cfg(not(feature = "cuda"))]
     #[test]
     fn a_cuda_view_keeps_its_device_without_the_cuda_feature() {
