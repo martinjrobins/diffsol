@@ -17,7 +17,7 @@ default = ["nalgebra", "faer"]
 autodiff = []
 faer = ["diffsol-la/faer", "diffsol-nl/faer"]
 nalgebra = ["diffsol-la/nalgebra", "diffsol-nl/nalgebra"]
-cuda = ["diffsol-la/cuda", "diffsol-nl/cuda"]
+cuda = ["diffsol-la/cuda", "diffsol-nl/cuda", "dep:cudarc"]
 cuda-oxide = ["diffsol-la/cuda-oxide", "diffsol-nl/cuda-oxide"]
 algebraic-ops = ["diffsol-la/algebraic-ops"]
 sundials = ["suitesparse_sys", "bindgen", "cc"]
@@ -55,6 +55,7 @@ diffsol-nl = { workspace = true, features = ["nalgebra", "faer"] }
 num-traits = { workspace = true }
 serde = { workspace = true }
 diffsl = { workspace = true, optional = true }
+cudarc = { workspace = true, optional = true, features = ["driver", "nvrtc", "std"] }
 petgraph = "0.8.3"
 suitesparse_sys = { version = "0.1", optional = true }
 thiserror = "2.0"
