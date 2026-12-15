@@ -111,8 +111,8 @@ pub(crate) fn host_values<T: FromPrimitive>(
     tensor: TensorView<'_>,
 ) -> Result<Vec<T>, DiffsolRtError> {
     #[cfg(feature = "cuda")]
-    if tensor.device().as_cuda().is_some() {
-        return cuda::device_values(tensor);
+    if let Some((device, stream)) = tensor.device().as_cuda() {
+        return cuda::device_values(tensor, device, stream);
     }
     column_major_values(tensor)
 }
@@ -334,6 +334,10 @@ mod cuda {
     use cudarc::driver::{result, CudaSlice, DevicePtr};
     use diffsol::{CudaMat, CudaVec, ScalarCuda};
 
+    fn cuda_err(e: cudarc::driver::DriverError) -> DiffsolRtError {
+        layout_error(e.to_string())
+    }
+
     /// A column-major layout of `shape` on the device of `slice`.
     fn cuda_layout<T: Scalar, const N: usize>(
         slice: &CudaSlice<T>,
@@ -388,15 +392,15 @@ mod cuda {
     /// The values of the device tensor `tensor`, copied to the host after the work on its stream.
     pub(super) fn device_values<T: FromPrimitive>(
         tensor: TensorView<'_>,
+        device: CUdevice,
+        stream: CUstream,
     ) -> Result<Vec<T>, DiffsolRtError> {
         let layout = tensor.layout;
-        let (device, stream) = layout.device.as_cuda().expect("a device tensor");
         check_contiguous(&layout)?;
-        let err = |e: cudarc::driver::DriverError| layout_error(e.to_string());
         cudarc::driver::CudaContext::new(device as usize)
-            .map_err(err)?
+            .map_err(cuda_err)?
             .bind_to_thread()
-            .map_err(err)?;
+            .map_err(cuda_err)?;
         let len = layout.shape().iter().product();
         fn copy<S: Default + Clone>(
             ptr: *const u8,
@@ -412,12 +416,12 @@ mod cuda {
         }
         Ok(match layout.dtype {
             ScalarType::F32 => copy::<f32>(layout.ptr, len, stream)
-                .map_err(err)?
+                .map_err(cuda_err)?
                 .into_iter()
                 .map(|x| T::from_f32(x).unwrap())
                 .collect(),
             ScalarType::F64 => copy::<f64>(layout.ptr, len, stream)
-                .map_err(err)?
+                .map_err(cuda_err)?
                 .into_iter()
                 .map(|x| T::from_f64(x).unwrap())
                 .collect(),
@@ -447,31 +451,21 @@ mod cuda {
         check_dtype::<T>(src.dtype)?;
         let (lane_shape, nbatch) = (&shape[..shape.len() - 1], shape[shape.len() - 1]);
         let nlanes = src.shape()[shape.len() - 1];
-        if src.shape()[..lane_shape.len()] != *lane_shape {
-            return Err(layout_error(format!(
-                "Expected lanes of the shape {lane_shape:?}, got {:?}",
-                src.shape()
-            )));
-        }
         check_lanes(nlanes, nbatch)?;
         check_contiguous(&src)?;
         let size = std::mem::size_of::<T>();
         let lane_bytes = lane_shape.iter().product::<usize>() * size;
-        dst.context()
-            .bind_to_thread()
-            .map_err(|e| layout_error(e.to_string()))?;
+        dst.context().bind_to_thread().map_err(cuda_err)?;
         let stream = dst.stream().cu_stream();
         if src_stream != stream {
             // SAFETY: the view names a stream of this device
-            unsafe { result::stream::synchronize(src_stream) }
-                .map_err(|e| layout_error(e.to_string()))?;
+            unsafe { result::stream::synchronize(src_stream) }.map_err(cuda_err)?;
         }
         let (dst_ptr, _) = dst.device_ptr(dst.stream());
         let copy = |dst: u64, src: u64, bytes: usize| {
             // SAFETY: both ranges are in device memory of `bytes` bytes: the caller guarantees
             // the source tensor, and `dst` holds `nbatch` lanes
-            unsafe { result::memcpy_dtod_async(dst, src, bytes, stream) }
-                .map_err(|e| layout_error(e.to_string()))
+            unsafe { result::memcpy_dtod_async(dst, src, bytes, stream) }.map_err(cuda_err)
         };
         copy(dst_ptr, src.ptr as u64, lane_bytes * nlanes)?;
         // broadcast one lane by doubling the filled lanes
@@ -486,9 +480,7 @@ mod cuda {
             filled += n;
         }
         // the caller may free or reuse the source once this returns
-        dst.stream()
-            .synchronize()
-            .map_err(|e| layout_error(e.to_string()))
+        dst.stream().synchronize().map_err(cuda_err)
     }
 
     impl<T: Scalar + ScalarCuda> FromTensor for CudaVec<T> {

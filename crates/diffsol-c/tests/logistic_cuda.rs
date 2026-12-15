@@ -150,50 +150,26 @@ macro_rules! logistic_callbacks {
                 // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_rhs", &[x, p], y) }
             }
-            pub unsafe extern "C" fn rhs_jac(
-                x: View,
-                p: View,
-                _t: T,
-                v: View,
-                y: ViewMut,
-                _: *mut c_void,
-            ) -> i32 {
-                // SAFETY: the library passes valid views on device 0
-                unsafe { launch::<T>("logistic_rhs_jac", &[x, p, v], y) }
+            macro_rules! mul_callback {
+                ($name:ident) => {
+                    pub unsafe extern "C" fn $name(
+                        x: View,
+                        p: View,
+                        _t: T,
+                        v: View,
+                        y: ViewMut,
+                        _: *mut c_void,
+                    ) -> i32 {
+                        let kernel = concat!("logistic_", stringify!($name));
+                        // SAFETY: the library passes valid views on device 0
+                        unsafe { launch::<T>(kernel, &[x, p, v], y) }
+                    }
+                };
             }
-            pub unsafe extern "C" fn rhs_sens(
-                x: View,
-                p: View,
-                _t: T,
-                v: View,
-                y: ViewMut,
-                _: *mut c_void,
-            ) -> i32 {
-                // SAFETY: the library passes valid views on device 0
-                unsafe { launch::<T>("logistic_rhs_sens", &[x, p, v], y) }
-            }
-            pub unsafe extern "C" fn rhs_adjoint(
-                x: View,
-                p: View,
-                _t: T,
-                v: View,
-                y: ViewMut,
-                _: *mut c_void,
-            ) -> i32 {
-                // SAFETY: the library passes valid views on device 0
-                unsafe { launch::<T>("logistic_rhs_adjoint", &[x, p, v], y) }
-            }
-            pub unsafe extern "C" fn rhs_sens_adjoint(
-                x: View,
-                p: View,
-                _t: T,
-                v: View,
-                y: ViewMut,
-                _: *mut c_void,
-            ) -> i32 {
-                // SAFETY: the library passes valid views on device 0
-                unsafe { launch::<T>("logistic_rhs_sens_adjoint", &[x, p, v], y) }
-            }
+            mul_callback!(rhs_jac);
+            mul_callback!(rhs_sens);
+            mul_callback!(rhs_adjoint);
+            mul_callback!(rhs_sens_adjoint);
             pub unsafe extern "C" fn init(p: View, _t: T, y: ViewMut, _: *mut c_void) -> i32 {
                 // SAFETY: the library passes valid views on device 0
                 unsafe { launch::<T>("logistic_init", &[p], y) }

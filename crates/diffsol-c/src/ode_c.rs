@@ -1,3 +1,5 @@
+//! The functions here take an `OdeWrapper` pointer as a shared reference: `OdeWrapper` is `Sync`
+//! and locks its own state, so calls from several threads never alias a `&mut`.
 use crate::c_api_utils::{DIFFSOL_BAD_ARG, DIFFSOL_ERR, DIFFSOL_OK};
 use crate::error::DiffsolRtError;
 use crate::linear_solver_type_c::{linear_solver_from_i32, linear_solver_to_i32};
@@ -166,7 +168,8 @@ macro_rules! read_views {
 /// The result is a `[nstates, nbatch]` array.
 ///
 /// # Safety
-/// `ode` must be a valid mutable pointer created by this library. Each view must be valid, with
+/// `ode` must be a valid pointer created by this library that is not freed. More than one thread
+/// can use the same `ode` at the same time. Each view must be valid, with
 /// data that stays valid and unchanged during the call. `out_tensor` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_y0(
@@ -180,7 +183,7 @@ pub unsafe extern "C" fn diffsol_ode_y0(
     }
     read_views!("diffsol_ode_y0", params);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
     unsafe { write_boxed(ode.y0(params), out_tensor) }
 }
@@ -206,7 +209,7 @@ pub unsafe extern "C" fn diffsol_ode_rhs(
     }
     read_views!("diffsol_ode_rhs", params, y);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
     unsafe { write_boxed(ode.rhs(params, t, y), out_tensor) }
 }
@@ -233,7 +236,7 @@ pub unsafe extern "C" fn diffsol_ode_rhs_jac_mul(
     }
     read_views!("diffsol_ode_rhs_jac_mul", params, y, v);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
     unsafe { write_boxed(ode.rhs_jac_mul(params, t, y, v), out_tensor) }
 }
@@ -257,7 +260,7 @@ pub unsafe extern "C" fn diffsol_ode_solve(
     }
     read_views!("diffsol_ode_solve", params);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
     unsafe { write_boxed(ode.solve(params, final_time), out_solution) }
 }
@@ -282,7 +285,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_dense(
     }
     read_views!("diffsol_ode_solve_dense", params, t_eval);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
     unsafe { write_boxed(ode.solve_dense(params, t_eval), out_solution) }
 }
@@ -306,7 +309,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
     }
     read_views!("diffsol_ode_solve_fwd_sens", params, t_eval);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it is writable
     unsafe { write_boxed(ode.solve_fwd_sens(params, t_eval), out_solution) }
 }
@@ -334,7 +337,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
     }
     read_views!("diffsol_ode_solve_vjp_fwd", params, t_eval);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     match ode.solve_vjp_fwd(params, t_eval) {
         Ok((solution, checkpoint)) => {
             // SAFETY: `out_solution` is not null (checked above), and the `# Safety` contract
@@ -385,7 +388,7 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
     }
     read_views!("diffsol_ode_solve_vjp_bkwd", dgdu);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
-    let ode = unsafe { &mut *ode };
+    let ode = unsafe { &*ode };
     // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
     let checkpoint = unsafe { &*checkpoint };
     // SAFETY: the output pointer is not null (checked above), and the caller guarantees that it
