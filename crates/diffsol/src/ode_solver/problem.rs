@@ -249,7 +249,8 @@ where
     /// Absolute tolerances for the forward sensitivities, one batch lane per (problem batch,
     /// parameter): batch index `b * nparams + p` holds parameter `p`'s tolerance for problem batch `b`, matching the layout of
     /// the augmented state (see [`crate::AugmentedOdeEquations`]). With a [`Self::sens_seed`], there is one lane per
-    /// (problem batch, direction) instead. Lanes for the problem batches alone apply to every parameter or direction.
+    /// (problem batch, direction) instead. Lanes for the problem batches alone apply to every parameter or direction,
+    /// and a single lane applies to every problem batch too.
     pub sens_atol: Option<Eqn::V>,
     /// Directions in parameter space in which to calculate the forward sensitivities, of length `nparams` and with one
     /// batch lane per (problem batch, direction): batch index `b * ndirections + k` holds direction `k` for problem batch `b`.

@@ -441,6 +441,7 @@ pub(crate) fn write_state_sens_out<Eqn>(
 #[cfg(test)]
 mod tests {
     use crate::{
+        error::{DiffsolError, OdeSolverError},
         matrix::dense_nalgebra_serial::NalgebraMat,
         ode_equations::test_models::{
             exponential_decay::{
@@ -452,7 +453,8 @@ mod tests {
         },
         scale, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, FaerSparseMat,
         MatrixCommon, OdeBuilder, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem,
-        OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, Vector, VectorView,
+        OdeSolverState, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, Vector,
+        VectorView,
     };
 
     type M = NalgebraMat<f64>;
@@ -759,6 +761,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A state made before the seed has a lane for each parameter, not for each direction.
+    #[test]
+    fn reset_with_seed_that_does_not_match_state() {
+        let mut problem = event_problem();
+        let mut state = problem.bdf_state_sens::<LS>().unwrap();
+        set_seed(&mut problem, &[0.3, -2.0, 0.5], 1);
+        let (y, s) = (state.as_ref().y.clone(), state.as_ref().s.clone());
+        assert!(matches!(
+            state.as_mut().apply_reset_with_sens(&problem, 0),
+            Err(DiffsolError::OdeSolverError(
+                OdeSolverError::StateProblemMismatch
+            ))
+        ));
+        assert_eq!(state.as_ref().y.clone_as_vec(), y.clone_as_vec());
+        assert_eq!(state.as_ref().s.clone_as_vec(), s.clone_as_vec());
+    }
+
+    /// One lane of tolerances is the same as that lane for every batch and parameter.
+    #[test]
+    fn single_lane_sens_atol() {
+        let mut problem = exponential_decay_problem_batched_sens::<M>(2).0;
+        problem.sens_rtol = Some(1e-6);
+        let ctx = problem.context().clone_with_nbatch(4).unwrap();
+        problem.sens_atol = Some(V::from_element(2, 1e-6, ctx));
+        let expected = solve_all(&problem, &T_EVAL);
+        let ctx = problem.context().clone_with_nbatch(1).unwrap();
+        problem.sens_atol = Some(V::from_element(2, 1e-6, ctx));
+        assert_eq!(solve_all(&problem, &T_EVAL), expected);
     }
 
     #[test]

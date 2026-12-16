@@ -633,6 +633,9 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
 
         let ctx = rhs.context().clone();
+        if self.s.context().nbatch() != ctx.nbatch() * problem.nsens_directions() {
+            return Err(ode_solver_error!(StateProblemMismatch));
+        }
         let t = *self.t;
         let y_before = self.y.clone();
         let f_minus = self.dy.clone();

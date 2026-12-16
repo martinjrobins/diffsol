@@ -70,7 +70,15 @@ impl<'a, M: Matrix> ParamTerm<'a, M> {
     pub(crate) fn add_to(&self, y: &mut M::V) {
         match self {
             Self::Jacobian(jac) => jac.add_columns_to_batched_vector(y),
-            Self::Seeded { product, .. } => *y += product,
+            Self::Seeded { product, .. } => {
+                // a narrower product would broadcast one direction over several channels
+                assert_eq!(
+                    y.context().nbatch(),
+                    product.context().nbatch(),
+                    "batch count mismatch: the destination holds one lane per (batch, direction)"
+                );
+                *y += product
+            }
         }
     }
 }
@@ -363,13 +371,14 @@ where
         }
         let nlanes = nbatch * problem.nsens_directions();
         if let Some(atol) = problem.sens_atol.as_ref() {
-            // other lane counts can broadcast, but would give a direction the wrong tolerance
+            // other lane counts can broadcast, but would give a direction the wrong tolerance; one
+            // lane is the same tolerance for every batch and direction
             let atol_nlanes = atol.context().nbatch();
-            if atol_nlanes != nlanes && atol_nlanes != nbatch {
+            if ![1, nbatch, nlanes].contains(&atol_nlanes) {
                 return Err(ode_solver_error!(
                     Other,
                     format!(
-                        "Invalid sens_atol. Expected {nbatch} or {nlanes} lanes, got {atol_nlanes}."
+                        "Invalid sens_atol. Expected 1, {nbatch} or {nlanes} lanes, got {atol_nlanes}."
                     )
                 ));
             }
