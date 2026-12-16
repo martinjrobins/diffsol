@@ -35,7 +35,9 @@
 //! [crate::OdeSolverOptions]), so the two agree as closely as that tolerance allows. For
 //! [crate::ExplicitRk] neither needs a solve, so they agree to rounding. Leave the
 //! sensitivities out of error control (the default, see [crate::OdeBuilder::sens_rtol]) for the
-//! steps to be those of a run without them, as long as no sensitivity solve fails.
+//! steps to be those of a run without them, as long as no sensitivity solve fails. For a
+//! Jacobian-vector product in chosen directions, instead of one sensitivity for each parameter, give
+//! the directions with [crate::OdeBuilder::sens_seed].
 
 use crate::linear_solver::solve_with_matrix;
 use crate::{

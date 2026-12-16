@@ -1,7 +1,7 @@
 use crate::{
-    ode_solver_error, Context, DefaultDenseMatrix, DenseMatrix, DiffsolError, Matrix, MatrixCommon,
-    NonLinearOpSens, OdeEquations, OdeEquationsImplicitSens, OdeSolverProblem, OdeSolverStopReason,
-    Scalar, StateRef,
+    ode_equations::sens_equations::ParamTerm, ode_solver_error, Context, DefaultDenseMatrix,
+    DenseMatrix, DiffsolError, Matrix, MatrixCommon, OdeEquations, OdeEquationsImplicitSens,
+    OdeSolverProblem, OdeSolverStopReason, Scalar, StateRef,
 };
 
 pub(crate) enum SolutionMode<T: Scalar> {
@@ -136,17 +136,9 @@ impl<V: DefaultDenseMatrix> Solution<V> {
         Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
     {
         if let Some(OdeSolverStopReason::RootFound(t_root, _)) = self.stop_reason {
-            // the output operator's parameter Jacobian; `Solution` cannot name the equations'
+            // the output operator's parameter term; `Solution` cannot name the equations'
             // matrix type, so it is allocated here (once, at a root)
-            let mut out_sens = match problem.eqn.out() {
-                Some(out) => Eqn::M::new_from_sparsity(
-                    problem.eqn.nout(),
-                    problem.eqn.nparams(),
-                    out.sens_sparsity(),
-                    problem.context().clone(),
-                ),
-                None => Eqn::M::zeros(0, 0, problem.context().clone()),
-            };
+            let mut out_sens = ParamTerm::for_out(problem);
             let ncols = match self.mode {
                 SolutionMode::Tevals(col) if col < self.ts.len() => {
                     crate::ode_solver::method::write_state_out(
@@ -287,20 +279,22 @@ impl<V: DefaultDenseMatrix> Solution<V> {
     pub(crate) fn ensure_sens_allocation(
         &mut self,
         ctx: &V::C,
+        // holds one sensitivity channel per batch lane
+        aug_ctx: &V::C,
         nrows: usize,
         nout: usize,
         nstates: usize,
-        nparams: usize,
     ) -> Result<(), DiffsolError> {
         self.ensure_ode_allocation(ctx, nrows, nout, nstates)?;
+        let ndirections = aug_ctx.nbatch() / ctx.nbatch();
 
         if self.y_sens.is_empty() {
             self.y_sens =
                 vec![
                     <V as DefaultDenseMatrix>::M::zeros(nrows, self.ts.len(), ctx.clone());
-                    nparams
+                    ndirections
                 ];
-        } else if self.y_sens.len() != nparams
+        } else if self.y_sens.len() != ndirections
             || self
                 .y_sens
                 .iter()
@@ -312,13 +306,10 @@ impl<V: DefaultDenseMatrix> Solution<V> {
             ));
         }
 
-        // the sensitivity scratch holds one parameter per batch lane
-        let aug_ctx = ctx.clone_with_nbatch(ctx.nbatch() * nparams)?;
-
         if self.tmp_nsens.len() == 0 {
             self.tmp_nsens = V::zeros(nstates, aug_ctx.clone());
             // holds g_y * S, so it is output-sized
-            self.tmp_nsens_out = V::zeros(nout, aug_ctx);
+            self.tmp_nsens_out = V::zeros(nout, aug_ctx.clone());
         } else if self.tmp_nsens.len() != nstates
             || self.tmp_nsens.context().nbatch() != aug_ctx.nbatch()
         {

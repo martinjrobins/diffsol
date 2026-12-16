@@ -3,13 +3,14 @@ use num_traits::FromPrimitive;
 use num_traits::{One, Pow, Signed, Zero};
 
 use crate::error::NonLinearSolverError;
+use crate::ode_equations::sens_equations::ParamTerm;
 use crate::Scalar;
 use crate::{
     error::DiffsolError,
     nonlinear_solver::{convergence::Convergence, NonLinearSolver},
     ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquationsImplicit, ConstantOp,
     Context, InitOp, LinearOp, LinearSolver, Matrix, NewtonNonlinearSolver, NonLinearOp,
-    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, OdeEquations,
+    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquations,
     OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
     OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations, Vector, VectorIndex, VectorView,
 };
@@ -567,9 +568,10 @@ impl<V: Vector> StateRefMut<'_, V> {
                 "apply_reset_with_sens cannot be used with a mass matrix; use apply_reset_with_sens_mass instead"
             ));
         }
+        // checks the seed, so make it before the state changes
+        let mut augmented_eqn = SensEquations::new(problem)?;
         self.reset_with_sens(problem, root_idx, |state| state.apply_reset::<Eqn>(problem))?;
         // the reset changes s, so ds = f_y s + f_p and dsg are calculated again
-        let mut augmented_eqn = SensEquations::new(problem)?;
         self.set_consistent_augmented_without_mass(&mut augmented_eqn);
         Ok(())
     }
@@ -589,11 +591,12 @@ impl<V: Vector> StateRefMut<'_, V> {
         Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
         LS: LinearSolver<Eqn::M>,
     {
+        // checks the seed, so make it before the state changes
+        let mut augmented_eqn = SensEquations::new(problem)?;
         self.reset_with_sens(problem, root_idx, |state| {
             state.apply_reset_with_mass::<LS, Eqn>(problem)
         })?;
         // the reset changes s, so ds and dsg are made consistent again
-        let mut augmented_eqn = SensEquations::new(problem)?;
         self.set_consistent_augmented::<LS, _, _>(problem, &mut augmented_eqn)
     }
 
@@ -630,11 +633,13 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
 
         let ctx = rhs.context().clone();
+        if self.s.context().nbatch() != ctx.nbatch() * problem.nsens_directions() {
+            return Err(ode_solver_error!(StateProblemMismatch));
+        }
         let t = *self.t;
         let y_before = self.y.clone();
         let f_minus = self.dy.clone();
         let s_before = self.s.clone();
-        let nparams = rhs.nparams();
         let reset_t = reset_op.time_partial(&y_before, t);
         let root_t = root_op.time_partial(&y_before, t);
 
@@ -656,34 +661,25 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         // apply reset to all sensitivity channels (shared reset/root Jacobians and `correction_dir`).
         let aug_ctx = s_before.context().clone();
-        let mut reset_sens = V::zeros(nstates, aug_ctx.clone());
-        let mut root_jac_s = V::zeros(nroots, aug_ctx.clone());
-        let mut root_sens = V::zeros(nroots, aug_ctx.clone());
+        let mut root_s = V::zeros(nroots, aug_ctx.clone());
         let mut tau_p = V::zeros(1, aug_ctx.clone());
         let mut s_plus = V::zeros(nstates, aug_ctx);
-        let mut reset_sens_mat =
-            Eqn::M::new_from_sparsity(nstates, nparams, reset_op.sens_sparsity(), ctx.clone());
-        let mut root_sens_mat =
-            Eqn::M::new_from_sparsity(nroots, nparams, root_op.sens_sparsity(), ctx);
+        let seed = problem.sens_seed.as_ref();
+        let mut reset_p = ParamTerm::<Eqn::M>::new(&reset_op, seed);
+        let mut root_p = ParamTerm::<Eqn::M>::new(&root_op, seed);
 
         reset_op.jac_mul_inplace(&y_before, t, &s_before, &mut s_plus);
-        // parameter Jacobians are evaluated as matrices at the problem's own batch count and
-        // reshaped onto the lanes: column `p` belongs in lane `b * nparams + p`.
-        reset_op.sens_inplace(&y_before, t, &mut reset_sens_mat);
-        reset_sens_mat.add_columns_to_batched_vector(&mut reset_sens);
-        s_plus += &reset_sens;
+        reset_p.update(&reset_op, &y_before, t);
+        reset_p.add_to(&mut s_plus);
 
-        root_op.jac_mul_inplace(&y_before, t, &s_before, &mut root_jac_s);
-        root_op.sens_inplace(&y_before, t, &mut root_sens_mat);
-        root_sens_mat.add_columns_to_batched_vector(&mut root_sens);
+        root_op.jac_mul_inplace(&y_before, t, &s_before, &mut root_s);
+        root_p.update(&root_op, &y_before, t);
+        root_p.add_to(&mut root_s);
 
-        // tau = -(r_x s + r_p) / d, one scalar per parameter lane
-        tau_p.for_each_batch(
-            [&root_flow, &root_t, &root_jac_s, &root_sens],
-            |tau, [rflow, rt, rjac, rsens], _| {
-                tau[0] = -(rjac[root_idx] + rsens[root_idx]) / (rflow[root_idx] + rt[root_idx]);
-            },
-        );
+        // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
+        tau_p.for_each_batch([&root_flow, &root_t, &root_s], |tau, [rflow, rt, rs], _| {
+            tau[0] = -rs[root_idx] / (rflow[root_idx] + rt[root_idx]);
+        });
         s_plus.batched_axpy(&tau_p, &correction_dir, V::T::one());
         self.s.copy_from(&s_plus);
 

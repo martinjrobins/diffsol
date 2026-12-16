@@ -6,7 +6,7 @@ use crate::{
     AugmentedOdeEquationsImplicit, BacktrackingLineSearch, Bdf, BdfState, CheckpointingPath,
     Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixRef, OdeEquations,
     OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState, RkState, Scalar, Sdirk,
+    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState, Op, RkState, Scalar, Sdirk,
     SensEquations, Tableau, VectorRef,
 };
 
@@ -248,8 +248,15 @@ where
     pub sens_rtol: Option<Eqn::T>,
     /// Absolute tolerances for the forward sensitivities, one batch lane per (problem batch,
     /// parameter): batch index `b * nparams + p` holds parameter `p`'s tolerance for problem batch `b`, matching the layout of
-    /// the augmented state (see [`crate::AugmentedOdeEquations`]).
+    /// the augmented state (see [`crate::AugmentedOdeEquations`]). With a [`Self::sens_seed`], there is one lane per
+    /// (problem batch, direction) instead. Lanes for the problem batches alone apply to every parameter or direction,
+    /// and a single lane applies to every problem batch too.
     pub sens_atol: Option<Eqn::V>,
+    /// Directions in parameter space in which to calculate the forward sensitivities, of length `nparams` and with one
+    /// batch lane per (problem batch, direction): batch index `b * ndirections + k` holds direction `k` for problem batch `b`.
+    /// If `None`, the sensitivities are with respect to each parameter, as for an identity matrix (see [`SensEquations`]).
+    /// If you change the number of directions, also change the lanes of [`Self::sens_atol`].
+    pub sens_seed: Option<Eqn::V>,
     /// Relative tolerance for output equations, if outputs are being integrated and used in error control.
     pub out_rtol: Option<Eqn::T>,
     /// Absolute tolerance for output equations, if outputs are being integrated and used in error control.
@@ -591,6 +598,16 @@ where
             && self.out_rtol.is_some()
             && self.out_atol.is_some()
     }
+
+    /// The number of forward sensitivity channels for each problem batch: the number of directions
+    /// of [`Self::sens_seed`], or the number of parameters if there is no seed.
+    pub fn nsens_directions(&self) -> usize {
+        match &self.sens_seed {
+            Some(seed) => seed.context().nbatch() / self.eqn.context().nbatch(),
+            None => self.eqn.rhs().nparams(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         eqn: Eqn,
@@ -620,6 +637,7 @@ where
             adjoint_rtol: None,
             sens_atol,
             sens_rtol,
+            sens_seed: None,
             t0,
             h0,
             integrate_out,

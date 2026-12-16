@@ -36,6 +36,8 @@ pub struct OdeBuilder<
     sens_atol: Option<Vec<M::T>>,
     param_scales: Option<Vec<M::T>>,
     sens_rtol: Option<M::T>,
+    /// the seed values and the number of directions
+    sens_seed: Option<(Vec<M::T>, usize)>,
     out_rtol: Option<M::T>,
     out_atol: Option<Vec<M::T>>,
     param_rtol: Option<M::T>,
@@ -138,6 +140,7 @@ where
             sens_atol: None,
             param_scales: None,
             sens_rtol: None,
+            sens_seed: None,
             ctx: M::C::default(),
             ic_options: Default::default(),
             ode_options: Default::default(),
@@ -175,6 +178,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -228,6 +232,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -285,6 +290,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -349,6 +355,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -415,6 +422,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -463,6 +471,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -505,6 +514,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -556,6 +566,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -608,6 +619,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -653,6 +665,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -702,6 +715,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -757,6 +771,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -807,6 +822,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -857,6 +873,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -916,6 +933,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -979,6 +997,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1027,6 +1046,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1076,6 +1096,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1131,6 +1152,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1187,6 +1209,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1247,6 +1270,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1297,6 +1321,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1353,6 +1378,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1414,6 +1440,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1479,6 +1506,7 @@ where
             sens_atol: self.sens_atol,
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
+            sens_seed: self.sens_seed,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1530,11 +1558,36 @@ where
         self
     }
 
+    /// Set the directions in parameter space in which to calculate the forward sensitivities.
+    ///
+    /// By default there is one sensitivity for each parameter. With a seed there is one for each
+    /// direction instead: sensitivity `k` is the product of the parameter Jacobian of the solution
+    /// and direction `k` of the seed. Thus the cost depends on `ndirections`, not on the number of
+    /// parameters.
+    ///
+    /// `seed` holds `nparams * ndirections` values for each batch: the `nparams` values of
+    /// direction 0, then those of direction 1, and so on. For a batched problem, give all the
+    /// directions of batch 0, then those of batch 1, and so on.
+    pub fn sens_seed<V>(mut self, seed: V, ndirections: usize) -> Self
+    where
+        V: IntoIterator<Item = f64>,
+    {
+        self.sens_seed = Some((
+            seed.into_iter()
+                .map(|x| M::T::from_f64(x).unwrap())
+                .collect(),
+            ndirections,
+        ));
+        self
+    }
+
     /// Set the scales used to normalize forward sensitivity absolute tolerances.
     ///
     /// One finite, non-zero scale must be provided for each model parameter. Each
     /// parameter's sensitivity tolerance is the base [`sens_atol`](Self::sens_atol)
     /// divided by the absolute value of its scale.
+    ///
+    /// With a [`sens_seed`](Self::sens_seed), provide one scale for each direction instead.
     pub fn param_scales<V>(mut self, param_scales: V) -> Self
     where
         V: IntoIterator<Item = f64>,
@@ -1797,6 +1850,7 @@ where
         nstates: usize,
         nout: Option<usize>,
         nparam: usize,
+        ndirections: usize,
         ctx: M::C,
     ) -> Result<(M::V, Option<M::V>, Option<M::V>, Option<M::V>, Option<M::V>), DiffsolError> {
         Self::validate_tolerances(Some(rtol), Some(&atol), "state")?;
@@ -1838,20 +1892,20 @@ where
             None => None,
         };
         // The sensitivity tolerances are laid out the way the augmented state is: one batch lane
-        // per (problem batch, parameter), lane `b * nparam + p` holding this parameter's
-        // tolerance, so the whole augmented state is error-controlled in one norm. Each parameter
+        // per (problem batch, channel), lane `b * ndirections + k` holding this channel's
+        // tolerance, so the whole augmented state is error-controlled in one norm. Each channel
         // gets the given tolerance divided by its scale (see [`OdeBuilder::param_scales`]), which
         // is why the lanes cannot simply broadcast a narrower vector.
         let sens_atol = match sens_atol {
-            Some(sens_atol) if nparam > 0 => {
+            Some(sens_atol) if ndirections > 0 => {
                 let base = Self::build_atol(sens_atol, nstates, "sensitivity", ctx.clone())?;
-                let param_scales = param_scales.unwrap_or_else(|| vec![M::T::one(); nparam]);
-                if param_scales.len() != nparam {
+                let param_scales = param_scales.unwrap_or_else(|| vec![M::T::one(); ndirections]);
+                if param_scales.len() != ndirections {
                     return Err(ode_solver_error!(
                         BuilderError,
                         format!(
                             "Invalid number of parameter scales. Expected {}, got {}.",
-                            nparam,
+                            ndirections,
                             param_scales.len()
                         )
                     ));
@@ -1866,12 +1920,12 @@ where
                     }
                 }
                 let nbatch = ctx.nbatch();
-                let aug_ctx = ctx.clone_with_nbatch(nbatch * nparam)?;
+                let aug_ctx = ctx.clone_with_nbatch(nbatch * ndirections)?;
                 let mut scaled_atols = M::V::zeros(nstates, aug_ctx);
-                for lane in 0..nbatch * nparam {
-                    let param_scale = param_scales[lane % nparam];
+                for lane in 0..nbatch * ndirections {
+                    let param_scale = param_scales[lane % ndirections];
                     let mut lane_atol = scaled_atols.get_batch_mut(lane);
-                    lane_atol.copy_from_view(&base.get_batch(lane / nparam));
+                    lane_atol.copy_from_view(&base.get_batch(lane / ndirections));
                     lane_atol *= scale(M::T::one() / num_traits::abs(param_scale));
                 }
                 Some(scaled_atols)
@@ -1879,6 +1933,37 @@ where
             _ => None,
         };
         Ok((atol, sens_atol, out_atol, param_atol, adjoint_atol))
+    }
+
+    /// The seed of the forward sensitivities, with one lane per (batch, direction), and the number
+    /// of sensitivity channels for each batch (`nparam` with no seed).
+    fn build_sens_seed(
+        sens_seed: Option<(Vec<M::T>, usize)>,
+        nparam: usize,
+        ctx: &M::C,
+    ) -> Result<(Option<M::V>, usize), DiffsolError> {
+        let Some((seed, ndirections)) = sens_seed else {
+            return Ok((None, nparam));
+        };
+        if ndirections == 0 {
+            return Err(ode_solver_error!(
+                BuilderError,
+                "Invalid sensitivity seed: the number of directions must be at least 1."
+            ));
+        }
+        let nbatch = ctx.nbatch();
+        let expected = nparam * ndirections * nbatch;
+        if seed.len() != expected {
+            return Err(ode_solver_error!(
+                BuilderError,
+                format!(
+                    "Invalid sensitivity seed. Expected {expected} values ({nparam} parameters x {ndirections} directions x {nbatch} batches), got {}.",
+                    seed.len()
+                )
+            ));
+        }
+        let seed_ctx = ctx.clone_with_nbatch(nbatch * ndirections)?;
+        Ok((Some(M::V::from_vec(seed, seed_ctx)), ndirections))
     }
 
     fn build_p(p: Vec<M::T>, ctx: M::C) -> M::V {
@@ -2043,6 +2128,7 @@ where
         let ic_options = Self::build_ic_options::<M::T>(self.ic_options);
         let ode_options = Self::build_ode_options::<M::T>(self.ode_options);
 
+        let (sens_seed, ndirections) = Self::build_sens_seed(self.sens_seed, nparams, &self.ctx)?;
         let (atol, sens_atol, out_atol, param_atol, adjoint_atol) = Self::build_atols(
             self.rtol,
             self.atol,
@@ -2058,6 +2144,7 @@ where
             nstates,
             nout,
             nparams,
+            ndirections,
             self.ctx,
         )?;
         let mut problem = OdeSolverProblem::new(
@@ -2076,6 +2163,7 @@ where
             ic_options,
             ode_options,
         )?;
+        problem.sens_seed = sens_seed;
         problem.adjoint_rtol = self.adjoint_rtol;
         problem.adjoint_atol = adjoint_atol;
         Ok(problem)
@@ -2129,6 +2217,7 @@ where
         let nparams = eqn.rhs().nparams();
         let nstates = eqn.rhs().nstates();
         let nout = eqn.out().map(|out| out.nout());
+        let (sens_seed, ndirections) = Self::build_sens_seed(self.sens_seed, nparams, &self.ctx)?;
         let (atol, sens_atol, out_atol, param_atol, adjoint_atol) = Self::build_atols(
             self.rtol,
             self.atol,
@@ -2144,6 +2233,7 @@ where
             nstates,
             nout,
             nparams,
+            ndirections,
             self.ctx.clone(),
         )?;
         // `nparams` is per batch, as every count in the op layer is, while `self.p` holds every
@@ -2182,6 +2272,7 @@ where
             ic_options,
             ode_options,
         )?;
+        problem.sens_seed = sens_seed;
         problem.adjoint_rtol = self.adjoint_rtol;
         problem.adjoint_atol = adjoint_atol;
         Ok(problem)
@@ -2425,6 +2516,7 @@ mod tests {
             1,
             None,
             2,
+            2,
             ctx,
         )
         .unwrap();
@@ -2453,6 +2545,7 @@ mod tests {
             1,
             None,
             2,
+            2,
             Default::default(),
         )
         .unwrap();
@@ -2460,6 +2553,43 @@ mod tests {
         assert_eq!(sens_atol.context().nbatch(), 2);
         assert_eq!(sens_atol.get_batch(0).get_index(0), 8.0);
         assert_eq!(sens_atol.get_batch(1).get_index(0), 8.0);
+    }
+
+    #[test]
+    fn sens_seed_sets_directions_and_tolerances() {
+        let builder = || {
+            OdeBuilder::<NalgebraMat<f64>>::new()
+                .p([1.0, 2.0])
+                .sens_rtol(1e-6)
+                .sens_atol([8.0])
+                .rhs_sens_implicit(
+                    |x, p, _t, y| y[0] = -p[0] * x[0],
+                    |_x, p, _t, v, y| y[0] = -p[0] * v[0],
+                    |x, _p, _t, v, y| y[0] = -v[0] * x[0],
+                )
+                .init_sens(|p, _t, y| y[0] = p[1], |_p, _t, v, y| y[0] = v[1], 1)
+        };
+        assert_eq!(builder().build().unwrap().nsens_directions(), 2);
+
+        let problem = builder()
+            .sens_seed([1.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3)
+            .param_scales([1.0, 2.0, -4.0])
+            .build()
+            .unwrap();
+        assert_eq!(problem.nsens_directions(), 3);
+        let seed = problem.sens_seed.as_ref().unwrap();
+        assert_eq!((seed.len(), seed.context().nbatch()), (2, 3));
+        let sens_atol = problem.sens_atol.as_ref().unwrap();
+        assert_eq!(sens_atol.clone_as_vec(), vec![8.0, 4.0, 2.0]);
+
+        // no directions, a wrong length, and one scale per parameter instead of per direction
+        assert!(builder().sens_seed([], 0).build().is_err());
+        assert!(builder().sens_seed([1.0; 3], 1).build().is_err());
+        assert!(builder()
+            .sens_seed([1.0; 2], 1)
+            .param_scales([1.0, 1.0])
+            .build()
+            .is_err());
     }
 
     #[test]
@@ -2480,6 +2610,7 @@ mod tests {
                 None,
                 1,
                 None,
+                1,
                 1,
                 Default::default(),
             );
