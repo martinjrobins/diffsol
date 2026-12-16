@@ -20,25 +20,38 @@ pub(crate) enum ParamTerm<'a, M: Matrix> {
 }
 
 impl<'a, M: Matrix> ParamTerm<'a, M> {
-    /// The term for an operator with `nout` outputs. `sparsity` is only used with no seed.
-    pub(crate) fn new(
-        nout: usize,
-        nparams: usize,
-        sparsity: impl FnOnce() -> Option<M::Sparsity>,
-        seed: Option<&'a M::V>,
-        ctx: &M::C,
-    ) -> Self {
+    /// The term for the operator `op`, in the directions of `seed` if there is one.
+    pub(crate) fn new<O>(op: &O, seed: Option<&'a M::V>) -> Self
+    where
+        O: NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
+    {
         match seed {
             Some(seed) => Self::Seeded {
                 seed,
-                product: M::V::zeros(nout, seed.context().clone()),
+                product: M::V::zeros(op.nout(), seed.context().clone()),
             },
-            None => Self::Jacobian(M::new_from_sparsity(nout, nparams, sparsity(), ctx.clone())),
+            None => Self::Jacobian(M::new_from_sparsity(
+                op.nout(),
+                op.nparams(),
+                op.sens_sparsity(),
+                op.context().clone(),
+            )),
+        }
+    }
+
+    /// The term for the output operator of `problem`, or a placeholder if it has none.
+    pub(crate) fn for_out<Eqn>(problem: &'a OdeSolverProblem<Eqn>) -> Self
+    where
+        Eqn: OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>,
+    {
+        match problem.eqn.out() {
+            Some(out) => Self::new(&out, problem.sens_seed.as_ref()),
+            None => Self::empty(problem.context()),
         }
     }
 
     /// A placeholder that holds no data, for when there is no operator.
-    pub(crate) fn empty(ctx: &M::C) -> Self {
+    fn empty(ctx: &M::C) -> Self {
         Self::Jacobian(M::zeros(0, 0, ctx.clone()))
     }
 
@@ -50,17 +63,6 @@ impl<'a, M: Matrix> ParamTerm<'a, M> {
         match self {
             Self::Jacobian(jac) => op.sens_inplace(y, t, jac),
             Self::Seeded { seed, product } => op.sens_mul_inplace(y, t, seed, product),
-        }
-    }
-
-    /// Evaluate the term for the constant operator `op` at `t`.
-    pub(crate) fn update_constant<O>(&mut self, op: &O, t: M::T)
-    where
-        O: ConstantOpSens<M = M, V = M::V, T = M::T, C = M::C>,
-    {
-        match self {
-            Self::Jacobian(jac) => op.sens_inplace(t, jac),
-            Self::Seeded { seed, product } => op.sens_mul_inplace(t, seed, product),
         }
     }
 
@@ -77,17 +79,15 @@ impl<'a, M: Matrix> ParamTerm<'a, M> {
 ///
 /// S(0) = dy(0)/dp, or dy(0)/dp * P with a seed P (see [`SensEquations`])
 ///
-/// With no seed,
-/// `dy(0)/dp` is evaluated as a matrix at the problem's own batch count and reshaped onto the
-/// augmented lanes: its column `p` belongs in lane `b * nparams + p` (see
-/// [`AugmentedOdeEquations`]). This runs once per state, not per step.
+/// With no seed, `dy(0)/dp` is evaluated as a matrix at the problem's own batch count and reshaped
+/// onto the augmented lanes: its column `p` belongs in lane `b * nparams + p` (see
+/// [`AugmentedOdeEquations`]). This runs once per state, not per step, so nothing is stored for it.
 pub struct SensInit<'a, Eqn>
 where
     Eqn: OdeEquations,
 {
     eqn: &'a Eqn,
-    /// the parameter term of `y(0)`
-    sens: RefCell<ParamTerm<'a, Eqn::M>>,
+    seed: Option<&'a Eqn::V>,
     t0: Eqn::T,
 }
 
@@ -101,18 +101,7 @@ where
 
     /// As [Self::new], in the directions of `seed` (see [`SensEquations`]).
     pub(crate) fn new_seeded(eqn: &'a Eqn, t0: Eqn::T, seed: Option<&'a Eqn::V>) -> Self {
-        let init_sens = ParamTerm::new(
-            eqn.rhs().nstates(),
-            eqn.rhs().nparams(),
-            || eqn.init().sens_sparsity(),
-            seed,
-            eqn.context(),
-        );
-        Self {
-            eqn,
-            sens: RefCell::new(init_sens),
-            t0,
-        }
+        Self { eqn, seed, t0 }
     }
 }
 
@@ -144,10 +133,21 @@ where
     Eqn: OdeEquationsImplicitSens,
 {
     fn call_inplace(&self, _t: Self::T, y: &mut Self::V) {
-        let mut sens = self.sens.borrow_mut();
-        sens.update_constant(&self.eqn.init(), self.t0);
+        let init = self.eqn.init();
         y.fill(Self::T::zero());
-        sens.add_to(y);
+        match self.seed {
+            Some(seed) => init.sens_mul_inplace(self.t0, seed, y),
+            None => {
+                let mut jac = Eqn::M::new_from_sparsity(
+                    self.nout(),
+                    self.nparams(),
+                    init.sens_sparsity(),
+                    self.context().clone(),
+                );
+                init.sens_inplace(self.t0, &mut jac);
+                jac.add_columns_to_batched_vector(y);
+            }
+        }
     }
 }
 
@@ -198,20 +198,14 @@ where
                 y: RefCell::new(<Eqn::V as Vector>::zeros(0, eqn.context().clone())),
             };
         }
-        let nstates = eqn.rhs().nstates();
-        let nparams = eqn.rhs().nparams();
-        let rhs_sens = ParamTerm::new(
-            nstates,
-            nparams,
-            || eqn.rhs().sens_sparsity(),
-            seed,
-            eqn.context(),
-        );
-        let y = RefCell::new(<Eqn::V as Vector>::zeros(nstates, eqn.context().clone()));
+        let rhs = eqn.rhs();
         Self {
             eqn,
-            sens: RefCell::new(rhs_sens),
-            y,
+            sens: RefCell::new(ParamTerm::new(&rhs, seed)),
+            y: RefCell::new(<Eqn::V as Vector>::zeros(
+                rhs.nstates(),
+                eqn.context().clone(),
+            )),
         }
     }
 
@@ -309,8 +303,6 @@ where
     rhs: SensRhs<'a, Eqn>,
     init: SensInit<'a, Eqn>,
     aug_ctx: Eqn::C,
-    seed: Option<&'a Eqn::V>,
-    ndirections: usize,
     /// borrowed from the problem, already laid out one lane per (batch, channel)
     atol: Option<&'a Eqn::V>,
     rtol: Option<Eqn::T>,
@@ -323,11 +315,9 @@ where
     fn clone(&self) -> Self {
         Self {
             eqn: self.eqn,
-            rhs: SensRhs::new_seeded(self.eqn, false, self.seed),
-            init: SensInit::new_seeded(self.eqn, self.init.t0, self.seed),
+            rhs: SensRhs::new(self.eqn, false),
+            init: SensInit::new_seeded(self.eqn, self.init.t0, self.init.seed),
             aug_ctx: self.aug_ctx.clone(),
-            seed: self.seed,
-            ndirections: self.ndirections,
             rtol: self.rtol,
             atol: self.atol,
         }
@@ -371,8 +361,7 @@ where
                 ));
             }
         }
-        let ndirections = problem.nsens_directions();
-        let nlanes = nbatch * ndirections;
+        let nlanes = nbatch * problem.nsens_directions();
         if let Some(atol) = problem.sens_atol.as_ref() {
             // other lane counts can broadcast, but would give a direction the wrong tolerance
             let atol_nlanes = atol.context().nbatch();
@@ -397,8 +386,6 @@ where
             init,
             eqn,
             aug_ctx,
-            seed,
-            ndirections,
             rtol,
             atol,
         })
@@ -491,7 +478,7 @@ impl<Eqn: OdeEquationsImplicitSens> AugmentedOdeEquations<Eqn> for SensEquations
     }
 
     fn max_index(&self) -> usize {
-        self.ndirections
+        self.aug_ctx.nbatch() / self.eqn.context().nbatch()
     }
     fn aug_context(&self) -> &Eqn::C {
         &self.aug_ctx

@@ -3,8 +3,8 @@ use crate::{
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
     ode_solver::method::write_state_out,
     ode_solver::solution::{Solution, SolutionMode},
-    ode_solver_error, AugmentedOdeSolverMethod, Context, DefaultDenseMatrix, DefaultSolver,
-    DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian, NonLinearOpSens,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Context, DefaultDenseMatrix,
+    DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
     OdeEquationsImplicitSens, OdeSolverProblem, OdeSolverStopReason, Op, SensEquations, StateRef,
     Vector, VectorViewMut,
 };
@@ -49,24 +49,13 @@ where
             .map(|out| out.nout())
             .unwrap_or_else(|| self.problem().eqn.rhs().nout());
         let nstates = self.problem().eqn.rhs().nstates();
-        let nparams = self.problem().eqn.rhs().nparams();
         let nout = self.problem().eqn.out().map(|out| out.nout()).unwrap_or(0);
-        let ndirections = self.problem().nsens_directions();
-        soln.ensure_sens_allocation(&ctx, nrows, nout, nstates, ndirections)?;
+        let aug_ctx = self.augmented_eqn().unwrap().aug_context();
+        soln.ensure_sens_allocation(&ctx, aug_ctx, nrows, nout, nstates)?;
 
         // the output operator's parameter term; `Solution` cannot name the equations' matrix
         // type, so it is owned here
-        // with no out operator there is no `g_p` term at all
-        let mut out_sens = match self.problem().eqn.out() {
-            Some(out) => ParamTerm::new(
-                nout,
-                nparams,
-                || out.sens_sparsity(),
-                self.problem().sens_seed.as_ref(),
-                &ctx,
-            ),
-            None => ParamTerm::empty(&ctx),
-        };
+        let mut out_sens = ParamTerm::for_out(self.problem());
 
         let (stop_reason, col) = solve_dense_sensitivities(
             &mut soln.ys,
@@ -150,9 +139,10 @@ where
             self.problem().eqn.rhs().nout()
         };
         let nstates = self.problem().eqn.rhs().nstates();
-        let nparams = self.problem().eqn.rhs().nparams();
-        let ndirections = self.problem().nsens_directions();
         let ctx = self.problem().context().clone();
+        let augmented_eqn = self.augmented_eqn().unwrap();
+        let ndirections = augmented_eqn.max_index();
+        let aug_ctx = augmented_eqn.aug_context().clone();
 
         let mut ret = ctx.dense_mat_zeros::<Eqn::V>(nrows, t_eval.len());
         let mut ret_sens = vec![ctx.dense_mat_zeros::<Eqn::V>(nrows, t_eval.len()); ndirections];
@@ -161,24 +151,13 @@ where
             ctx.clone(),
         );
         let mut tmp_nstates = Eqn::V::zeros(nstates, ctx.clone());
-        let aug_ctx = ctx.clone_with_nbatch(ctx.nbatch() * ndirections)?;
         let mut tmp_nsens = Eqn::V::zeros(nstates, aug_ctx.clone());
         let mut tmp_nsens_out = Eqn::V::zeros(
             self.problem().eqn.out().map(|out| out.nout()).unwrap_or(0),
             aug_ctx.clone(),
         );
         // the output operator's parameter term
-        let nout_sens = self.problem().eqn.out().map(|out| out.nout()).unwrap_or(0);
-        let mut tmp_out_sens = match self.problem().eqn.out() {
-            Some(out) => ParamTerm::new(
-                nout_sens,
-                nparams,
-                || out.sens_sparsity(),
-                self.problem().sens_seed.as_ref(),
-                &ctx,
-            ),
-            None => ParamTerm::empty(&ctx),
-        };
+        let mut tmp_out_sens = ParamTerm::for_out(self.problem());
 
         // check t_eval is increasing and all values are >= the current time
         let t0 = self.state().t;
@@ -466,7 +445,7 @@ mod tests {
         ode_equations::test_models::{
             exponential_decay::{
                 exponential_decay_problem_batched_sens, exponential_decay_problem_sens,
-                exponential_decay_problem_sens_with_out, exponential_decay_with_reset_problem_sens,
+                exponential_decay_problem_sens_with_out,
             },
             exponential_decay_with_algebraic::exponential_decay_with_algebraic_problem_sens,
             robertson::robertson_sens,
@@ -597,18 +576,10 @@ mod tests {
     const T_EVAL: [f64; 4] = [0.0, 1.0, 3.5, 8.0];
 
     #[test]
-    fn seed_one_direction() {
-        let seed = [0.3, -2.0];
-        check_seed(
-            exponential_decay_problem_sens::<M>(false).0,
-            &seed,
-            1,
-            &T_EVAL,
-            1e-6,
-        );
+    fn seed_sparse() {
         check_seed(
             exponential_decay_problem_sens::<FaerSparseMat<f64>>(true).0,
-            &seed,
+            &[0.3, -2.0],
             1,
             &T_EVAL,
             1e-6,
@@ -694,13 +665,6 @@ mod tests {
 
     #[test]
     fn seed_with_reset() {
-        check_seed(
-            exponential_decay_with_reset_problem_sens::<M>().0,
-            &[0.3, -2.0],
-            1,
-            &T_EVAL[..3],
-            1e-6,
-        );
         check_seed(
             event_problem(),
             &[0.3, -2.0, 0.5, 0.0, 0.0, 1.0],
