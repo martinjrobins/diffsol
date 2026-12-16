@@ -40,6 +40,9 @@ to have a *separate* `sens_atol` for each of the `n_p` sets of sensitivity equat
 for each of the parameters using the [`OdeBuilder::param_scales`](https://docs.rs/diffsol/latest/diffsol/ode_solver/builder/struct.OdeBuilder.html#method.param_scales) builder method, and
 each `sens_atol` for that parameter will be divided by the absolute value of the scale that is set.
 
+If you set the directions of the sensitivities with [`OdeBuilder::sens_seed`](https://docs.rs/diffsol/latest/diffsol/ode_solver/builder/struct.OdeBuilder.html#method.sens_seed), there is one set of
+sensitivity equations for each direction instead of each parameter. In this case, give one scale for each direction.
+
 ## Adjoint sensitivity error control
 
 Calculating the adjoint sensitivities requires both a forward pass, where only the base ODE equations are being solved, and a backwards

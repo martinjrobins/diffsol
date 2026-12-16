@@ -41,7 +41,8 @@ impl OdeEquationsStatistics {
 }
 
 /// Equations for the augmented state that a solver integrates alongside the main equations:
-/// the forward sensitivities (one channel per parameter, see [`crate::SensEquations`]) or the
+/// the forward sensitivities (one channel per parameter, or per direction of the seed, see
+/// [`crate::SensEquations`]) or the
 /// adjoint (one channel per output, see [`crate::AdjointEquations`]).
 ///
 /// # Batched channels
@@ -63,7 +64,8 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
 {
     /// Update the equations for a new state of the main equations.
     fn update_rhs_out_state(&mut self, y: &Eqn::V, dy: &Eqn::V, t: Eqn::T);
-    /// The number of augmented channels: one per parameter (sensitivities) or per output (adjoint).
+    /// The number of augmented channels: one per parameter or seed direction (sensitivities), or
+    /// one per output (adjoint).
     fn max_index(&self) -> usize;
     /// The context to allocate the augmented state with, holding
     /// `Op::context().nbatch() * max_index()` batches.

@@ -3,6 +3,7 @@ use num_traits::FromPrimitive;
 use num_traits::{One, Pow, Signed, Zero};
 
 use crate::error::NonLinearSolverError;
+use crate::ode_equations::sens_equations::ParamTerm;
 use crate::Scalar;
 use crate::{
     error::DiffsolError,
@@ -656,28 +657,25 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         // apply reset to all sensitivity channels (shared reset/root Jacobians and `correction_dir`).
         let aug_ctx = s_before.context().clone();
-        let mut reset_sens = V::zeros(nstates, aug_ctx.clone());
         let mut root_jac_s = V::zeros(nroots, aug_ctx.clone());
         let mut root_sens = V::zeros(nroots, aug_ctx.clone());
         let mut tau_p = V::zeros(1, aug_ctx.clone());
         let mut s_plus = V::zeros(nstates, aug_ctx);
-        let mut reset_sens_mat =
-            Eqn::M::new_from_sparsity(nstates, nparams, reset_op.sens_sparsity(), ctx.clone());
-        let mut root_sens_mat =
-            Eqn::M::new_from_sparsity(nroots, nparams, root_op.sens_sparsity(), ctx);
+        let seed = problem.sens_seed.as_ref();
+        let mut reset_p =
+            ParamTerm::<Eqn::M>::new(nstates, nparams, || reset_op.sens_sparsity(), seed, &ctx);
+        let mut root_p =
+            ParamTerm::<Eqn::M>::new(nroots, nparams, || root_op.sens_sparsity(), seed, &ctx);
 
         reset_op.jac_mul_inplace(&y_before, t, &s_before, &mut s_plus);
-        // parameter Jacobians are evaluated as matrices at the problem's own batch count and
-        // reshaped onto the lanes: column `p` belongs in lane `b * nparams + p`.
-        reset_op.sens_inplace(&y_before, t, &mut reset_sens_mat);
-        reset_sens_mat.add_columns_to_batched_vector(&mut reset_sens);
-        s_plus += &reset_sens;
+        reset_p.update(&reset_op, &y_before, t);
+        reset_p.add_to(&mut s_plus);
 
         root_op.jac_mul_inplace(&y_before, t, &s_before, &mut root_jac_s);
-        root_op.sens_inplace(&y_before, t, &mut root_sens_mat);
-        root_sens_mat.add_columns_to_batched_vector(&mut root_sens);
+        root_p.update(&root_op, &y_before, t);
+        root_p.add_to(&mut root_sens);
 
-        // tau = -(r_x s + r_p) / d, one scalar per parameter lane
+        // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
         tau_p.for_each_batch(
             [&root_flow, &root_t, &root_jac_s, &root_sens],
             |tau, [rflow, rt, rjac, rsens], _| {
