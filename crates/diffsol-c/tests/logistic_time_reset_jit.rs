@@ -276,7 +276,11 @@ fn logistic_time_reset_forward_sensitivities_match_piecewise_solution() {
             );
 
             let solution = ode
-                .solve_fwd_sens(vector_tensor(&[r]).view(), vector_tensor(&t_eval).view())
+                .solve_fwd_sens(
+                    vector_tensor(&[r]).view(),
+                    vector_tensor(&t_eval).view(),
+                    None,
+                )
                 .unwrap();
             let ys = solution.get_ys().unwrap();
             let ys = lane_matrix(&ys, 0);

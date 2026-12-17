@@ -358,7 +358,7 @@ fn forward_sensitivities_match_analytic_derivative() {
         let ode = make_ode::<f64>(ode_solver, RATES.len());
         let params = DeviceValues::<f64>::new(&RATES);
         let solution = ode
-            .solve_fwd_sens(params.view(), vector_tensor(&t_eval).view())
+            .solve_fwd_sens(params.view(), vector_tensor(&t_eval).view(), None)
             .unwrap();
         let sens = solution.get_sens().unwrap();
         assert_eq!(sens.len(), 1);
@@ -371,6 +371,45 @@ fn forward_sensitivities_match_analytic_derivative() {
                     1e-4,
                     &format!("{ode_solver:?} lane {b} sensitivity[{i}]"),
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn seeded_forward_sensitivities_match_analytic_derivative() {
+    let t_eval = [0.25, 0.5, 1.0];
+    let ndirections = 2;
+    // a different scale for each batch lane and direction
+    let seed: Vec<f64> = (0..RATES.len() * ndirections)
+        .map(|l| 1.0 - 0.5 * l as f64)
+        .collect();
+    for ode_solver in all_ode_solvers() {
+        let ode = make_ode::<f64>(ode_solver, RATES.len());
+        ode.set_sens_rtol(Some(1e-6)).unwrap();
+        ode.set_sens_atol(Some(1e-6)).unwrap();
+        let params = DeviceValues::<f64>::new(&RATES);
+        let device_seed = DeviceValues::<f64>::new(&seed);
+        let solution = ode
+            .solve_fwd_sens(
+                params.view(),
+                vector_tensor(&t_eval).view(),
+                Some(device_seed.view()),
+            )
+            .unwrap();
+        let sens = solution.get_sens().unwrap();
+        assert_eq!(sens.len(), ndirections);
+        for (k, sens) in sens.iter().enumerate() {
+            let sens = HostCopy::new(sens);
+            for (b, &r) in RATES.iter().enumerate() {
+                for (i, &t) in t_eval.iter().enumerate() {
+                    assert_close(
+                        sens.at(&[0, i, b]),
+                        seed[b * ndirections + k] * logistic_state_dr(LOGISTIC_X0, r, t),
+                        3e-4,
+                        &format!("{ode_solver:?} lane {b} direction {k} sensitivity[{i}]"),
+                    );
+                }
             }
         }
     }

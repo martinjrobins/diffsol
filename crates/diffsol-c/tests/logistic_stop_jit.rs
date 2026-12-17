@@ -88,7 +88,11 @@ fn bdf_no_reset_stop_terminates_forward_solves_at_first_root() {
     );
 
     let sens_solution = ode
-        .solve_fwd_sens(vector_tensor(&params).view(), vector_tensor(&t_eval).view())
+        .solve_fwd_sens(
+            vector_tensor(&params).view(),
+            vector_tensor(&t_eval).view(),
+            None,
+        )
         .unwrap();
     let sens_ts = lane_f64(&sens_solution.get_ts().unwrap(), 0);
     let sens_ys = sens_solution.get_ys().unwrap();

@@ -299,13 +299,20 @@ pub unsafe extern "C" fn diffsol_ode_solve_dense(
 ///
 /// `params` and `t_eval` are as for `diffsol_ode_solve_dense`.
 ///
+/// If `seed` is null, the solution has one sensitivity array for each parameter. If not, it has
+/// one for each direction of `seed`. `seed` is a `[nparams, nlanes]` array.
+/// `nlanes` is `ndirections * nbatch`: lane `b * ndirections + k` is direction `k` of batch lane `b`.
+/// `nlanes` can also be 1, for one direction with the same values in all the batch lanes.
+/// Read the sensitivities with `diffsol_solution_wrapper_get_sens`.
+///
 /// # Safety
-/// As for `diffsol_ode_y0`, with `out_solution` writable.
+/// As for `diffsol_ode_y0`, with `out_solution` writable. `seed` can be null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
     ode: *mut OdeWrapper,
     params: *const TensorView,
     t_eval: *const TensorView,
+    seed: *const TensorView,
     out_solution: *mut *mut SolutionWrapper,
 ) -> i32 {
     if ode.is_null() || out_solution.is_null() {
@@ -313,10 +320,16 @@ pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve_fwd_sens", params, t_eval);
+    let seed = if seed.is_null() {
+        None
+    } else {
+        read_views!("diffsol_ode_solve_fwd_sens", seed);
+        Some(seed)
+    };
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
     // SAFETY: the output is not null (checked above) and writable
-    unsafe { write_boxed(ode.solve_fwd_sens(params, t_eval), out_solution) }
+    unsafe { write_boxed(ode.solve_fwd_sens(params, t_eval, seed), out_solution) }
 }
 
 /// Solve an ODE at requested times, and keep the solver state after each step for a later
@@ -1718,6 +1731,7 @@ mod tests {
                     analysis_ode,
                     &lanes(&params),
                     &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                    ptr::null(),
                     &mut sens_solution_ptr,
                 ),
                 DIFFSOL_OK
@@ -1740,6 +1754,38 @@ mod tests {
                     &format!("ffi sensitivity[{i}]"),
                 );
             }
+
+            // two directions: 2 and -1 times the derivative with respect to `r`
+            let mut seeded_ptr: *mut SolutionWrapper = ptr::null_mut();
+            assert_eq!(
+                diffsol_ode_solve_fwd_sens(
+                    analysis_ode,
+                    &lanes(&params),
+                    &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                    &TensorView::from_slice(&[2.0, -1.0], &[1, 2]),
+                    &mut seeded_ptr,
+                ),
+                DIFFSOL_OK
+            );
+            let mut seeded_list = ptr::null_mut();
+            let mut seeded_len = 0usize;
+            assert_eq!(
+                diffsol_solution_wrapper_get_sens(seeded_ptr, &mut seeded_list, &mut seeded_len),
+                DIFFSOL_OK
+            );
+            let seeded_values = ffi_read_tensor_list_matrices(seeded_list, seeded_len);
+            assert_eq!(seeded_values.len(), 2);
+            for (values, scale) in seeded_values.iter().zip([2.0, -1.0]) {
+                for (&value, &t) in values.2.iter().zip(t_eval.iter()) {
+                    assert_close(
+                        value,
+                        scale * logistic_state_dr(LOGISTIC_X0, 2.0, t),
+                        2.0 * ASSERT_TOL,
+                        "ffi seeded sensitivity",
+                    );
+                }
+            }
+            ffi_free_solution(seeded_ptr);
 
             ffi_free_solution(sens_solution_ptr);
             diffsol_ode_free(analysis_ode);
@@ -2217,6 +2263,7 @@ mod jit_tests {
                             analysis_ode,
                             &lanes(&params),
                             &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                            ptr::null(),
                             &mut sens_solution_ptr,
                         ),
                         DIFFSOL_OK
@@ -2518,6 +2565,7 @@ mod jit_tests {
                             ode,
                             &lanes(&no_params),
                             &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                            ptr::null(),
                             &mut err_solution_ptr,
                         ),
                         DIFFSOL_ERR
@@ -2527,6 +2575,7 @@ mod jit_tests {
                             ode,
                             &lanes(&no_params),
                             &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                            ptr::null(),
                             &mut err_solution_ptr,
                         ),
                         DIFFSOL_ERR
@@ -2673,6 +2722,7 @@ mod jit_tests {
                             ode,
                             &lanes(&params),
                             &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                            ptr::null(),
                             ptr::null_mut(),
                         ),
                         DIFFSOL_BAD_ARG
@@ -2682,6 +2732,7 @@ mod jit_tests {
                             ode,
                             &lanes(&params),
                             &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                            ptr::null(),
                             ptr::null_mut(),
                         ),
                         DIFFSOL_BAD_ARG
@@ -2744,6 +2795,7 @@ mod jit_tests {
                             ode,
                             &lanes(&params),
                             &TensorView::from_slice(&t_eval, &[t_eval.len()]),
+                            ptr::null(),
                             &mut sens_solution_ptr,
                         ),
                         DIFFSOL_OK

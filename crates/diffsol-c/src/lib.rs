@@ -38,7 +38,8 @@
 //! Solving is done via the following methods:
 //! - [OdeWrapper::solve] — adaptive-time integration to a final time.
 //! - [OdeWrapper::solve_dense] — integration to a specified set of time points.
-//! - [OdeWrapper::solve_fwd_sens] — forward sensitivity analysis.
+//! - [OdeWrapper::solve_fwd_sens] — forward sensitivity analysis, for each parameter or in the
+//!   directions of a seed.
 //! - [OdeWrapper::solve_continuous_adjoint] — continuous adjoint sensitivity analysis.
 //! - [OdeWrapper::solve_adjoint_fwd] / [OdeWrapper::solve_adjoint_bkwd] — discrete adjoint
 //!   sensitivity analysis (forward + backward pass).
@@ -338,7 +339,8 @@ pub mod matrix_type_c;
 /// # Solving
 /// - [OdeWrapper::solve] — adaptive-time integration.
 /// - [OdeWrapper::solve_dense] — integration to specified time points.
-/// - [OdeWrapper::solve_fwd_sens] — forward sensitivity analysis.
+/// - [OdeWrapper::solve_fwd_sens] — forward sensitivity analysis, for each parameter or in the
+///   directions of a seed.
 /// - [OdeWrapper::solve_continuous_adjoint] — continuous adjoint.
 /// - [OdeWrapper::solve_adjoint_fwd] / [OdeWrapper::solve_adjoint_bkwd] — discrete adjoint.
 /// - [OdeWrapper::solve_vjp_fwd] / [OdeWrapper::solve_vjp_bkwd] — reverse mode

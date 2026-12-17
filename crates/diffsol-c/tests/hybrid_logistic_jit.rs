@@ -138,7 +138,11 @@ fn assert_hybrid_forward_sensitivities_match_piecewise_logistic_diffsl_model(
     ode.set_sens_atol(Some(1e-6)).unwrap();
 
     let solution = ode
-        .solve_fwd_sens(vector_tensor(&[r]).view(), vector_tensor(&t_eval).view())
+        .solve_fwd_sens(
+            vector_tensor(&[r]).view(),
+            vector_tensor(&t_eval).view(),
+            None,
+        )
         .unwrap();
     let ys = solution.get_ys().unwrap();
     let ys = lane_matrix(&ys, 0);

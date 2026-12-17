@@ -51,7 +51,7 @@
 //!   each with its own parameters and state).
 //! - `P` is 1 in a normal solve. In a sensitivity or an adjoint solve, the solver can calculate
 //!   more than one product for each lane `b` in one call (for example one product for each
-//!   parameter). Then `P > 1`.
+//!   parameter, or for each direction of the seed). Then `P > 1`.
 //!
 //! An argument that has the same values for each `k` (for example `x` and `p` in a forward
 //! sensitivity solve) has `strides[1] == 0`. An argument that has the same values for all lanes

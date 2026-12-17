@@ -14,7 +14,8 @@ pub(crate) trait Solution: Send + Sync {
     fn get_ys(self: Arc<Self>) -> Tensor;
     /// The solution times, as a `[nt]` array. All the lanes use the same times.
     fn get_ts(self: Arc<Self>) -> Tensor;
-    /// The sensitivities, as `nparams` arrays, each `[nout, nt, nbatch]`.
+    /// The sensitivities, as one `[nout, nt, nbatch]` array for each parameter, or for each
+    /// direction if the solve had a seed.
     fn get_sens(self: Arc<Self>) -> Vec<Tensor>;
 }
 

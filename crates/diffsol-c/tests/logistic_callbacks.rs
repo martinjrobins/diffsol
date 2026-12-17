@@ -436,7 +436,11 @@ fn forward_sensitivities_match_analytic_derivative() {
         for ode_solver in test_items(&all_ode_solvers(), 1) {
             let ode = make_ode(matrix_type, ode_solver);
             let solution = ode
-                .solve_fwd_sens(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
+                .solve_fwd_sens(
+                    vector_tensor(&[2.0]).view(),
+                    vector_tensor(&t_eval).view(),
+                    None,
+                )
                 .unwrap();
             assert_solution_tail(&solution, &t_eval, LOGISTIC_X0, 2.0, 5e-4);
             let sens = solution.get_sens().unwrap();
@@ -554,7 +558,11 @@ fn root_and_reset_callbacks_drive_hybrid_solve_and_sensitivities() {
         }
 
         let solution = ode
-            .solve_fwd_sens(vector_tensor(&[r]).view(), vector_tensor(&t_eval).view())
+            .solve_fwd_sens(
+                vector_tensor(&[r]).view(),
+                vector_tensor(&t_eval).view(),
+                None,
+            )
             .unwrap();
         let sens = solution.get_sens().unwrap();
         let sens = lane_matrix(&sens[0], 0);
@@ -641,8 +649,11 @@ fn missing_callbacks_are_reported_before_solving() {
     configure(&ode);
     ode.solve_dense(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
         .unwrap();
-    let err =
-        err_string(ode.solve_fwd_sens(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view()));
+    let err = err_string(ode.solve_fwd_sens(
+        vector_tensor(&[2.0]).view(),
+        vector_tensor(&t_eval).view(),
+        None,
+    ));
     assert!(err.contains("requires the 'rhs_sens' callback"), "{err}");
 
     // no out_adjoint: adjoint solves are rejected
@@ -946,6 +957,26 @@ fn batch_params() -> Tensor {
     batched_vector_tensor(&lanes)
 }
 
+/// Lane `b` has the parameters `[r_b - 0.5, 0.5]` of `two_param_callbacks`, so its rate is `r_b`.
+fn two_param_batch_params() -> Tensor {
+    let lanes: Vec<[f64; 2]> = BATCH_RATES.iter().map(|&r| [r - 0.5, 0.5]).collect();
+    let lanes: Vec<&[f64]> = lanes.iter().map(|lane| &lane[..]).collect();
+    batched_vector_tensor(&lanes)
+}
+
+fn make_two_param_batched_ode(matrix_type: MatrixType, ode_solver: OdeSolverType) -> OdeWrapper {
+    let ode = new_callbacks_batched(
+        two_param_callbacks::desc(),
+        matrix_type,
+        LinearSolverType::Default,
+        ode_solver,
+        BATCH_RATES.len(),
+    )
+    .unwrap();
+    configure(&ode);
+    ode
+}
+
 #[test]
 fn batched_dense_solution_matches_each_lane() {
     let t_eval = [0.25, 0.5, 1.0];
@@ -1008,7 +1039,7 @@ fn solution_tensors_share_the_solution_and_outlive_it() {
         // a solve to a final time, which grows `ys` with spare columns
         let adaptive = ode.solve(batch_params().view(), 1.0).unwrap();
         let sens_solution = ode
-            .solve_fwd_sens(batch_params().view(), vector_tensor(&t_eval).view())
+            .solve_fwd_sens(batch_params().view(), vector_tensor(&t_eval).view(), None)
             .unwrap();
         let (ts, ys) = (adaptive.get_ts().unwrap(), adaptive.get_ys().unwrap());
         let sens = sens_solution.get_sens().unwrap();
@@ -1056,7 +1087,7 @@ fn batched_forward_sensitivities_match_each_lane() {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
             let ode = make_batched_ode(matrix_type, ode_solver, nbatch);
             let solution = ode
-                .solve_fwd_sens(batch_params().view(), vector_tensor(&t_eval).view())
+                .solve_fwd_sens(batch_params().view(), vector_tensor(&t_eval).view(), None)
                 .unwrap();
             let sens = solution.get_sens().unwrap();
             assert_eq!(sens.len(), 1);
@@ -1186,28 +1217,13 @@ fn batched_sensitivities_with_two_parameters_match_each_lane() {
     let t_eval = [0.25, 0.5, 1.0];
     let final_time = 1.0;
     let nbatch = BATCH_RATES.len();
-    // lane `b` has the parameters `[r_b - 0.5, 0.5]`, so its rate is `r_b`
-    let lanes: Vec<[f64; 2]> = BATCH_RATES.iter().map(|&r| [r - 0.5, 0.5]).collect();
-    let lanes: Vec<&[f64]> = lanes.iter().map(|lane| &lane[..]).collect();
-    let params = batched_vector_tensor(&lanes);
-    let make_ode = |matrix_type, ode_solver| {
-        let ode = new_callbacks_batched(
-            two_param_callbacks::desc(),
-            matrix_type,
-            LinearSolverType::Default,
-            ode_solver,
-            nbatch,
-        )
-        .unwrap();
-        configure(&ode);
-        ode
-    };
+    let params = two_param_batch_params();
     for matrix_type in test_items(&ALL_MATRIX_TYPES, 4) {
         for ode_solver in test_items(&all_ode_solvers(), 4) {
             let label = format!("{matrix_type:?}/{ode_solver:?}");
-            let ode = make_ode(matrix_type, ode_solver);
+            let ode = make_two_param_batched_ode(matrix_type, ode_solver);
             let solution = ode
-                .solve_fwd_sens(params.view(), vector_tensor(&t_eval).view())
+                .solve_fwd_sens(params.view(), vector_tensor(&t_eval).view(), None)
                 .unwrap();
             let sens = solution.get_sens().unwrap();
             assert_eq!(sens.len(), 2, "{label}");
@@ -1226,7 +1242,7 @@ fn batched_sensitivities_with_two_parameters_match_each_lane() {
             }
         }
 
-        let ode = make_ode(matrix_type, OdeSolverType::Bdf);
+        let ode = make_two_param_batched_ode(matrix_type, OdeSolverType::Bdf);
         let (integral, gradient) = ode
             .solve_continuous_adjoint(params.view(), final_time)
             .unwrap();
@@ -1247,6 +1263,93 @@ fn batched_sensitivities_with_two_parameters_match_each_lane() {
                 );
             }
         }
+    }
+}
+
+/// With the seed direction `v`, the sensitivity of `two_param_callbacks` is
+/// `(v[0] + v[1]) dy/dr`.
+#[test]
+fn seeded_sensitivities_match_each_direction_and_lane() {
+    let times = [0.25, 0.5, 1.0];
+    let t_eval = vector_tensor(&times);
+    let nbatch = BATCH_RATES.len();
+    let params = two_param_batch_params();
+
+    // 3 directions for 2 parameters, with different values in each batch lane
+    let ndirections = 3;
+    let direction = |b: usize, k: usize| [1.0 + b as f64, 0.5 - k as f64];
+    let seed: Vec<f64> = (0..nbatch)
+        .flat_map(|b| (0..ndirections).flat_map(move |k| direction(b, k)))
+        .collect();
+    let seed = Tensor::from_vec(seed, &[2, nbatch * ndirections]);
+    // one direction for all the batch lanes
+    let shared_seed = Tensor::from_vec(vec![2.0, -0.5], &[2, 1]);
+
+    for matrix_type in test_items(&ALL_MATRIX_TYPES, 4) {
+        for ode_solver in test_items(&all_ode_solvers(), 4) {
+            let label = format!("{matrix_type:?}/{ode_solver:?}");
+            // sets `sens_atol`, which must agree with all the numbers of directions below
+            let ode = make_two_param_batched_ode(matrix_type, ode_solver);
+            // `scale(b, k)` is the factor of dy/dr in direction `k` of batch lane `b`
+            let check =
+                |seed: Option<&Tensor>, ndirections: usize, scale: &dyn Fn(usize, usize) -> f64| {
+                    let solution = ode
+                        .solve_fwd_sens(params.view(), t_eval.view(), seed.map(|s| s.view()))
+                        .unwrap();
+                    let sens = solution.get_sens().unwrap();
+                    assert_eq!(sens.len(), ndirections, "{label}");
+                    for (k, sens) in sens.iter().enumerate() {
+                        assert_eq!(sens.shape(), &[1, times.len(), nbatch], "{label}");
+                        for (b, &r) in BATCH_RATES.iter().enumerate() {
+                            for (i, &t) in times.iter().enumerate() {
+                                assert_close(
+                                    value_f64(sens, &[0, i, b]),
+                                    scale(b, k) * logistic_state_dr(LOGISTIC_X0, r, t),
+                                    3e-4,
+                                    &format!("{label} lane {b} direction {k} time {i}"),
+                                );
+                            }
+                        }
+                    }
+                };
+            let sum = |b: usize, k: usize| direction(b, k).iter().sum::<f64>();
+            check(Some(&seed), ndirections, &sum);
+            check(Some(&shared_seed), 1, &|_, _| 1.5);
+            // the seed is for one solve only
+            check(None, 2, &|_, _| 1.0);
+
+            // a seeded solve that fails does not keep its seed
+            ode.get_options().set_max_number_timesteps(1).unwrap();
+            assert!(ode
+                .solve_fwd_sens(params.view(), t_eval.view(), Some(seed.view()))
+                .is_err());
+            ode.get_options().set_max_number_timesteps(100_000).unwrap();
+            check(None, 2, &|_, _| 1.0);
+        }
+    }
+}
+
+#[test]
+fn invalid_seeds_are_rejected() {
+    let nbatch = BATCH_RATES.len();
+    let ode = make_batched_ode(MatrixType::NalgebraDense, OdeSolverType::Bdf, nbatch);
+    let solve = |nrows: usize, nlanes: usize| {
+        let seed = Tensor::from_vec(vec![1.0; nrows * nlanes], &[nrows, nlanes]);
+        err_string(ode.solve_fwd_sens(
+            batch_params().view(),
+            vector_tensor(&[1.0]).view(),
+            Some(seed.view()),
+        ))
+    };
+    let err = solve(2, nbatch);
+    assert!(
+        err.contains("seed: Expected 1 values in each lane, got 2"),
+        "{err}"
+    );
+    for nlanes in [0, nbatch + 1] {
+        let err = solve(1, nlanes);
+        let expected = format!("seed: Expected 1 lane or a multiple of {nbatch} lanes");
+        assert!(err.contains(&expected), "{err}");
     }
 }
 
