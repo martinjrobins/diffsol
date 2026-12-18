@@ -319,7 +319,11 @@ fn logistic_hybrid_forward_sensitivities_match_piecewise_solution() {
             );
 
             let solution = ode
-                .solve_fwd_sens(vector_tensor(&[r]).view(), vector_tensor(&t_eval).view())
+                .solve_fwd_sens(
+                    vector_tensor(&[r]).view(),
+                    vector_tensor(&t_eval).view(),
+                    None,
+                )
                 .unwrap();
             let ys = solution.get_ys().unwrap();
             let ys = lane_matrix(&ys, 0);
@@ -343,6 +347,26 @@ fn logistic_hybrid_forward_sensitivities_match_piecewise_solution() {
                     hybrid_state_dr(r, t),
                     5e-4,
                     &format!("hybrid fwd sens dr[{col}]"),
+                );
+            }
+
+            // the direction of the seed also goes through the reset
+            let solution = ode
+                .solve_fwd_sens(
+                    vector_tensor(&[r]).view(),
+                    vector_tensor(&t_eval).view(),
+                    Some(vector_tensor(&[2.0]).view()),
+                )
+                .unwrap();
+            let sens = solution.get_sens().unwrap();
+            assert_eq!(sens.len(), 1);
+            let sens = lane_matrix(&sens[0], 0);
+            for (col, &t) in t_eval.iter().enumerate() {
+                assert_close(
+                    sens[(0, col)],
+                    2.0 * hybrid_state_dr(r, t),
+                    1e-3,
+                    &format!("hybrid seeded sens[{col}]"),
                 );
             }
         }

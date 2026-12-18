@@ -470,7 +470,11 @@ fn bdf_forward_sensitivities_match_logistic_derivative_from_diffsl() {
 
     let t_eval = [0.25, 0.5, 1.0];
     let solution = ode
-        .solve_fwd_sens(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
+        .solve_fwd_sens(
+            vector_tensor(&[2.0]).view(),
+            vector_tensor(&t_eval).view(),
+            None,
+        )
         .unwrap();
 
     assert_solution_tail(&solution, &t_eval, LOGISTIC_X0, 2.0, 5e-4);
@@ -672,6 +676,7 @@ fn vjp_matches_finite_difference_and_forward_sensitivities() {
             .solve_fwd_sens(
                 vector_tensor(&[fit_r]).view(),
                 vector_tensor(&t_eval).view(),
+                None,
             )
             .unwrap();
         let sens = lane_matrix(&sens_solution.get_sens().unwrap()[0], 0);
@@ -702,6 +707,66 @@ fn vjp_matches_finite_difference_and_forward_sensitivities() {
             5e-5,
             &format!("{ode_solver:?} VJP against finite differences"),
         );
+    }
+}
+
+/// The sensitivity in each direction of a seed is the same combination of the sensitivities with
+/// respect to each parameter. The initial state and the output depend on the parameters.
+#[cfg(feature = "diffsl-llvm")]
+#[test]
+fn seeded_sensitivities_match_combination_of_parameters() {
+    use common::{all_ode_solvers, value_f64};
+    use diffsol_c::tensor::{Tensor, TensorView};
+
+    let code = r#"
+        in_i { r = 1, k = 1 }
+        u_i { y = 0.1 * k }
+        F_i { r * y * (1 - y / k) }
+        out_i { y, r * y * k }
+    "#;
+    let t_eval = [0.25, 0.5, 1.0];
+    let seed = [[1.0, 2.0], [0.0, 1.0], [-0.5, 0.25]];
+    for ode_solver in all_ode_solvers() {
+        let ode = OdeWrapper::new_jit(
+            code,
+            JitBackendType::Llvm,
+            ScalarType::F64,
+            MatrixType::NalgebraDense,
+            LinearSolverType::Default,
+            ode_solver,
+        )
+        .unwrap();
+        ode.set_rtol(1e-8).unwrap();
+        ode.set_atol(1e-8).unwrap();
+        ode.set_sens_rtol(Some(1e-8)).unwrap();
+        ode.set_sens_atol(Some(1e-8)).unwrap();
+        let solve = |seed: Option<TensorView<'_>>| {
+            ode.solve_fwd_sens(
+                vector_tensor(&[2.0, 1.5]).view(),
+                vector_tensor(&t_eval).view(),
+                seed,
+            )
+            .unwrap()
+            .get_sens()
+            .unwrap()
+        };
+        let params = solve(None);
+        assert_eq!(params.len(), 2);
+        let seeded = solve(Some(Tensor::from_vec(seed.concat(), &[2, 3]).view()));
+        assert_eq!(seeded.len(), 3);
+        for (k, (sens, v)) in seeded.iter().zip(seed).enumerate() {
+            for i in 0..t_eval.len() {
+                for j in 0..2 {
+                    let at = |tensor: &Tensor| value_f64(tensor, &[j, i, 0]);
+                    assert_close(
+                        at(sens),
+                        v[0] * at(&params[0]) + v[1] * at(&params[1]),
+                        1e-5,
+                        &format!("{ode_solver:?} direction {k} time {i} output {j}"),
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -113,6 +113,7 @@ pub(crate) trait Solve: Send {
         linear_solver: LinearSolverType,
         params: TensorView<'_>,
         t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
     ) -> SolveResult;
 
     fn solve_continuous_adjoint(
@@ -284,6 +285,36 @@ where
         Ok(value)
     }
 
+    /// As [Self::read_input], but for one or more directions in each batch lane.
+    ///
+    /// `tensor` has `nbatch * ndirections` lanes, lane `b * ndirections + k` for direction `k` of
+    /// batch lane `b`, or 1 lane for one direction with the same values in all the batch lanes.
+    fn read_directions<T: FromTensor<Context = M::C>>(
+        &self,
+        tensor: TensorView<'_>,
+        lane_shape: &[usize],
+        name: &str,
+    ) -> Result<T, DiffsolRtError> {
+        let nbatch = self.problem.context().nbatch();
+        let nlanes = tensor.shape().last().copied().unwrap_or(0);
+        if nlanes == 1 || nlanes == nbatch {
+            // the problem context reads (or broadcasts) these lanes
+            return self.read_input(tensor, lane_shape, name);
+        }
+        if nlanes == 0 || !nlanes.is_multiple_of(nbatch) {
+            return Err(DiffsolRtError::from(DiffsolError::Other(format!(
+                "Expected 1 lane or a multiple of {nbatch} lanes (nbatch * ndirections), got {nlanes}"
+            )))
+            .named(name));
+        }
+        let ctx = self
+            .problem
+            .context()
+            .clone_with_nbatch(nlanes)
+            .map_err(DiffsolError::from)?;
+        self.read_input_with_context(tensor, &ctx, lane_shape, name)
+    }
+
     /// Convert an adjoint gradient to a Tensor with the shape `[nparams, nchannels, nbatch]`.
     ///
     /// The gradient has one lane for each (batch lane, output channel) pair, with lane
@@ -433,17 +464,18 @@ where
     }
 
     fn set_sens_atol(&mut self, sens_atol: Option<f64>) {
-        // one batch lane per (problem batch, parameter), as the augmented state is laid out
+        // one lane applies to every batch lane and sensitivity direction, so the tolerance does
+        // not depend on the number of directions of a solve
         self.problem.sens_atol = sens_atol.map(|value| {
-            let nparams = self.problem.eqn.nparams();
-            let ctx = self.problem.context();
-            let aug_ctx = ctx
-                .clone_with_nbatch(ctx.nbatch() * nparams)
-                .expect("failed to create the augmented context");
+            let ctx = self
+                .problem
+                .context()
+                .clone_with_nbatch(1)
+                .expect("failed to create a context with one lane");
             M::V::from_element(
                 self.problem.eqn.nstates(),
                 M::T::from_f64(value).unwrap(),
-                aug_ctx,
+                ctx,
             )
         });
     }
@@ -630,6 +662,7 @@ where
         linear_solver: LinearSolverType,
         params: TensorView<'_>,
         t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
     ) -> SolveResult {
         self.problem
             .eqn
@@ -637,6 +670,11 @@ where
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
+        let nparams = self.problem.eqn.nparams();
+        // the seed is for this solve only
+        self.problem.sens_seed = seed
+            .map(|seed| self.read_directions(seed, &[nparams], "seed"))
+            .transpose()?;
         let soln = match linear_solver {
             LinearSolverType::Default => method
                 .solve_fwd_sens::<M, Eqn, <M as DefaultSolver>::LS>(&mut self.problem, &t_eval),
@@ -645,6 +683,7 @@ where
             LinearSolverType::Klu => method
                 .solve_fwd_sens::<M, Eqn, <M as KluValidator<M>>::LS>(&mut self.problem, &t_eval),
         };
+        self.problem.sens_seed = None;
         Ok(Arc::new(self.finish(soln)?))
     }
 
@@ -825,24 +864,9 @@ where
         // the backward pass sets the parameters that the checkpoint holds
         self.reset_eval_state();
 
-        // `nbatch * ndirections` lanes, lane `b * ndirections + k` for direction `k` of batch
-        // lane `b`, or 1 lane for the same values in all the batch lanes
-        let ctx = self.problem.context();
-        let nbatch = ctx.nbatch();
-        let nlanes = dgdu_eval.shape().last().copied().unwrap_or(0);
-        let ctx = if nlanes == 1 {
-            ctx.clone()
-        } else if nlanes > 0 && nlanes.is_multiple_of(nbatch) {
-            ctx.clone_with_nbatch(nlanes).map_err(DiffsolError::from)?
-        } else {
-            return Err(DiffsolRtError::from(DiffsolError::Other(format!(
-                "Expected 1 lane or a multiple of {nbatch} lanes (nbatch * ndirections), got {nlanes}"
-            )))
-            .named("dgdu_eval"));
-        };
         let lane_shape = [self.problem.eqn.nout(), checkpoint.nt()];
         let dgdu_eval: <M::V as DefaultDenseMatrix>::M =
-            self.read_input_with_context(dgdu_eval, &ctx, &lane_shape, "dgdu_eval")?;
+            self.read_directions(dgdu_eval, &lane_shape, "dgdu_eval")?;
         let result = OdeSolverType::solve_vjp_bkwd::<M, Eqn>(
             &mut self.problem,
             checkpoint.as_ref(),

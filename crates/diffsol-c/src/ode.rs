@@ -479,14 +479,22 @@ impl OdeWrapper {
 
     /// Using the provided state, solve the problem up to time `t_eval[t_eval.len()-1]`.
     /// Returns a `[nout, nt, nbatch]` array of solution values at timepoints given by `t_eval`.
-    /// Also returns a list of `nparams` arrays of sensitivities, each `[nout, nt, nbatch]`, at the
-    /// same timepoints as the solution.
+    /// Also returns a list of arrays of sensitivities, each `[nout, nt, nbatch]`, at the same
+    /// timepoints as the solution. With no `seed` there is one array for each parameter.
+    /// With a `seed` there is one array for each direction instead.
+    ///
+    /// `seed` is a `[nparams, nlanes]` array. `nlanes` is `ndirections * nbatch`: lane
+    /// `b * ndirections + k` is direction `k` of batch lane `b`. `nlanes` can also be 1, for one
+    /// direction with the same values in all the batch lanes. The seed is for this solve only.
+    ///
     /// The number of params must match the expected params in the diffsl code.
     /// The config may be optionally specified to override solver settings.
     /// :param params: `[nparams, nlanes]` array of solver parameters
     /// :type params: numpy.ndarray
     /// :param t_eval: `[nt]` or `[nt, 1]` array of solver times
     /// :type params: numpy.ndarray
+    /// :param seed: optional `[nparams, nlanes]` array of directions
+    /// :type seed: Optional[numpy.ndarray]
     /// :return: `[nout, nt, nbatch]` array of values at times `t_eval` and a list of `[nout, nt, nbatch]` arrays of sensitivities at the same timepoints
     /// :rtype: (numpy.ndarray, List[numpy.ndarray])
     #[allow(clippy::type_complexity)]
@@ -494,13 +502,15 @@ impl OdeWrapper {
         &self,
         params: TensorView<'_>,
         t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
     ) -> Result<SolutionWrapper, DiffsolRtError> {
         let mut self_guard = self.guard()?;
         let linear_solver = self_guard.linear_solver;
         let method = self_guard.ode_solver;
-        let solution = self_guard
-            .solve
-            .solve_fwd_sens(method, linear_solver, params, t_eval)?;
+        let solution =
+            self_guard
+                .solve
+                .solve_fwd_sens(method, linear_solver, params, t_eval, seed)?;
         Ok(SolutionWrapper::new(solution))
     }
 
@@ -799,7 +809,11 @@ mod tests {
 
         let t_eval = [0.5, 1.0, 1.25, 1.5, 2.0];
         let solution = ode
-            .solve_fwd_sens(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
+            .solve_fwd_sens(
+                vector_tensor(&[2.0]).view(),
+                vector_tensor(&t_eval).view(),
+                None,
+            )
             .unwrap();
         let ys = solution.get_ys().unwrap();
         let ys = lane_matrix(&ys, 0);
@@ -876,7 +890,11 @@ mod tests {
 
         let t_eval = [0.25, 0.5, 1.0];
         let solution = ode
-            .solve_fwd_sens(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view())
+            .solve_fwd_sens(
+                vector_tensor(&[2.0]).view(),
+                vector_tensor(&t_eval).view(),
+                None,
+            )
             .unwrap();
 
         assert_solution_tail(&solution, &t_eval, LOGISTIC_X0, 2.0, 5e-4);

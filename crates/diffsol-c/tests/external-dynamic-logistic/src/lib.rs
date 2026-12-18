@@ -200,9 +200,9 @@ pub unsafe extern "C" fn rhs_sgrad(
         return;
     }
     unsafe {
+        // `ddata` holds the tangent `dr` of the parameter (from `set_inputs`)
         let x = *u;
-        *drr = x * (1.0 - x);
-        *ddata = x * (1.0 - x);
+        *drr = x * (1.0 - x) * *ddata;
     }
 }
 

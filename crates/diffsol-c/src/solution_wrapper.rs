@@ -31,7 +31,8 @@ impl SolutionWrapper {
         Ok(self.0.clone().get_ts())
     }
 
-    /// The sensitivities, as `nparams` arrays, each `[nout, nt, nbatch]`.
+    /// The sensitivities, as one `[nout, nt, nbatch]` array for each parameter, or for each
+    /// direction if the solve had a seed.
     pub fn get_sens(&self) -> Result<Vec<Tensor>, DiffsolRtError> {
         Ok(self.0.clone().get_sens())
     }

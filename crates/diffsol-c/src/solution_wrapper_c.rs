@@ -104,7 +104,8 @@ pub unsafe extern "C" fn diffsol_solution_wrapper_get_ts(
     }
 }
 
-/// Return the recorded forward sensitivities as a list of arrays.
+/// Return the recorded forward sensitivities as a list of arrays, one for each parameter, or for
+/// each direction if the solve had a seed.
 ///
 /// # Safety
 /// `solution` must be null or a valid pointer created by this library that is not freed. `out_sens`

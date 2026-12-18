@@ -744,6 +744,7 @@ mod tests {
                 LinearSolverType::Lu,
                 vector_tensor(&[2.0]).view(),
                 vector_tensor(&t_eval).view(),
+                None,
             )
             .unwrap();
         let sens_values = sens.clone().get_sens();
@@ -770,6 +771,7 @@ mod tests {
                 LinearSolverType::Lu,
                 vector_tensor(&[2.0]).view(),
                 vector_tensor(&t_eval).view(),
+                None,
             )
             .unwrap();
         let sens_values = hybrid_sens.clone().get_sens();
@@ -786,7 +788,7 @@ mod tests {
 
     #[cfg(feature = "diffsl-cranelift")]
     fn assert_sens_atol_round_trips_with_multiple_params() {
-        // two params make sens_atol batched (nbatch = 2), which get_index rejects
+        // one lane for all the parameters, so that it agrees with any number of directions
         let problem = OdeBuilder::<diffsol::NalgebraMat<f64>>::new()
             .build_from_diffsl::<diffsol::CraneliftJitModule>(two_param_logistic_diffsl_code())
             .unwrap();
@@ -795,7 +797,7 @@ mod tests {
 
         solve.set_sens_atol(Some(1e-4));
         let sens_atol = solve.problem.sens_atol.as_ref().unwrap();
-        assert_eq!(sens_atol.context().nbatch(), 2);
+        assert_eq!(sens_atol.context().nbatch(), 1);
         assert_eq!(sens_atol.len(), solve.nstates());
         assert_close(solve.sens_atol().unwrap(), 1e-4, 1e-12, "sens atol");
     }
