@@ -417,7 +417,7 @@ mod tests {
     const X: [f64; 3] = [0.9, 0.4, 0.3];
     const P: [f64; 3] = [0.04, 3e2, 1.1];
 
-    fn check_rhs_hessian<M: Matrix>() {
+    fn check_rhs_hessian<M: Matrix>(tol: f64) {
         for dae in [false, true] {
             for k in [1, 2] {
                 let rhs = |p: &[M::T]| AdTestRhs::<M> {
@@ -425,32 +425,34 @@ mod tests {
                     dae,
                     ctx: M::C::default(),
                 };
-                check_nonlinear_op_hessian::<M, _>(rhs, &X, &P, k, 1e-7);
+                check_nonlinear_op_hessian::<M, _>(rhs, &X, &P, k, tol);
             }
         }
     }
 
-    fn check_init_hessian<M: Matrix>() {
+    fn check_init_hessian<M: Matrix>(tol: f64) {
         for k in [1, 2] {
             let init = |p: &[M::T]| AdTestInit::<M> {
                 p: [p[0], p[1], p[2]],
                 ctx: M::C::default(),
             };
-            check_constant_op_hessian::<M, _>(init, &P, k, 1e-7);
+            check_constant_op_hessian::<M, _>(init, &P, k, tol);
         }
     }
 
     #[test]
     fn rhs_hessian_matches_finite_differences() {
-        check_rhs_hessian::<NalgebraMat<f64>>();
-        check_rhs_hessian::<FaerMat<f64>>();
-        check_rhs_hessian::<FaerSparseMat<f64>>();
+        check_rhs_hessian::<NalgebraMat<f64>>(1e-7);
+        check_rhs_hessian::<FaerMat<f64>>(1e-7);
+        check_rhs_hessian::<FaerSparseMat<f64>>(1e-7);
+        check_rhs_hessian::<NalgebraMat<f32>>(1e-3);
     }
 
     #[test]
     fn init_hessian_matches_finite_differences() {
-        check_init_hessian::<NalgebraMat<f64>>();
-        check_init_hessian::<FaerMat<f64>>();
-        check_init_hessian::<FaerSparseMat<f64>>();
+        check_init_hessian::<NalgebraMat<f64>>(1e-7);
+        check_init_hessian::<FaerMat<f64>>(1e-7);
+        check_init_hessian::<FaerSparseMat<f64>>(1e-7);
+        check_init_hessian::<NalgebraMat<f32>>(1e-3);
     }
 }
