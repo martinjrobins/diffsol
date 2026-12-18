@@ -221,6 +221,97 @@ pub trait NonLinearOpJacobian: NonLinearOp {
     }
 }
 
+/// Second derivatives of the operator `F(x, p, t)`, in forward-over-forward mode.
+///
+/// Use this trait for second-order forward sensitivities. All derivatives are partial
+/// derivatives at a fixed time `t`.
+///
+/// The directions `u1`, `v1`, `u2`, `v2` and the result `y` can hold several directions for each
+/// lane of `x`. See the [lane rule for directions](crate#lanes-of-directions).
+pub trait NonLinearOpHessian: NonLinearOpJacobian + NonLinearOpSens {
+    /// Compute the second derivative of `F` along the two directions `(u1, v1)` and `(u2, v2)` in
+    /// `(x, p)` space, and store it in `y`:
+    ///
+    /// `y = F_xx[u1, u2] + F_xp[u1, v2] + F_xp[u2, v1] + F_pp[v1, v2]`
+    ///
+    /// The state directions `u1` and `u2` have size [Op::nstates], the parameter directions `v1`
+    /// and `v2` have size [Op::nparams], and `y` has size [Op::nout].
+    #[allow(clippy::too_many_arguments)]
+    fn hess_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        u1: &Self::V,
+        v1: &Self::V,
+        u2: &Self::V,
+        v2: &Self::V,
+        y: &mut Self::V,
+    );
+
+    /// Compute the second derivative of `F` along `(u1, v1)` and `(u2, v2)`, and return it. The
+    /// result has the lanes of `u1`. Use [Self::hess_mul_inplace] for a non-allocating version.
+    fn hess_mul(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        u1: &Self::V,
+        v1: &Self::V,
+        u2: &Self::V,
+        v2: &Self::V,
+    ) -> Self::V {
+        let mut y = Self::V::zeros(self.nout(), u1.context().clone());
+        self.hess_mul_inplace(x, t, u1, v1, u2, v2, &mut y);
+        y
+    }
+}
+
+/// The state part of the second derivatives of the operator `F(x, p, t)`, in
+/// forward-over-reverse mode.
+///
+/// This is the derivative of the adjoint product `-F_x^T λ` along a direction `(u, v)` in
+/// `(x, p)` space. Use it for second-order adjoints. The sign is the same as for
+/// [NonLinearOpAdjoint::jac_transpose_mul_inplace].
+/// The adjoint `lambda`, the directions `u` and `v`, and the result `y` can hold several
+/// directions for each lane of `x`. See the [lane rule for directions](crate#lanes-of-directions).
+pub trait NonLinearOpHessianAdjoint: NonLinearOpAdjoint {
+    /// Compute `y = -(F_xx[u] + F_xp[v])^T λ` and store it in `y`.
+    ///
+    /// `lambda` has size [Op::nout], `u` and `y` have size [Op::nstates], and `v` has size
+    /// [Op::nparams].
+    fn hess_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        u: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    );
+}
+
+/// The parameter part of the second derivatives of the operator `F(x, p, t)`, in
+/// forward-over-reverse mode.
+///
+/// This is the derivative of the adjoint product `-F_p^T λ` along a direction `(u, v)` in
+/// `(x, p)` space. Use it for second-order adjoints. The sign is the same as for
+/// [NonLinearOpSensAdjoint::sens_transpose_mul_inplace]. The lanes are the same as for
+/// [NonLinearOpHessianAdjoint]; see the [lane rule for directions](crate#lanes-of-directions).
+pub trait NonLinearOpSensHessianAdjoint: NonLinearOpSensAdjoint {
+    /// Compute `y = -(F_px[u] + F_pp[v])^T λ` and store it in `y`.
+    ///
+    /// `lambda` has size [Op::nout], `u` has size [Op::nstates], and `v` and `y` have size
+    /// [Op::nparams].
+    fn sens_hess_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        u: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{

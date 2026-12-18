@@ -2,7 +2,8 @@
 
 use crate::{
     LinearOp, LinearOpSens, LinearOpTranspose, Matrix, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, Op, Vector,
+    NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens,
+    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, Op, Vector,
 };
 use num_traits::{One, Zero};
 
@@ -155,6 +156,58 @@ impl<M: Matrix> LinearOpTranspose for UnitCallable<M> {
         y.axpy(Self::T::one(), x, beta);
     }
 }
+
+/// The identity is linear and does not depend on the parameters, so all of its second derivatives
+/// are zero.
+macro_rules! impl_unit_hessian {
+    ($ty:ty) => {
+        impl<M: Matrix> NonLinearOpHessian for $ty {
+            fn hess_mul_inplace(
+                &self,
+                _x: &Self::V,
+                _t: Self::T,
+                _u1: &Self::V,
+                _v1: &Self::V,
+                _u2: &Self::V,
+                _v2: &Self::V,
+                y: &mut Self::V,
+            ) {
+                y.fill(Self::T::zero());
+            }
+        }
+
+        impl<M: Matrix> NonLinearOpHessianAdjoint for $ty {
+            fn hess_transpose_mul_inplace(
+                &self,
+                _x: &Self::V,
+                _t: Self::T,
+                _lambda: &Self::V,
+                _u: &Self::V,
+                _v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                y.fill(Self::T::zero());
+            }
+        }
+
+        impl<M: Matrix> NonLinearOpSensHessianAdjoint for $ty {
+            fn sens_hess_transpose_mul_inplace(
+                &self,
+                _x: &Self::V,
+                _t: Self::T,
+                _lambda: &Self::V,
+                _u: &Self::V,
+                _v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                y.fill(Self::T::zero());
+            }
+        }
+    };
+}
+
+impl_unit_hessian!(UnitCallable<M>);
+impl_unit_hessian!(ParameterisedOp<'_, UnitCallable<M>>);
 
 #[cfg(test)]
 mod tests {

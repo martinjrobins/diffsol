@@ -1,8 +1,9 @@
 use crate::{
     op::{constant_op::ConstantOpSensAdjoint, linear_op::LinearOpTranspose, ParameterisedOp},
-    ConstantOp, ConstantOpSens, LinearOp, Matrix, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, Op, Scalar, StochOp,
-    UnitCallable, Vector, VectorViewMut,
+    ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensHessianAdjoint, LinearOp, Matrix,
+    NonLinearOp, NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint,
+    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
+    Op, Scalar, StochOp, UnitCallable, Vector, VectorViewMut,
 };
 use num_traits::{One, Signed, Zero};
 use serde::Serialize;
@@ -495,6 +496,61 @@ impl<T> OdeEquationsImplicitAdjoint for T where
                    + NonLinearOpSensAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         Mass: LinearOpTranspose<M = T::M, V = T::V, T = T::T, C = T::C>,
     >
+{
+}
+
+/// Equations that give second derivatives in forward-over-forward mode, for second-order
+/// forward sensitivities.
+///
+/// The right-hand side and the output function give [NonLinearOpHessian], and the initial
+/// condition gives [ConstantOpHessian]. The mass matrix must not depend on the parameters.
+/// The root and reset functions get no second-order bounds.
+pub trait OdeEquationsImplicitHessian:
+    OdeEquationsImplicitSens<
+    Rhs: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+    Out: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+    Init: ConstantOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+>
+{
+}
+
+impl<T> OdeEquationsImplicitHessian for T where
+    T: OdeEquationsImplicitSens<
+        Rhs: NonLinearOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
+        Out: NonLinearOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
+        Init: ConstantOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
+    >
+{
+}
+
+/// Equations that give second derivatives in forward-over-reverse mode, for second-order
+/// adjoints and Hessian-vector products.
+///
+/// The right-hand side and the output function give [NonLinearOpHessianAdjoint] and
+/// [NonLinearOpSensHessianAdjoint], and the initial condition gives
+/// [ConstantOpSensHessianAdjoint]. The forward sensitivities are also necessary, because the
+/// second-order adjoint uses the sensitivities of the forward solution. The mass matrix must not
+/// depend on the parameters. The root and reset functions get no second-order bounds.
+pub trait OdeEquationsImplicitSecondOrderAdjoint: OdeEquationsImplicitSens
+    + OdeEquationsImplicitAdjoint<
+        Rhs: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
+                 + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+        Out: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
+                 + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+        Init: ConstantOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+    >
+{
+}
+
+impl<T> OdeEquationsImplicitSecondOrderAdjoint for T where
+    T: OdeEquationsImplicitSens
+        + OdeEquationsImplicitAdjoint<
+            Rhs: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
+                     + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+            Out: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
+                     + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+            Init: ConstantOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+        >
 {
 }
 
