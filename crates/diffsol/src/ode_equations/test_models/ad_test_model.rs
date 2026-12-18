@@ -1,6 +1,7 @@
 //! A small nonlinear model implementing every derivative operator, for testing derivatives of
 //! solver steps against each other: Jacobian and transposed Jacobian products, parameter
-//! sensitivities and their transposes, for the right-hand side and the initial condition.
+//! sensitivities and their transposes, and the second derivatives (in forward-over-forward and
+//! forward-over-reverse mode), for the right-hand side and the initial condition.
 //!
 //! With parameters `p = (p0, p1, p2)`:
 //! ```text
@@ -20,9 +21,11 @@ use num_traits::{FromPrimitive, One, Zero};
 
 use crate::{
     op::{unit::UnitCallable, ParameterisedOp},
-    ConstantOp, ConstantOpSens, ConstantOpSensAdjoint, LinearOp, LinearOpTranspose, Matrix,
-    MatrixSparsity, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-    NonLinearOpSensAdjoint, OdeEquations, OdeEquationsRef, OdeSolverProblem, Op, Vector,
+    ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensAdjoint,
+    ConstantOpSensHessianAdjoint, LinearOp, LinearOpTranspose, Matrix, MatrixSparsity, NonLinearOp,
+    NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpJacobian,
+    NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsRef, OdeSolverProblem, Op, Vector,
 };
 
 const N: usize = 3;
@@ -158,6 +161,76 @@ impl<M: Matrix> NonLinearOpSensAdjoint for AdTestRhs<M> {
     }
 }
 
+/// `y = F_xx[u1, u2] + F_xp[u1, v2] + F_xp[u2, v1]` (`F_pp = 0`, since `F` is linear in `p`)
+impl<M: Matrix> NonLinearOpHessian for AdTestRhs<M> {
+    fn hess_mul_inplace(
+        &self,
+        x: &M::V,
+        _t: M::T,
+        u1: &M::V,
+        v1: &M::V,
+        u2: &M::V,
+        v2: &M::V,
+        y: &mut M::V,
+    ) {
+        let (p, dae) = (self.p, self.dae);
+        y.for_each_batch([x, u1, v1, u2, v2], move |y, [x, a, va, b, vb], _| {
+            let two = M::T::one() + M::T::one();
+            // F_xp[u, v] for the p1 x1 x2 and p0 x0 terms of the first two rows
+            let c = |u: &[M::T], v: &[M::T]| -v[0] * u[0] + v[1] * (x[2] * u[1] + x[1] * u[2]);
+            let q = a[1] * b[2] + a[2] * b[1];
+            let cross = c(a, vb) + c(b, va);
+            y[0] = p[1] * q + cross;
+            y[1] = -p[1] * q - two * a[1] * b[1] - cross;
+            y[2] = if dae { M::T::zero() } else { two * a[1] * b[1] };
+        });
+    }
+}
+
+/// `y = -(F_xx[u] + F_xp[v])^T λ`
+impl<M: Matrix> NonLinearOpHessianAdjoint for AdTestRhs<M> {
+    fn hess_transpose_mul_inplace(
+        &self,
+        x: &M::V,
+        _t: M::T,
+        lambda: &M::V,
+        u: &M::V,
+        v: &M::V,
+        y: &mut M::V,
+    ) {
+        let (p, dae) = (self.p, self.dae);
+        y.for_each_batch([x, lambda, u, v], move |y, [x, l, u, v], _| {
+            let two = M::T::one() + M::T::one();
+            let d = l[0] - l[1];
+            // the last row has the second derivative 2 in (x1, x1) for the ODE only
+            let l2 = if dae { M::T::zero() } else { two * l[2] * u[1] };
+            y[0] = d * v[0];
+            y[1] = -(p[1] * u[2] * d - two * l[1] * u[1] + l2 + d * x[2] * v[1]);
+            y[2] = -(p[1] * u[1] * d + d * x[1] * v[1]);
+        });
+    }
+}
+
+/// `y = -(F_px[u] + F_pp[v])^T λ` (`F_pp = 0`)
+impl<M: Matrix> NonLinearOpSensHessianAdjoint for AdTestRhs<M> {
+    fn sens_hess_transpose_mul_inplace(
+        &self,
+        x: &M::V,
+        _t: M::T,
+        lambda: &M::V,
+        u: &M::V,
+        _v: &M::V,
+        y: &mut M::V,
+    ) {
+        y.for_each_batch([x, lambda, u], move |y, [x, l, u], _| {
+            let d = l[0] - l[1];
+            y[0] = d * u[0];
+            y[1] = -d * (x[2] * u[1] + x[1] * u[2]);
+            y[2] = M::T::zero();
+        });
+    }
+}
+
 impl<M: Matrix> ConstantOp for AdTestInit<M> {
     fn call_inplace(&self, _t: M::T, y: &mut M::V) {
         let p2 = self.p[2];
@@ -189,6 +262,20 @@ impl<M: Matrix> ConstantOpSensAdjoint for AdTestInit<M> {
             y[1] = M::T::zero();
             y[2] = -v[0];
         });
+    }
+}
+
+/// `y = y0_pp[v1, v2] = 0`, since the initial condition is linear in `p`
+impl<M: Matrix> ConstantOpHessian for AdTestInit<M> {
+    fn hess_mul_inplace(&self, _t: M::T, _v1: &M::V, _v2: &M::V, y: &mut M::V) {
+        y.fill(M::T::zero());
+    }
+}
+
+/// `y = -(y0_pp[v])^T λ = 0`
+impl<M: Matrix> ConstantOpSensHessianAdjoint for AdTestInit<M> {
+    fn sens_hess_transpose_mul_inplace(&self, _t: M::T, _lambda: &M::V, _v: &M::V, y: &mut M::V) {
+        y.fill(M::T::zero());
     }
 }
 
@@ -315,4 +402,55 @@ pub fn ad_test_problem<M: Matrix>(
         Default::default(),
     )
     .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ode_equations::test_models::hessian_check::{
+            check_constant_op_hessian, check_nonlinear_op_hessian,
+        },
+        FaerMat, FaerSparseMat, NalgebraMat,
+    };
+
+    const X: [f64; 3] = [0.9, 0.4, 0.3];
+    const P: [f64; 3] = [0.04, 3e2, 1.1];
+
+    fn check_rhs_hessian<M: Matrix>() {
+        for dae in [false, true] {
+            for k in [1, 2] {
+                let rhs = |p: &[M::T]| AdTestRhs::<M> {
+                    p: [p[0], p[1], p[2]],
+                    dae,
+                    ctx: M::C::default(),
+                };
+                check_nonlinear_op_hessian::<M, _>(rhs, &X, &P, k, 1e-7);
+            }
+        }
+    }
+
+    fn check_init_hessian<M: Matrix>() {
+        for k in [1, 2] {
+            let init = |p: &[M::T]| AdTestInit::<M> {
+                p: [p[0], p[1], p[2]],
+                ctx: M::C::default(),
+            };
+            check_constant_op_hessian::<M, _>(init, &P, k, 1e-7);
+        }
+    }
+
+    #[test]
+    fn rhs_hessian_matches_finite_differences() {
+        check_rhs_hessian::<NalgebraMat<f64>>();
+        check_rhs_hessian::<FaerMat<f64>>();
+        check_rhs_hessian::<FaerSparseMat<f64>>();
+    }
+
+    #[test]
+    fn init_hessian_matches_finite_differences() {
+        check_init_hessian::<NalgebraMat<f64>>();
+        check_init_hessian::<FaerMat<f64>>();
+        check_init_hessian::<FaerSparseMat<f64>>();
+    }
 }

@@ -1,7 +1,8 @@
 use crate::{
-    ConstantOp, ConstantOpSens, ConstantOpSensAdjoint, Context, LinearOp, LinearOpTranspose,
-    Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSens, NonLinearOpSensAdjoint, Scalar,
-    Vector,
+    ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensAdjoint,
+    ConstantOpSensHessianAdjoint, Context, LinearOp, LinearOpTranspose, Matrix, NonLinearOp,
+    NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpSens,
+    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, Scalar, Vector,
 };
 
 use nonlinear_op::NonLinearOpJacobian;
@@ -251,6 +252,49 @@ impl<C: NonLinearOpSensAdjoint> NonLinearOpSensAdjoint for &C {
     }
 }
 
+impl<C: NonLinearOpHessian> NonLinearOpHessian for &C {
+    fn hess_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        u1: &Self::V,
+        v1: &Self::V,
+        u2: &Self::V,
+        v2: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::hess_mul_inplace(*self, x, t, u1, v1, u2, v2, y)
+    }
+}
+
+impl<C: NonLinearOpHessianAdjoint> NonLinearOpHessianAdjoint for &C {
+    fn hess_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        u: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::hess_transpose_mul_inplace(*self, x, t, lambda, u, v, y)
+    }
+}
+
+impl<C: NonLinearOpSensHessianAdjoint> NonLinearOpSensHessianAdjoint for &C {
+    fn sens_hess_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        u: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::sens_hess_transpose_mul_inplace(*self, x, t, lambda, u, v, y)
+    }
+}
+
 impl<C: LinearOp> LinearOp for &C {
     fn gemv_inplace(&self, x: &Self::V, t: Self::T, beta: Self::T, y: &mut Self::V) {
         C::gemv_inplace(*self, x, t, beta, y)
@@ -302,6 +346,24 @@ impl<C: ConstantOpSensAdjoint> ConstantOpSensAdjoint for &C {
     }
     fn sens_adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
         C::sens_adjoint_sparsity(*self)
+    }
+}
+
+impl<C: ConstantOpHessian> ConstantOpHessian for &C {
+    fn hess_mul_inplace(&self, t: Self::T, v1: &Self::V, v2: &Self::V, y: &mut Self::V) {
+        C::hess_mul_inplace(*self, t, v1, v2, y)
+    }
+}
+
+impl<C: ConstantOpSensHessianAdjoint> ConstantOpSensHessianAdjoint for &C {
+    fn sens_hess_transpose_mul_inplace(
+        &self,
+        t: Self::T,
+        lambda: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::sens_hess_transpose_mul_inplace(*self, t, lambda, v, y)
     }
 }
 

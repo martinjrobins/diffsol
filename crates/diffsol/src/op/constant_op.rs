@@ -90,6 +90,38 @@ pub trait ConstantOpSensAdjoint: ConstantOp {
     }
 }
 
+/// Second derivatives of the constant operator `F(p, t)` with respect to the parameters, in
+/// forward-over-forward mode.
+///
+/// The parameter directions `v1`, `v2` and the result `y` can hold several directions. See the
+/// [lane rule for directions](crate#lanes-of-directions).
+pub trait ConstantOpHessian: ConstantOpSens {
+    /// Compute `y = F_pp[v1, v2]` and store it in `y`.
+    ///
+    /// `v1` and `v2` have size [Op::nparams], and `y` has size [Op::nout].
+    fn hess_mul_inplace(&self, t: Self::T, v1: &Self::V, v2: &Self::V, y: &mut Self::V);
+}
+
+/// Second derivatives of the constant operator `F(p, t)` with respect to the parameters, in
+/// forward-over-reverse mode.
+///
+/// This is the derivative of the adjoint product `-F_p^T λ` along a parameter direction `v`. The
+/// sign is the same as for [ConstantOpSensAdjoint::sens_transpose_mul_inplace]. The adjoint
+/// `lambda`, the direction `v` and the result `y` can hold several directions. See the
+/// [lane rule for directions](crate#lanes-of-directions).
+pub trait ConstantOpSensHessianAdjoint: ConstantOpSensAdjoint {
+    /// Compute `y = -(F_pp[v])^T λ` and store it in `y`.
+    ///
+    /// `lambda` has size [Op::nout], and `v` and `y` have size [Op::nparams].
+    fn sens_hess_transpose_mul_inplace(
+        &self,
+        t: Self::T,
+        lambda: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{

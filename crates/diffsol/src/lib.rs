@@ -275,6 +275,16 @@
 //! [`Vector::reduce_elem`] to reduce elements within each lane and [`Vector::reduce_batch`] to
 //! reduce across lanes.
 //!
+//! ### Lanes of directions
+//!
+//! Some operator methods take directions, for example a parameter seed of
+//! [NonLinearOpSens::sens_mul_inplace] or the directions of the second-order traits such as
+//! [NonLinearOpHessian]. A direction argument can hold `K` directions for each lane of the
+//! state: if the state `x` has `B` lanes, the directions and the result have `B * K` lanes, and
+//! lane `b * K + k` is direction `k` of batch `b`. Each lane of `x` is used for all `K` directions
+//! of its batch. This is the grouped broadcasting of [Context::assert_broadcastable_into], and the
+//! same layout as the channels of [AugmentedOdeEquations].
+//!
 
 #[cfg(feature = "diffsl")]
 pub use diffsl::execution::module::{
@@ -336,6 +346,8 @@ pub mod nonlinear_solver;
 /// - [OdeEquationsImplicit] for implicit ODEs with mass matrices
 /// - [OdeEquationsImplicitSens] for forward sensitivity equations
 /// - [OdeEquationsAdjoint] for adjoint sensitivity equations
+/// - [OdeEquationsImplicitHessian] and [OdeEquationsImplicitSecondOrderAdjoint] for equations
+///   with second derivatives
 ///
 /// It also provides implementations:
 /// - [DiffSl] for equations specified in the DiffSL domain-specific language
@@ -435,8 +447,9 @@ pub use ode_equations::{
     adjoint_equations::AdjointInit, adjoint_equations::AdjointRhs, sens_equations::SensEquations,
     sens_equations::SensInit, sens_equations::SensRhs, AugmentedOdeEquations,
     AugmentedOdeEquationsImplicit, NoAug, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeEquationsRef, OdeEquationsStoch,
-    OdeSolverEquations,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeEquationsRef,
+    OdeEquationsStoch, OdeSolverEquations,
 };
 use ode_solver::jacobian_update::JacobianUpdate;
 pub use ode_solver::sde::SdeSolverMethod;
@@ -468,10 +481,14 @@ pub use ode_solver::{
     tableau::Tableau,
     tableau::{TableauMat, TableauVec},
 };
-pub use op::constant_op::{ConstantOp, ConstantOpSens, ConstantOpSensAdjoint};
+pub use op::constant_op::{
+    ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensAdjoint,
+    ConstantOpSensHessianAdjoint,
+};
 pub use op::linear_op::{LinearOp, LinearOpSens, LinearOpTranspose};
 pub use op::nonlinear_op::{
-    NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint,
+    NonLinearOp, NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint,
+    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
 };
 pub use op::stoch::{StochOp, StochOpKind};
 pub use op::{
