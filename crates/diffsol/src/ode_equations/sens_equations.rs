@@ -279,6 +279,48 @@ where
     }
 }
 
+/// Check that the seed of `problem` has one element per parameter and a whole, non-zero number
+/// of directions per problem batch, and that the lanes of [`OdeSolverProblem::sens_atol`] agree
+/// with the number of directions.
+pub(crate) fn check_sens_seed_and_atol<Eqn>(
+    problem: &OdeSolverProblem<Eqn>,
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquations,
+{
+    let eqn = &problem.eqn;
+    let nbatch = eqn.context().nbatch();
+    let seed = problem.sens_seed.as_ref();
+    if let Some(seed) = seed {
+        let nparams = eqn.rhs().nparams();
+        let nlanes = seed.context().nbatch();
+        if seed.len() != nparams || nlanes == 0 || !nlanes.is_multiple_of(nbatch) {
+            return Err(ode_solver_error!(
+                    Other,
+                    format!(
+                        "Invalid sens_seed. Expected length {nparams} and a non-zero multiple of {nbatch} lanes, got length {} and {nlanes} lanes.",
+                        seed.len()
+                    )
+                ));
+        }
+    }
+    let nlanes = nbatch * problem.nsens_directions();
+    if let Some(atol) = problem.sens_atol.as_ref() {
+        // other lane counts can broadcast, but would give a direction the wrong tolerance; one
+        // lane is the same tolerance for every batch and direction
+        let atol_nlanes = atol.context().nbatch();
+        if ![1, nbatch, nlanes].contains(&atol_nlanes) {
+            return Err(ode_solver_error!(
+                Other,
+                format!(
+                    "Invalid sens_atol. Expected 1, {nbatch} or {nlanes} lanes, got {atol_nlanes}."
+                )
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Sensitivity & adjoint equations for ODEs (we assume M_p = 0):
 ///
 /// Sensitivity equations are linear:
@@ -353,36 +395,10 @@ where
     /// number of directions per problem batch, or if the lanes of
     /// [`OdeSolverProblem::sens_atol`] do not agree with the number of directions.
     pub(crate) fn new(problem: &'a OdeSolverProblem<Eqn>) -> Result<Self, DiffsolError> {
+        check_sens_seed_and_atol(problem)?;
         let eqn = &problem.eqn;
-        let nbatch = eqn.context().nbatch();
         let seed = problem.sens_seed.as_ref();
-        if let Some(seed) = seed {
-            let nparams = eqn.rhs().nparams();
-            let nlanes = seed.context().nbatch();
-            if seed.len() != nparams || nlanes == 0 || !nlanes.is_multiple_of(nbatch) {
-                return Err(ode_solver_error!(
-                    Other,
-                    format!(
-                        "Invalid sens_seed. Expected length {nparams} and a non-zero multiple of {nbatch} lanes, got length {} and {nlanes} lanes.",
-                        seed.len()
-                    )
-                ));
-            }
-        }
-        let nlanes = nbatch * problem.nsens_directions();
-        if let Some(atol) = problem.sens_atol.as_ref() {
-            // other lane counts can broadcast, but would give a direction the wrong tolerance; one
-            // lane is the same tolerance for every batch and direction
-            let atol_nlanes = atol.context().nbatch();
-            if ![1, nbatch, nlanes].contains(&atol_nlanes) {
-                return Err(ode_solver_error!(
-                    Other,
-                    format!(
-                        "Invalid sens_atol. Expected 1, {nbatch} or {nlanes} lanes, got {atol_nlanes}."
-                    )
-                ));
-            }
-        }
+        let nlanes = eqn.context().nbatch() * problem.nsens_directions();
         let aug_ctx = eqn.context().clone_with_nbatch(nlanes)?;
         let rtol = problem.sens_rtol;
         // already laid out one lane per (batch, channel) by the builder, so it matches the
@@ -535,6 +551,8 @@ mod tests {
             dg: Vcpu::zeros(0, ctx),
             sg: Vcpu::zeros(0, ctx),
             dsg: Vcpu::zeros(0, ctx),
+            s2: Vcpu::zeros(0, ctx),
+            ds2: Vcpu::zeros(0, ctx),
             s: Vcpu::zeros(0, ctx),
             ds: Vcpu::zeros(0, ctx),
             h: 0.0,

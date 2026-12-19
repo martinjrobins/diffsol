@@ -201,6 +201,24 @@ INDEXED_COPY(vec_scatter, j, indices[j])
 // dest[b, indices[j]] = src[.., indices[j]]
 INDEXED_COPY(vec_copy_from_indices, indices[j], indices[j])
 
+// dest[b, j] = src[lanes[b], j]: a gather over whole lanes. One thread per `(b, j)` over
+// `n = nstates * nbatch` items.
+template <typename T>
+__device__ __forceinline__ void vec_gather_batches_impl(T* dest, const T* __restrict__ src,
+                                                        const int* __restrict__ lanes, u32 n,
+                                                        u32 nstates, u32 dest_stride,
+                                                        u32 src_stride) {
+    u32 i = flat_index();
+    if (i >= n) return;
+    u32 b, j;
+    split(i, nstates, &b, &j);
+    dest[(usize)b * dest_stride + j] = src[(usize)lanes[b] * src_stride + j];
+}
+INSTANTIATE(vec_gather_batches,
+            (T * dest, const T* __restrict__ src, const int* __restrict__ lanes, u32 n,
+             u32 nstates, u32 dest_stride, u32 src_stride),
+            (dest, src, lanes, n, nstates, dest_stride, src_stride))
+
 // dest[b, indices[j]] = value
 template <typename T>
 __device__ __forceinline__ void vec_assign_at_indices_impl(T* dest,

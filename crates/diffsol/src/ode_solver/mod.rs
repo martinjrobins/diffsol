@@ -14,6 +14,7 @@ pub mod runge_kutta;
 pub mod sde;
 pub mod sdirk;
 pub mod sdirk_state;
+pub mod second_order_sensitivities;
 pub mod sensitivities;
 pub mod solution;
 pub mod state;

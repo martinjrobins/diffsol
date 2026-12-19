@@ -8,6 +8,7 @@ pub mod heat1d;
 pub mod heat2d;
 #[cfg(test)]
 pub(crate) mod hessian_check;
+pub mod hessian_models;
 pub mod logistic;
 #[cfg(feature = "cuda")]
 pub mod logistic_cuda;

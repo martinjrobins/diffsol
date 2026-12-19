@@ -641,6 +641,34 @@ pub mod kernels {
         }
     }
 
+    /// `dest[b, j] = src[lanes[b], j]`: a gather over whole lanes, one thread per `(b, j)`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn vec_gather_batches<T: ScalarCuda>(
+        mut dest: DisjointSlice<T>,
+        src: &[T],
+        lanes: &[i32],
+        n: u32,
+        nstates: u32,
+        dest_stride: u32,
+        src_stride: u32,
+    ) {
+        let i = thread::index_1d().get();
+        if i >= n as usize {
+            return;
+        }
+        let (b, j) = split(i, nstates);
+        let value = src[lanes[b] as usize * src_stride as usize + j];
+        let di = b * dest_stride as usize + j;
+        if di < dest.len() {
+            // SAFETY: `di < dest.len()`, checked above.
+            // Distinct threads hold distinct `(b, j)` and `j < nstates <= dest_stride`, so `di`
+            // is distinct.
+            unsafe { *elem_mut(&mut dest, di) = value };
+        }
+    }
+
     /// `dest[b, indices[j]] = src[.., j]`
     #[kernel]
     #[launch_bounds(256)]

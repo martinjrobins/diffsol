@@ -352,6 +352,7 @@ pub mod nonlinear_solver;
 /// It also provides implementations:
 /// - [DiffSl] for equations specified in the DiffSL domain-specific language
 /// - [SensEquations] and [AdjointEquations] for sensitivity computations
+/// - [Sens2Equations] for second-order forward sensitivity computations
 ///
 /// All the test equations used in diffsol's test suite are also provided here.
 pub mod ode_equations;
@@ -444,12 +445,13 @@ pub use nonlinear_solver::{
 };
 pub use ode_equations::{
     adjoint_equations::AdjointContext, adjoint_equations::AdjointEquations,
-    adjoint_equations::AdjointInit, adjoint_equations::AdjointRhs, sens_equations::SensEquations,
+    adjoint_equations::AdjointInit, adjoint_equations::AdjointRhs, sens2_equations::Sens2Equations,
+    sens2_equations::Sens2Init, sens2_equations::Sens2Rhs, sens_equations::SensEquations,
     sens_equations::SensInit, sens_equations::SensRhs, AugmentedOdeEquations,
-    AugmentedOdeEquationsImplicit, NoAug, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeEquationsRef,
-    OdeEquationsStoch, OdeSolverEquations,
+    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, NoAug, OdeEquations,
+    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
+    OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
+    OdeEquationsRef, OdeEquationsStoch, OdeSolverEquations,
 };
 use ode_solver::jacobian_update::JacobianUpdate;
 pub use ode_solver::sde::SdeSolverMethod;
@@ -474,6 +476,7 @@ pub use ode_solver::{
     problem::{InitialConditionSolverOptions, OdeSolverOptions, OdeSolverProblem},
     sdirk::Sdirk,
     sdirk_state::RkState,
+    second_order_sensitivities::SecondOrderSensitivitiesOdeSolverMethod,
     sensitivities::SensitivitiesOdeSolverMethod,
     solution::Solution,
     state::OdeSolverState,

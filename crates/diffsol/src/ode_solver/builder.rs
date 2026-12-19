@@ -1,6 +1,7 @@
 use crate::{
     error::DiffsolError,
     matrix::dense_nalgebra_serial::NalgebraMat,
+    ode_equations::sens2_equations::check_sens_pairs,
     ode_solver_error,
     op::{linear_closure_with_adjoint::LinearClosureWithAdjoint, BuilderOp},
     scale, Closure, ClosureNoJac, ClosureWithAdjoint, ClosureWithSens, ConstantClosure,
@@ -38,6 +39,7 @@ pub struct OdeBuilder<
     sens_rtol: Option<M::T>,
     /// the seed values and the number of directions
     sens_seed: Option<(Vec<M::T>, usize)>,
+    sens_pairs: Option<Vec<(usize, usize)>>,
     out_rtol: Option<M::T>,
     out_atol: Option<Vec<M::T>>,
     param_rtol: Option<M::T>,
@@ -141,6 +143,7 @@ where
             param_scales: None,
             sens_rtol: None,
             sens_seed: None,
+            sens_pairs: None,
             ctx: M::C::default(),
             ic_options: Default::default(),
             ode_options: Default::default(),
@@ -179,6 +182,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -233,6 +237,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -291,6 +296,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -356,6 +362,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -423,6 +430,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -472,6 +480,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -515,6 +524,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -567,6 +577,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -620,6 +631,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -666,6 +678,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -716,6 +729,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -772,6 +786,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -823,6 +838,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -874,6 +890,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -934,6 +951,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -998,6 +1016,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1047,6 +1066,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1097,6 +1117,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1153,6 +1174,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1210,6 +1232,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1271,6 +1294,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1322,6 +1346,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1379,6 +1404,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1441,6 +1467,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1507,6 +1534,7 @@ where
             param_scales: self.param_scales,
             sens_rtol: self.sens_rtol,
             sens_seed: self.sens_seed,
+            sens_pairs: self.sens_pairs,
             out_rtol: self.out_rtol,
             out_atol: self.out_atol,
             param_rtol: self.param_rtol,
@@ -1578,6 +1606,17 @@ where
                 .collect(),
             ndirections,
         ));
+        self
+    }
+
+    /// Set the pairs `(k, l)` of sensitivity directions for which to calculate the second-order
+    /// forward sensitivities `d²y/dp² [v_k, v_l]` (see [`crate::Sens2Equations`]).
+    ///
+    /// The indices are into the directions of the [`sens_seed`](Self::sens_seed), or into the
+    /// parameters if there is no seed. If you do not set the pairs, every pair with `k <= l` is
+    /// used.
+    pub fn sens_pairs(mut self, pairs: Vec<(usize, usize)>) -> Self {
+        self.sens_pairs = Some(pairs);
         self
     }
 
@@ -2163,7 +2202,12 @@ where
             ic_options,
             ode_options,
         )?;
+        if let Some(pairs) = &self.sens_pairs {
+            check_sens_pairs(pairs, ndirections)
+                .map_err(|msg| ode_solver_error!(BuilderError, msg))?;
+        }
         problem.sens_seed = sens_seed;
+        problem.sens_pairs = self.sens_pairs;
         problem.adjoint_rtol = self.adjoint_rtol;
         problem.adjoint_atol = adjoint_atol;
         Ok(problem)

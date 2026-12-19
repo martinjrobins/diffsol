@@ -12,10 +12,10 @@ use crate::RkState;
 use crate::Tableau;
 use crate::{
     nonlinear_solver::NonLinearSolver, op::sdirk::SdirkCallable, AugmentedOdeEquations,
-    AugmentedOdeEquationsImplicit, Convergence, DefaultDenseMatrix, DenseMatrix, JacobianUpdate,
-    Matrix, NoLineSearch, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, SensEquations,
-    StateRef, StateRefMut, Vector,
+    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, Convergence, DefaultDenseMatrix,
+    DenseMatrix, JacobianUpdate, Matrix, NoLineSearch, OdeEquationsImplicit,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem,
+    OdeSolverState, Op, SensEquations, StateRef, StateRefMut, Vector,
 };
 use log::debug;
 use log::trace;
@@ -29,11 +29,12 @@ use super::sensitivities::SensitivitiesOdeSolverMethod;
 use super::step_ad::StepVjp;
 use super::OdeSolverStatistics;
 
-impl<'a, M, Eqn, LS, AugEqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
-    for Sdirk<'a, Eqn, LS, M, AugEqn>
+impl<'a, M, Eqn, LS, AugEqn, Aug2Eqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
+    for Sdirk<'a, Eqn, LS, M, AugEqn, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicit,
     AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     LS: LinearSolver<Eqn::M>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
@@ -101,35 +102,42 @@ pub struct Sdirk<
     LS,
     M = <<Eqn as Op>::V as DefaultDenseMatrix>::M,
     AugmentedEqn = NoAug<Eqn>,
+    Aug2Eqn = NoAug<Eqn>,
 > where
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     LS: LinearSolver<Eqn::M>,
     Eqn: OdeEquationsImplicit,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
 {
     rk: Rk<'a, Eqn, M>,
     nonlinear_solver: NewtonNonlinearSolver<Eqn::M, LS, NoLineSearch>,
     convergence: Convergence<'a, Eqn::V>,
     /// Convergence of the sensitivity solves alongside the main equations
     s_convergence: Convergence<'a, Eqn::V>,
+    /// Convergence of the solves of the second augmented equations
+    s2_convergence: Convergence<'a, Eqn::V>,
     vjp_convergence: Convergence<'a, Eqn::V>,
     /// Zero, the stage increment a [StepVjp::step_vjp] stage solve is linearised at: it sets the
     /// stage's known part to the whole stage value.
     vjp_zero: Eqn::V,
     op: Option<SdirkCallable<&'a Eqn>>,
     s_op: Option<SdirkCallable<AugmentedEqn>>,
+    /// The second augmented equations (see [AugmentedOdeEquations2]), solved after `s_op`
+    s2_op: Option<SdirkCallable<Aug2Eqn>>,
     jacobian_update: JacobianUpdate<Eqn::T>,
     config: SdirkConfig<Eqn::T>,
 }
 
-impl<M, Eqn, LS, AugmentedEqn> Clone for Sdirk<'_, Eqn, LS, M, AugmentedEqn>
+impl<M, Eqn, LS, AugmentedEqn, Aug2Eqn> Clone for Sdirk<'_, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
 where
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     LS: LinearSolver<Eqn::M>,
     Eqn: OdeEquationsImplicit,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
 {
     fn clone(&self) -> Self {
         let mut nonlinear_solver = NewtonNonlinearSolver::new(LS::default(), NoLineSearch);
@@ -146,14 +154,22 @@ where
         });
         let mut convergence = self.convergence.clone();
         convergence.reset_eta();
+        let s2_op = self
+            .s2_op
+            .as_ref()
+            .map(|op| op.clone_state(op.eqn().clone()));
         let mut s_convergence = self.s_convergence.clone();
         s_convergence.reset_eta();
+        let mut s2_convergence = self.s2_convergence.clone();
+        s2_convergence.reset_eta();
         let mut vjp_convergence = self.vjp_convergence.clone();
         vjp_convergence.reset_eta();
         Self {
             rk: self.rk.clone(),
             convergence,
             s_convergence,
+            s2_convergence,
+            s2_op,
             vjp_convergence,
             vjp_zero: self.vjp_zero.clone(),
             nonlinear_solver,
@@ -173,10 +189,6 @@ where
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
 {
-    fn gamma(&self) -> Eqn::T {
-        self.rk.tableau().a(1, 1)
-    }
-
     pub fn new(
         problem: &'a OdeSolverProblem<Eqn>,
         state: RkState<Eqn::V, M>,
@@ -194,6 +206,60 @@ where
         )?;
         ret.nonlinear_solver.set_problem(ret.op.as_ref().unwrap());
         Ok(ret)
+    }
+
+    pub fn new_augmented(
+        problem: &'a OdeSolverProblem<Eqn>,
+        state: RkState<Eqn::V, M>,
+        tableau: Tableau<Eqn::T>,
+        linear_solver: LS,
+        augmented_eqn: AugmentedEqn,
+    ) -> Result<Self, DiffsolError> {
+        Self::_new_augmented(problem, state, tableau, linear_solver, augmented_eqn, None)
+    }
+}
+
+impl<'a, M, Eqn, LS, AugmentedEqn, Aug2Eqn> Sdirk<'a, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
+where
+    LS: LinearSolver<Eqn::M>,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    Eqn: OdeEquationsImplicit,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
+{
+    fn gamma(&self) -> Eqn::T {
+        self.rk.tableau().a(1, 1)
+    }
+
+    /// The second augmented equations (see [AugmentedOdeEquations2]), if any.
+    pub fn augmented2_eqn(&self) -> Option<&Aug2Eqn> {
+        self.s2_op.as_ref().map(|op| op.eqn())
+    }
+
+    /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
+    /// augmented equations `aug2` (see [AugmentedOdeEquations2]), which the solver solves after
+    /// `augmented_eqn` at each stage.
+    ///
+    /// # Errors
+    /// Returns an error if `augmented_eqn` or `aug2` does not integrate the main equations, if
+    /// `aug2` has an output or error control, or if the state does not hold the state of `aug2`.
+    pub fn new_augmented2(
+        problem: &'a OdeSolverProblem<Eqn>,
+        state: RkState<Eqn::V, M>,
+        tableau: Tableau<Eqn::T>,
+        linear_solver: LS,
+        augmented_eqn: AugmentedEqn,
+        aug2: Aug2Eqn,
+    ) -> Result<Self, DiffsolError> {
+        Self::_new_augmented(
+            problem,
+            state,
+            tableau,
+            linear_solver,
+            augmented_eqn,
+            Some(aug2),
+        )
     }
 
     fn _new(
@@ -231,6 +297,7 @@ where
         derivative_convergence.set_tolerance(problem.ode_options.derivative_solve_tolerance);
         derivative_convergence.set_max_iter(problem.ode_options.derivative_solve_max_iter);
         let s_convergence = derivative_convergence.clone();
+        let s2_convergence = derivative_convergence.clone();
         // The first update of a transposed solve in StepVjp::step_vjp, w1 = P^-T b, can be
         // dominated by error components the preconditioner removes almost at once, so a rate
         // measured from it can be far faster than the one the rest of the error contracts at.
@@ -252,26 +319,32 @@ where
             rk,
             convergence,
             s_convergence,
+            s2_convergence,
             vjp_convergence,
             vjp_zero,
             nonlinear_solver,
             op,
             s_op: None,
+            s2_op: None,
             jacobian_update,
             config,
         })
     }
 
-    pub fn new_augmented(
+    fn _new_augmented(
         problem: &'a OdeSolverProblem<Eqn>,
         state: RkState<Eqn::V, M>,
         tableau: Tableau<Eqn::T>,
         linear_solver: LS,
         augmented_eqn: AugmentedEqn,
+        aug2: Option<Aug2Eqn>,
     ) -> Result<Self, DiffsolError> {
         Rk::<Eqn, M>::check_sdirk_rk(&tableau)?;
         let integrate_main_eqn = augmented_eqn.integrate_main_eqn();
-        let rk = Rk::new_augmented(problem, state, tableau, &augmented_eqn)?;
+        let mut rk = Rk::new_augmented(problem, state, tableau, &augmented_eqn)?;
+        if let Some(aug2) = aug2.as_ref() {
+            rk.set_augmented2(&augmented_eqn, aug2)?;
+        }
         let mut ret = Self::_new(
             rk,
             problem,
@@ -293,6 +366,12 @@ where
             ret.nonlinear_solver.set_problem(&callable);
             Some(callable)
         };
+        if let Some(aug2) = aug2 {
+            let aug2_ctx = aug2.aug_context().clone();
+            let callable = SdirkCallable::new_no_jacobian(aug2, ret.gamma(), aug2_ctx);
+            callable.set_h(ret.rk.state().h);
+            ret.s2_op = Some(callable);
+        }
         ret.jacobian_updates_at(ret.rk.state().h, SolverState::Checkpoint, None)?;
         Ok(ret)
     }
@@ -377,6 +456,7 @@ where
     fn reset_etas(&mut self) {
         self.convergence.reset_eta();
         self.s_convergence.reset_eta();
+        self.s2_convergence.reset_eta();
         self.vjp_convergence.reset_eta();
     }
 
@@ -384,6 +464,7 @@ where
     fn reset_etas_timestep_change(&mut self) {
         self.convergence.reset_eta_timestep_change();
         self.s_convergence.reset_eta_timestep_change();
+        self.s2_convergence.reset_eta_timestep_change();
     }
 
     /// Solve stage `i` of the augmented equations, if any. With the main equations, these are
@@ -416,6 +497,30 @@ where
                     s.s_op.as_mut().unwrap(),
                     &mut s.nonlinear_solver,
                     convergence,
+                    false,
+                )
+            },
+            |s, state| s.jacobian_updates_at(h, state, None),
+        )?;
+        if self.s2_op.is_none() {
+            return Ok(());
+        }
+        // the second augmented equations, with the stage of the first
+        let s2_op = self.s2_op.as_mut().unwrap();
+        s2_op
+            .eqn_mut()
+            .update_aug_state(self.rk.stage_aug_state(), None);
+        solve_with_jacobian_updates(
+            self,
+            &[SolverState::FirstConvergenceFail],
+            |s| {
+                s.rk.do_stage_sdirk_sens(
+                    i,
+                    h,
+                    s.s2_op.as_mut().unwrap(),
+                    &mut s.nonlinear_solver,
+                    &mut s.s2_convergence,
+                    true,
                 )
             },
             |s, state| s.jacobian_updates_at(h, state, None),
@@ -430,16 +535,21 @@ where
         if let Some(s_op) = self.s_op.as_mut() {
             s_op.set_h(h);
         }
+        if let Some(s2_op) = self.s2_op.as_mut() {
+            s2_op.set_h(h);
+        }
     }
 }
 
-impl<'a, M, Eqn, AugmentedEqn, LS> OdeSolverMethod<'a, Eqn> for Sdirk<'a, Eqn, LS, M, AugmentedEqn>
+impl<'a, M, Eqn, AugmentedEqn, Aug2Eqn, LS> OdeSolverMethod<'a, Eqn>
+    for Sdirk<'a, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
 where
     LS: LinearSolver<Eqn::M>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     Eqn: OdeEquationsImplicit,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
 {
     type State = RkState<Eqn::V, M>;
     type Config = SdirkConfig<Eqn::T>;
@@ -721,6 +831,14 @@ where
         sens: &mut Eqn::V,
     ) -> Result<(), DiffsolError> {
         self.rk.interpolate_sens_inplace(t, sens)
+    }
+
+    fn interpolate_sens2_inplace(
+        &self,
+        t: <Eqn as Op>::T,
+        sens2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        self.rk.interpolate_sens2_inplace(t, sens2)
     }
 
     fn interpolate_inplace(&self, t: <Eqn>::T, y: &mut Eqn::V) -> Result<(), DiffsolError> {

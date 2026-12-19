@@ -8,11 +8,12 @@ use crate::Scalar;
 use crate::{
     error::DiffsolError,
     nonlinear_solver::{convergence::Convergence, NonLinearSolver},
-    ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquationsImplicit, ConstantOp,
-    Context, InitOp, LinearOp, LinearSolver, Matrix, NewtonNonlinearSolver, NonLinearOp,
-    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquations,
-    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations, Vector, VectorIndex, VectorView,
+    ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquations2,
+    AugmentedOdeEquationsImplicit, ConstantOp, Context, InitOp, LinearOp, LinearSolver, Matrix,
+    NewtonNonlinearSolver, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian,
+    NonLinearOpSensAdjoint, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations,
+    Vector, VectorIndex, VectorView,
 };
 use crate::{linear_solver::solve_with_matrix, non_linear_solver_error, NoLineSearch};
 
@@ -51,6 +52,8 @@ pub struct StateCommon<V: Vector> {
     pub ds: V,
     pub sg: V,
     pub dsg: V,
+    pub s2: V,
+    pub ds2: V,
     pub t: V::T,
     pub h: V::T,
 }
@@ -67,6 +70,8 @@ pub struct StateCommon<V: Vector> {
 /// - the derivative of the sensitivity vectors wrt time `ds`
 /// - the sensitivity vectors of the output function `sg`
 /// - the derivative of the sensitivity vectors of the output function wrt time `dsg`
+/// - the state of the second augmented equations `s2`, one per channel in its batch lanes (see
+///   [`crate::AugmentedOdeEquations2`]), and its derivative wrt time `ds2`
 pub struct StateRef<'a, V: Vector> {
     pub y: &'a V,
     pub dy: &'a V,
@@ -76,6 +81,8 @@ pub struct StateRef<'a, V: Vector> {
     pub ds: &'a V,
     pub sg: &'a V,
     pub dsg: &'a V,
+    pub s2: &'a V,
+    pub ds2: &'a V,
     pub t: V::T,
     pub h: V::T,
 }
@@ -92,6 +99,8 @@ pub struct StateRef<'a, V: Vector> {
 /// - the derivative of the sensitivity vectors wrt time `ds`
 /// - the sensitivity vectors of the output function `sg`
 /// - the derivative of the sensitivity vectors of the output function wrt time `dsg`
+/// - the state of the second augmented equations `s2`, one per channel in its batch lanes (see
+///   [`crate::AugmentedOdeEquations2`]), and its derivative wrt time `ds2`
 pub struct StateRefMut<'a, V: Vector> {
     pub y: &'a mut V,
     pub dy: &'a mut V,
@@ -101,6 +110,8 @@ pub struct StateRefMut<'a, V: Vector> {
     pub ds: &'a mut V,
     pub sg: &'a mut V,
     pub dsg: &'a mut V,
+    pub s2: &'a mut V,
+    pub ds2: &'a mut V,
     pub t: &'a mut V::T,
     pub h: &'a mut V::T,
 }
@@ -487,6 +498,57 @@ impl<V: Vector> StateRefMut<'_, V> {
         if let Some(out) = augmented_eqn.out() {
             out.call_inplace(self.s, *self.t, self.dsg);
         }
+    }
+
+    /// A view of this state with the states of the first and the second augmented equations
+    /// (`s`, `ds` and `s2`, `ds2`) changed over, so that the functions for the first augmented
+    /// equations apply to the second.
+    fn swap_augmented(&mut self) -> StateRefMut<'_, V> {
+        StateRefMut {
+            y: &mut *self.y,
+            dy: &mut *self.dy,
+            g: &mut *self.g,
+            dg: &mut *self.dg,
+            s: &mut *self.s2,
+            ds: &mut *self.ds2,
+            sg: &mut *self.sg,
+            dsg: &mut *self.dsg,
+            s2: &mut *self.s,
+            ds2: &mut *self.ds,
+            t: &mut *self.t,
+            h: &mut *self.h,
+        }
+    }
+
+    /// As [Self::set_consistent_augmented], for the second augmented equations `aug2` (see
+    /// [crate::AugmentedOdeEquations2]): make `s2` and `ds2` consistent, with the state `s` and
+    /// `ds` of the first augmented equations held constant. Call
+    /// [Self::set_consistent_augmented] for the first augmented equations first.
+    pub fn set_consistent_augmented2<LS, Eqn, Aug2>(
+        &mut self,
+        ode_problem: &OdeSolverProblem<Eqn>,
+        aug2: &mut Aug2,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
+        Aug2: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        aug2.update_aug_state(self.s, Some(self.ds));
+        self.swap_augmented()
+            .set_consistent_augmented::<LS, _, _>(ode_problem, aug2)
+    }
+
+    /// Set `ds2 = r(s2, t)`: [Self::set_consistent_augmented2] for equations with no mass
+    /// matrix, without a linear solver type.
+    pub(crate) fn set_consistent_augmented2_without_mass<Eqn, Aug2>(&mut self, aug2: &mut Aug2)
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
+        aug2.update_aug_state(self.s, Some(self.ds));
+        self.swap_augmented()
+            .set_consistent_augmented_without_mass(aug2);
     }
 
     /// Apply the equation set's reset operator to the current state in-place (no mass matrix).
@@ -1064,7 +1126,9 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     fn zeros_like_with_directions(&self, ndirections: usize) -> Result<Self, DiffsolError> {
         let mut z = self.clone();
         let zm = z.as_mut();
-        for v in [zm.y, zm.dy, zm.g, zm.dg, zm.s, zm.ds, zm.sg, zm.dsg] {
+        for v in [
+            zm.y, zm.dy, zm.g, zm.dg, zm.s, zm.ds, zm.sg, zm.dsg, zm.s2, zm.ds2,
+        ] {
             *v = zeros_with_directions(v, ndirections)?;
         }
         Ok(z)
@@ -1082,6 +1146,42 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         ode_problem: &OdeSolverProblem<Eqn>,
         augmented_eqn: &AugmentedEqn,
     ) -> Result<(), DiffsolError>;
+
+    /// Check that the second augmented equations `aug2`, solved after the first augmented
+    /// equations `augmented_eqn`, are supported (see [crate::AugmentedOdeEquations2]), and that
+    /// their state in the state is consistent with the given ODE problem.
+    fn check_sens2_consistent_with_problem<
+        Eqn: OdeEquations,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    >(
+        &self,
+        problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &AugmentedEqn,
+        aug2: &Aug2,
+    ) -> Result<(), DiffsolError> {
+        if !augmented_eqn.integrate_main_eqn() {
+            return Err(ode_solver_error!(
+                Other,
+                "The first augmented equations must integrate the main equations if there are second augmented equations"
+            ));
+        }
+        if aug2.out().is_some() || !aug2.integrate_main_eqn() || aug2.include_in_error_control() {
+            return Err(ode_solver_error!(
+                Other,
+                "The second augmented equations must integrate the main equations, and must have no output and no error control"
+            ));
+        }
+        let state = self.as_ref();
+        let nlanes = problem.context().nbatch() * aug2.max_index();
+        let nstates = problem.eqn.rhs().nstates();
+        for v in [state.s2, state.ds2] {
+            if v.context().nbatch() != nlanes || v.len() != nstates {
+                return Err(ode_solver_error!(StateProblemMismatch));
+            }
+        }
+        Ok(())
+    }
 
     /// Check that the state is consistent with the given ODE problem.
     fn check_consistent_with_problem<Eqn: OdeEquations>(
@@ -1177,11 +1277,23 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
     {
         let mut augmented_eqn = SensEquations::new(ode_problem)?;
-        let mut ret = Self::new_without_initialise_augmented(ode_problem, &mut augmented_eqn)?;
-        ret.set_initial_step_size(ode_problem, solver_order);
-        ret.as_mut()
-            .cap_initial_step_size(&ode_problem.ode_options)?;
-        Ok(ret)
+        Self::new_with_augmented(ode_problem, &mut augmented_eqn, solver_order)
+    }
+
+    /// As [Self::new_with_sensitivities], for any augmented equations: the augmented state is
+    /// from [Self::new_without_initialise_augmented], which assumes that the mass matrix is the
+    /// identity.
+    fn new_with_augmented<Eqn, AugmentedEqn>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        solver_order: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    {
+        let ret = Self::new_without_initialise_augmented(ode_problem, augmented_eqn)?;
+        ret.with_initial_step_size(ode_problem, solver_order)
     }
 
     /// Create a new solver state from an ODE problem with sensitivity equations, making both the
@@ -1196,18 +1308,80 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         LS: LinearSolver<Eqn::M>,
     {
         let mut augmented_eqn = SensEquations::new(ode_problem)?;
-        let mut ret = Self::new_without_initialise_augmented(ode_problem, &mut augmented_eqn)?;
+        Self::new_with_augmented_and_consistent::<LS, _, _>(
+            ode_problem,
+            &mut augmented_eqn,
+            solver_order,
+        )
+    }
+
+    /// As [Self::new_with_sensitivities_and_consistent], for any augmented equations: see
+    /// [`StateRefMut::set_consistent`] and [`StateRefMut::set_consistent_augmented`].
+    fn new_with_augmented_and_consistent<LS, Eqn, AugmentedEqn>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        solver_order: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        let mut ret = Self::new_without_initialise_augmented(ode_problem, augmented_eqn)?;
         // with no mass matrix the state from new_without_initialise_augmented is already
         // consistent
         if ode_problem.eqn.mass().is_some() {
             ret.as_mut().set_consistent::<LS, _>(ode_problem)?;
             ret.as_mut()
-                .set_consistent_augmented::<LS, _, _>(ode_problem, &mut augmented_eqn)?;
+                .set_consistent_augmented::<LS, _, _>(ode_problem, augmented_eqn)?;
         }
-        ret.set_initial_step_size(ode_problem, solver_order);
-        ret.as_mut()
-            .cap_initial_step_size(&ode_problem.ode_options)?;
-        Ok(ret)
+        ret.with_initial_step_size(ode_problem, solver_order)
+    }
+
+    /// As [Self::new_with_augmented], with second augmented equations `aug2` (see
+    /// [crate::AugmentedOdeEquations2]) as well: the state of `aug2` is from
+    /// [Self::new_without_initialise_augmented2], which assumes that the mass matrix is the
+    /// identity.
+    fn new_with_augmented2<Eqn, AugmentedEqn, Aug2>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        aug2: &mut Aug2,
+        solver_order: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
+        let ret = Self::new_without_initialise_augmented2(ode_problem, augmented_eqn, aug2)?;
+        ret.with_initial_step_size(ode_problem, solver_order)
+    }
+
+    /// As [Self::new_with_augmented_and_consistent], with second augmented equations `aug2` (see
+    /// [crate::AugmentedOdeEquations2]) as well: see
+    /// [`StateRefMut::set_consistent_augmented2`].
+    fn new_with_augmented2_and_consistent<LS, Eqn, AugmentedEqn, Aug2>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        aug2: &mut Aug2,
+        solver_order: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        Aug2: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        let mut ret = Self::new_without_initialise_augmented2(ode_problem, augmented_eqn, aug2)?;
+        // with no mass matrix the state from new_without_initialise_augmented2 is already
+        // consistent
+        if ode_problem.eqn.mass().is_some() {
+            let mut state = ret.as_mut();
+            state.set_consistent::<LS, _>(ode_problem)?;
+            state.set_consistent_augmented::<LS, _, _>(ode_problem, augmented_eqn)?;
+            state.set_consistent_augmented2::<LS, _, _>(ode_problem, aug2)?;
+        }
+        ret.with_initial_step_size(ode_problem, solver_order)
     }
 
     /// Create a new solver state from an ODE problem, without any initialisation apart from setting the initial time state vector y,
@@ -1240,6 +1414,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             ds: zeros(0),
             sg: zeros(0),
             dsg: zeros(0),
+            s2: zeros(0),
+            ds2: zeros(0),
             y,
             t,
             h,
@@ -1307,6 +1483,47 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             .as_mut()
             .set_consistent_augmented_without_mass(augmented_eqn);
         state
+    }
+
+    /// As [Self::new_without_initialise_augmented], with second augmented equations `aug2` (see
+    /// [crate::AugmentedOdeEquations2]) as well: `s2` is from the initial operator of `aug2`,
+    /// and `ds2` is the rhs of `aug2` at `s2`, with the state `s` of the first augmented
+    /// equations.
+    fn new_without_initialise_augmented2<Eqn, AugmentedEqn, Aug2>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        aug2: &mut Aug2,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
+        let mut state =
+            Self::new_without_initialise_augmented(ode_problem, augmented_eqn)?.into_common();
+        let nstates = aug2.rhs().nstates();
+        let aug_ctx = aug2.aug_context().clone();
+        state.s2 = V::zeros(nstates, aug_ctx.clone());
+        aug2.init().call_inplace(state.t, &mut state.s2);
+        state.ds2 = V::zeros(nstates, aug_ctx);
+        let mut state = Self::new_from_common(state);
+        state.as_mut().set_consistent_augmented2_without_mass(aug2);
+        Ok(state)
+    }
+
+    /// [Self::set_initial_step_size], then cap the step size with the options of `ode_problem`.
+    fn with_initial_step_size<Eqn>(
+        mut self,
+        ode_problem: &OdeSolverProblem<Eqn>,
+        solver_order: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+    {
+        self.set_initial_step_size(ode_problem, solver_order);
+        self.as_mut()
+            .cap_initial_step_size(&ode_problem.ode_options)?;
+        Ok(self)
     }
 
     /// Set the step size of a new state made from `ode_problem`. With a fixed step size this is
@@ -1938,6 +2155,8 @@ mod test {
             ds,
             sg,
             dsg,
+            s2: TestVec::zeros(0, ctx),
+            ds2: TestVec::zeros(0, ctx),
             t,
             h: 0.0,
         })
@@ -2570,6 +2789,8 @@ mod test {
             ds: TestVec::zeros(1, crate::NalgebraContext::default()),
             sg: TestVec::zeros(2, crate::NalgebraContext::default()),
             dsg: TestVec::zeros(2, crate::NalgebraContext::default()),
+            s2: TestVec::zeros(0, crate::NalgebraContext::default()),
+            ds2: TestVec::zeros(0, crate::NalgebraContext::default()),
             t: 0.0,
             h: 0.0,
         };

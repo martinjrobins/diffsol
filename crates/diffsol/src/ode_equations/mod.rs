@@ -3,7 +3,7 @@ use crate::{
     ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensHessianAdjoint, LinearOp, Matrix,
     NonLinearOp, NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint,
     NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
-    Op, Scalar, StochOp, UnitCallable, Vector, VectorViewMut,
+    Op, Scalar, StochOp, UnitCallable, Vector, VectorIndex,
 };
 use num_traits::{One, Signed, Zero};
 use serde::Serialize;
@@ -11,6 +11,7 @@ use serde::Serialize;
 pub mod adjoint_equations;
 #[cfg(feature = "diffsl")]
 pub mod diffsl;
+pub mod sens2_equations;
 pub mod sens_equations;
 pub mod test_models;
 
@@ -107,29 +108,42 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
         w: &mut Eqn::V,
         r: &mut Eqn::V,
     ) {
-        let mut eps = (Eqn::T::one() + t.abs()) * Eqn::T::EPSILON.cbrt();
-        if h < Eqn::T::zero() {
-            eps = -eps;
-        }
-        let two = Eqn::T::one() + Eqn::T::one();
-        // r(t + 2e) in r, then r(t + e) in w
         let mut y_eps = y.clone();
-        y_eps.axpy(two * eps, dy, Eqn::T::one());
-        self.update_rhs_out_state(&y_eps, dy, t + two * eps);
-        self.rhs().call_inplace(s, t + two * eps, r);
-        let r_2e = r.clone();
-        y_eps.axpy(-eps, dy, Eqn::T::one());
-        self.update_rhs_out_state(&y_eps, dy, t + eps);
-        self.rhs().call_inplace(s, t + eps, w);
-        // r(t) in r
-        self.update_rhs_out_state(y, dy, t);
-        self.rhs().call_inplace(s, t, r);
-        // w = (4 r(t + e) - r(t + 2e) - 3 r(t)) / 2e
-        *w *= crate::scale(two + two);
-        *w -= &r_2e;
-        w.axpy(-(two + Eqn::T::one()), r, Eqn::T::one());
-        *w *= crate::scale(Eqn::T::one() / (two * eps));
+        one_sided_time_derivative(t, h, w, r, |c, out| {
+            y_eps.copy_from(y);
+            y_eps.axpy(c, dy, Eqn::T::one());
+            self.update_rhs_out_state(&y_eps, dy, t + c);
+            self.rhs().call_inplace(s, t + c, out);
+        });
     }
+}
+
+/// The second-order one-sided finite difference of [AugmentedOdeEquations::rhs_total_time_derivative]:
+/// `w = (-3 r(t) + 4 r(t + e) - r(t + 2e)) / 2e`, with the step `e = (1 + |t|) * EPSILON^(1/3)` in
+/// the direction of the sign of `h`. `eval(c, out)` writes `r(t + c)` into `out`. The last call
+/// is at `c = 0`, and `r(t)` is in `r` on return.
+pub(crate) fn one_sided_time_derivative<V: Vector>(
+    t: V::T,
+    h: V::T,
+    w: &mut V,
+    r: &mut V,
+    mut eval: impl FnMut(V::T, &mut V),
+) {
+    let one = V::T::one();
+    let mut eps = (one + t.abs()) * V::T::EPSILON.cbrt();
+    if h < V::T::zero() {
+        eps = -eps;
+    }
+    let two = one + one;
+    eval(two * eps, r);
+    let r_2e = r.clone();
+    eval(eps, w);
+    eval(V::T::zero(), r);
+    // w = (4 r(t + e) - r(t + 2e) - 3 r(t)) / 2e
+    *w *= crate::scale(two + two);
+    *w -= &r_2e;
+    w.axpy(-(two + one), r, one);
+    *w *= crate::scale(one / (two * eps));
 }
 
 /// Copy augmented channel `i` out of `src`, which holds one channel per batch lane (see
@@ -139,10 +153,29 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
 /// per-parameter dense sensitivity output; the solvers themselves work on all channels at once.
 pub(crate) fn augmented_channel<V: Vector>(src: &V, nchannels: usize, i: usize, dst: &mut V) {
     use crate::Context;
-    for b in 0..dst.context().nbatch() {
-        dst.get_batch_mut(b)
-            .copy_from_view(&src.get_batch(b * nchannels + i));
-    }
+    let ctx = dst.context().clone();
+    let lanes = (0..ctx.nbatch()).map(|b| b * nchannels + i).collect();
+    dst.gather_batches(src, &V::Index::from_vec(lanes, ctx));
+}
+
+/// Augmented equations whose rhs also depends on the state of the first augmented equations of
+/// a solver, for example the second-order sensitivities, which depend on the first-order
+/// sensitivities.
+///
+/// A solver that has these as its second augmented equations solves them after the first
+/// augmented equations, at each step or stage: the equations are then linear in their own state,
+/// with the state of the first augmented equations held constant. Before each evaluation of the
+/// rhs, the solver calls [AugmentedOdeEquations::update_rhs_out_state] with the state of the
+/// main equations, and [Self::update_aug_state] with the state of the first augmented equations.
+///
+/// The solvers do not support an output ([OdeEquations::out]) or error control
+/// ([AugmentedOdeEquations::include_in_error_control]) for these equations, and the main
+/// equations must be integrated ([AugmentedOdeEquations::integrate_main_eqn]).
+pub trait AugmentedOdeEquations2<Eqn: OdeEquations>: AugmentedOdeEquations<Eqn> {
+    /// Update the equations for a new state `s` of the first augmented equations. `ds` is the
+    /// time derivative of `s`, if it is known. It is necessary only for
+    /// [AugmentedOdeEquations::rhs_total_time_derivative].
+    fn update_aug_state(&mut self, s: &Eqn::V, ds: Option<&Eqn::V>);
 }
 
 pub trait AugmentedOdeEquationsImplicit<Eqn: OdeEquationsImplicit>:
@@ -272,6 +305,12 @@ impl<Eqn: OdeEquations> AugmentedOdeEquations<Eqn> for NoAug<Eqn> {
         panic!("This should never be called")
     }
     fn integrate_main_eqn(&self) -> bool {
+        panic!("This should never be called")
+    }
+}
+
+impl<Eqn: OdeEquations> AugmentedOdeEquations2<Eqn> for NoAug<Eqn> {
+    fn update_aug_state(&mut self, _s: &Eqn::V, _ds: Option<&Eqn::V>) {
         panic!("This should never be called")
     }
 }

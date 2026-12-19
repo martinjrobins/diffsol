@@ -248,6 +248,21 @@ where
     /// for the batch layout of `sens`.
     fn interpolate_sens_inplace(&self, t: Eqn::T, sens: &mut Eqn::V) -> Result<(), DiffsolError>;
 
+    /// Interpolate the state of the second augmented equations (see
+    /// [`crate::AugmentedOdeEquations2`]), for example the second-order sensitivities, at a given
+    /// time. This time should be between the current time and the last solver time step.
+    fn interpolate_sens2(&self, t: Eqn::T) -> Result<Eqn::V, DiffsolError> {
+        let state = self.state();
+        let mut sens2 = Eqn::V::zeros(state.s2.len(), state.s2.context().clone());
+        self.interpolate_sens2_inplace(t, &mut sens2)?;
+        Ok(sens2)
+    }
+
+    /// Interpolate the state of the second augmented equations at a given time and place in
+    /// `sens2`. See [`Self::interpolate_sens2`]. With no second augmented equations, the state
+    /// is empty, and `sens2` must be empty too.
+    fn interpolate_sens2_inplace(&self, t: Eqn::T, sens2: &mut Eqn::V) -> Result<(), DiffsolError>;
+
     /// Move the solver state back to time `t` by interpolating `y`, `dy`, and (if
     /// `integrate_out` is set) `g` to that time and writing them into the current state.
     /// If the state contains sensitivity vectors they are also interpolated to time `t`.

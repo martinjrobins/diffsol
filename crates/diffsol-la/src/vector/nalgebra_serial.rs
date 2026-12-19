@@ -813,6 +813,26 @@ impl<T: NalgebraScalar> Vector for NalgebraVec<T> {
             }
         }
     }
+    fn gather_batches(&mut self, o: &Self, lanes: &Self::Index) {
+        assert_eq!(
+            self.len(),
+            o.len(),
+            "gather_batches: the lanes have different lengths"
+        );
+        assert_eq!(
+            lanes.len(),
+            self.data.ncols(),
+            "gather_batches: there must be one source lane for each lane"
+        );
+        let onb = o.data.ncols();
+        for (b, &l) in lanes.data.iter().enumerate() {
+            assert!(
+                l < onb,
+                "gather_batches: lane {l} out of bounds for {onb} lanes"
+            );
+            self.data.column_mut(b).copy_from(&o.data.column(l));
+        }
+    }
     fn scatter(&self, idx: &Self::Index, o: &mut Self) {
         assert_eq!(self.len(), idx.len());
         // `o` is the destination here, so its batch count governs the loop

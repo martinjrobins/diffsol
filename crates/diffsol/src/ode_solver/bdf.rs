@@ -3,8 +3,8 @@ use std::cell::Ref;
 
 use crate::{
     error::{DiffsolError, OdeSolverError},
-    AugmentedOdeEquationsImplicit, Convergence, DefaultDenseMatrix, LinearSolver,
-    NewtonNonlinearSolver, NoAug, NoLineSearch, StateRef, StateRefMut,
+    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, Convergence, DefaultDenseMatrix,
+    LinearSolver, NewtonNonlinearSolver, NoAug, NoLineSearch, StateRef, StateRefMut,
 };
 
 use num_traits::{abs, FromPrimitive, One, Signed, ToPrimitive, Zero};
@@ -50,11 +50,12 @@ type BdfVec<T> = SmallVec<T, COEFFS_LEN>;
 /// A square per-order BDF coefficient block, held at the current order.
 type BdfMat<T> = SmallMat<T, BLOCK_LEN>;
 
-impl<'a, M, Eqn, LS, AugEqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
-    for Bdf<'a, Eqn, LS, M, AugEqn>
+impl<'a, M, Eqn, LS, AugEqn, Aug2Eqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
+    for Bdf<'a, Eqn, LS, M, AugEqn, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicit,
     AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
     for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
@@ -142,6 +143,7 @@ pub struct Bdf<
     LS: LinearSolver<Eqn::M>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C> = <<Eqn as Op>::V as DefaultDenseMatrix>::M,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn> = NoAug<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn> = NoAug<Eqn>,
 > where
     Eqn::V: DefaultDenseMatrix,
 {
@@ -149,6 +151,8 @@ pub struct Bdf<
     convergence: Convergence<'a, Eqn::V>,
     /// Convergence of the sensitivity/vjp solves alongside the main equations
     s_convergence: Convergence<'a, Eqn::V>,
+    /// Convergence of the solves of the second augmented equations
+    s2_convergence: Convergence<'a, Eqn::V>,
     vjp_convergence: Convergence<'a, Eqn::V>,
     ode_problem: &'a OdeSolverProblem<Eqn>,
     op: Option<BdfCallable<&'a Eqn>>,
@@ -165,6 +169,11 @@ pub struct Bdf<
     /// step deltas of the augmented state, one channel per batch lane
     s_deltas: Eqn::V,
     sg_deltas: Eqn::V,
+    /// The second augmented equations (see [AugmentedOdeEquations2]), solved after `s_op`
+    s2_op: Option<BdfCallable<Aug2Eqn>>,
+    s2_predict: Eqn::V,
+    /// step deltas of the state of the second augmented equations
+    s2_deltas: Eqn::V,
     /// The U matrix of section 3.2 of [1], `(order+1) x (order+1)` on the host.
     /// Rebuilt only when the order changes.
     u: BdfMat<Eqn::T>,
@@ -184,12 +193,13 @@ pub struct Bdf<
     prev_error_norm: Option<Eqn::T>,
 }
 
-impl<M, Eqn, LS, AugmentedEqn> Clone for Bdf<'_, Eqn, LS, M, AugmentedEqn>
+impl<M, Eqn, LS, AugmentedEqn, Aug2Eqn> Clone for Bdf<'_, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicit,
     LS: LinearSolver<Eqn::M>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     Eqn::V: DefaultDenseMatrix,
 {
     fn clone(&self) -> Self {
@@ -208,13 +218,23 @@ where
         });
         let mut convergence = self.convergence.clone();
         convergence.reset_eta();
+        let s2_op = self
+            .s2_op
+            .as_ref()
+            .map(|op| op.clone_state(op.eqn().clone()));
         let mut s_convergence = self.s_convergence.clone();
         s_convergence.reset_eta();
+        let mut s2_convergence = self.s2_convergence.clone();
+        s2_convergence.reset_eta();
         let mut vjp_convergence = self.vjp_convergence.clone();
         vjp_convergence.reset_eta();
         Self {
             s_convergence,
+            s2_convergence,
             vjp_convergence,
+            s2_op,
+            s2_predict: self.s2_predict.clone(),
+            s2_deltas: self.s2_deltas.clone(),
             nonlinear_solver,
             ode_problem: problem,
             convergence,
@@ -246,12 +266,13 @@ where
     }
 }
 
-impl<'a, M, Eqn, LS, AugmentedEqn> Drop for Bdf<'a, Eqn, LS, M, AugmentedEqn>
+impl<'a, M, Eqn, LS, AugmentedEqn, Aug2Eqn> Drop for Bdf<'a, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicit,
     LS: LinearSolver<Eqn::M>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     Eqn::V: DefaultDenseMatrix,
 {
     fn drop(&mut self) {
@@ -279,6 +300,72 @@ where
             state,
             linear_solver,
             true,
+            BdfConfig::new(&problem.ode_options),
+        )
+    }
+
+    pub fn new_augmented(
+        state: BdfState<Eqn::V, M>,
+        problem: &'a OdeSolverProblem<Eqn>,
+        augmented_eqn: AugmentedEqn,
+        linear_solver: LS,
+    ) -> Result<Self, DiffsolError> {
+        Self::new_augmented_with_config(
+            state,
+            problem,
+            augmented_eqn,
+            linear_solver,
+            BdfConfig::new(&problem.ode_options),
+        )
+    }
+
+    pub fn new_augmented_with_config(
+        state: BdfState<Eqn::V, M>,
+        problem: &'a OdeSolverProblem<Eqn>,
+        augmented_eqn: AugmentedEqn,
+        linear_solver: LS,
+        config: BdfConfig<Eqn::T>,
+    ) -> Result<Self, DiffsolError> {
+        Self::_new_augmented(state, problem, augmented_eqn, None, linear_solver, config)
+    }
+}
+
+impl<'a, M, Eqn, LS, AugmentedEqn, Aug2Eqn> Bdf<'a, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
+where
+    AugmentedEqn: AugmentedOdeEquations<Eqn> + OdeEquationsImplicit,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn> + OdeEquationsImplicit,
+    Eqn: OdeEquationsImplicit,
+    Eqn::V: DefaultDenseMatrix,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+    LS: LinearSolver<Eqn::M>,
+{
+    /// The second augmented equations (see [AugmentedOdeEquations2]), if any.
+    pub fn augmented2_eqn(&self) -> Option<&Aug2Eqn> {
+        self.s2_op.as_ref().map(|op| op.eqn())
+    }
+
+    /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
+    /// augmented equations `aug2` (see [AugmentedOdeEquations2]), which the solver solves after
+    /// `augmented_eqn` at each step.
+    ///
+    /// # Errors
+    /// Returns an error if `augmented_eqn` or `aug2` does not integrate the main equations, if
+    /// `aug2` has an output or error control, or if the state does not hold the state of `aug2`.
+    pub fn new_augmented2(
+        state: BdfState<Eqn::V, M>,
+        problem: &'a OdeSolverProblem<Eqn>,
+        augmented_eqn: AugmentedEqn,
+        aug2: Aug2Eqn,
+        linear_solver: LS,
+    ) -> Result<Self, DiffsolError> {
+        Self::_new_augmented(
+            state,
+            problem,
+            augmented_eqn,
+            Some(aug2),
+            linear_solver,
             BdfConfig::new(&problem.ode_options),
         )
     }
@@ -336,6 +423,7 @@ where
         derivative_convergence.set_tolerance(options.derivative_solve_tolerance);
         derivative_convergence.set_max_iter(options.derivative_solve_max_iter);
         let s_convergence = derivative_convergence.clone();
+        let s2_convergence = derivative_convergence.clone();
 
         // The first update of a transposed solve in StepVjp::step_vjp often
         // has an initial transient, so mark this
@@ -388,8 +476,12 @@ where
         Ok(Self {
             convergence,
             s_convergence,
+            s2_convergence,
             vjp_convergence,
             s_op: None,
+            s2_op: None,
+            s2_predict: Eqn::V::zeros(0, ctx.clone()),
+            s2_deltas: Eqn::V::zeros(0, ctx.clone()),
             op,
             ode_problem: problem,
             nonlinear_solver,
@@ -426,29 +518,18 @@ where
         })
     }
 
-    pub fn new_augmented(
+    fn _new_augmented(
         state: BdfState<Eqn::V, M>,
         problem: &'a OdeSolverProblem<Eqn>,
         augmented_eqn: AugmentedEqn,
-        linear_solver: LS,
-    ) -> Result<Self, DiffsolError> {
-        Self::new_augmented_with_config(
-            state,
-            problem,
-            augmented_eqn,
-            linear_solver,
-            BdfConfig::new(&problem.ode_options),
-        )
-    }
-
-    pub fn new_augmented_with_config(
-        state: BdfState<Eqn::V, M>,
-        problem: &'a OdeSolverProblem<Eqn>,
-        augmented_eqn: AugmentedEqn,
+        aug2: Option<Aug2Eqn>,
         linear_solver: LS,
         config: BdfConfig<Eqn::T>,
     ) -> Result<Self, DiffsolError> {
         state.check_sens_consistent_with_problem(problem, &augmented_eqn)?;
+        if let Some(aug2) = aug2.as_ref() {
+            state.check_sens2_consistent_with_problem(problem, &augmented_eqn, aug2)?;
+        }
 
         let integrate_main_eqn = augmented_eqn.integrate_main_eqn();
         let mut ret = Self::_new(problem, state, linear_solver, integrate_main_eqn, config)?;
@@ -479,6 +560,17 @@ where
         ret.s_predict = <Eqn::V as Vector>::zeros(nstates, aug_ctx.clone());
         if let Some(out) = ret.s_op.as_ref().unwrap().eqn().out() {
             ret.sg_deltas = <Eqn::V as Vector>::zeros(out.nout(), aug_ctx);
+        }
+        if let Some(aug2) = aug2 {
+            if !ret.state.s2diff_initialised {
+                ret.state.initialise_s2diff_to_first_order();
+            }
+            let aug2_ctx = aug2.aug_context().clone();
+            let mut bdf_callable = BdfCallable::new_no_jacobian(aug2, aug2_ctx.clone());
+            bdf_callable.set_c(ret.state.h, ret.alpha[ret.state.order]);
+            ret.s2_op = Some(bdf_callable);
+            ret.s2_deltas = <Eqn::V as Vector>::zeros(nstates, aug2_ctx.clone());
+            ret.s2_predict = <Eqn::V as Vector>::zeros(nstates, aug2_ctx);
         }
         Ok(ret)
     }
@@ -515,6 +607,7 @@ where
     fn reset_etas(&mut self) {
         self.convergence.reset_eta();
         self.s_convergence.reset_eta();
+        self.s2_convergence.reset_eta();
         self.vjp_convergence.reset_eta();
     }
 
@@ -629,6 +722,9 @@ where
                     Self::_update_diff_for_step_size(&ru, &mut self.state.sgdiff, order);
                 }
             }
+            if self.s2_op.is_some() {
+                Self::_update_diff_for_step_size(&ru, &mut self.state.s2diff, order);
+            }
         }
 
         self.state.h = new_h;
@@ -645,8 +741,12 @@ where
         if let Some(s_op) = self.s_op.as_mut() {
             s_op.set_c(h, alpha);
         }
+        if let Some(s2_op) = self.s2_op.as_mut() {
+            s2_op.set_c(h, alpha);
+        }
         self.convergence.reset_eta_timestep_change();
         self.s_convergence.reset_eta_timestep_change();
+        self.s2_convergence.reset_eta_timestep_change();
     }
 
     // D[0:order+1] = D[0:order+1] * R * U
@@ -719,6 +819,9 @@ where
                 // update sensitivity output difference
                 Self::_update_diff(order, &self.sg_deltas, &mut state.sgdiff);
             }
+        }
+        if self.s2_op.is_some() {
+            Self::_update_diff(order, &self.s2_deltas, &mut state.s2diff);
         }
     }
 
@@ -857,6 +960,9 @@ where
                 self.state.initialise_sgdiff_to_first_order();
             }
         }
+        if self.s2_op.is_some() {
+            self.state.initialise_s2diff_to_first_order();
+        }
 
         self.u = Self::_compute_r(1, Eqn::T::one());
 
@@ -865,6 +971,27 @@ where
 
     //interpolate solution at time values t* where t-h < t* < t
     //definition of the interpolating polynomial can be found on page 7 of [1]
+    /// Interpolate the state `s` of augmented equations, with differences `diff`, at time `t`.
+    fn interpolate_aug_inplace(
+        &self,
+        t: Eqn::T,
+        s: &Eqn::V,
+        diff: &M,
+        ret: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        let state = &self.state;
+        check_interpolate_shape(ret, s)?;
+        // no augmented state to interpolate
+        if s.len() == 0 {
+            return Ok(());
+        }
+        if !check_interpolate_time(t, ret, s, state.t, state.h, None, self.is_state_modified)? {
+            return Ok(());
+        }
+        Self::interpolate_from_diff(t, diff, state.t, state.h, state.order, ret);
+        Ok(())
+    }
+
     fn interpolate_from_diff(
         t: Eqn::T,
         diff: &M,
@@ -1065,21 +1192,14 @@ where
         }
 
         // solve for the sensitivity equations discretised using BDF, every channel at once
-        let s_op = self.s_op.as_mut().unwrap();
-        {
-            let state = &self.state;
-            // predict forward to new step
-            Self::_predict_using_diff(&mut self.s_predict, &state.sdiff, order);
-
-            // setup op
-            s_op.set_psi_and_y0(
-                &state.sdiff,
-                &self.gamma.as_slice()[1..],
-                self.alpha.as_slice(),
-                order,
-                &self.s_predict,
-            );
-        }
+        Self::_predict_aug(
+            self.s_op.as_mut().unwrap(),
+            &mut self.s_predict,
+            &self.state.sdiff,
+            self.gamma.as_slice(),
+            self.alpha.as_slice(),
+            order,
+        );
 
         // solve every channel at once: the Jacobian is the one already factorised for the main
         // equations, shared by all channels, and the solution holds one channel per batch lane.
@@ -1119,24 +1239,90 @@ where
             },
             |s, state| s._jacobian_updates_at(c, state, None),
         )?;
-        let s_new = &self.state.s;
-        Eqn::V::for_each_elem_mut(
-            [&mut self.s_deltas],
-            [s_new, &self.s_predict],
-            |[d], [s_new, s_predict], _lane, i| *d = s_new[i] - s_predict[i],
-        );
+        Self::_aug_deltas(&mut self.s_deltas, &self.state.s, &self.s_predict);
 
         if self.s_op.as_ref().unwrap().eqn().out().is_some() {
             self.calculate_sens_output_delta();
         }
+        if self.s2_op.is_some() {
+            self.sensitivity2_solve(t_new)?;
+        }
         Ok(())
+    }
+
+    /// Solve the second augmented equations for the step, with the state of the main and the
+    /// first augmented equations at the end of the step. As for the first augmented equations,
+    /// if the Newton matrix is too poor a preconditioner, it is updated as for a failed Newton
+    /// solve and the solve retried once.
+    fn sensitivity2_solve(&mut self, t_new: Eqn::T) -> Result<(), DiffsolError> {
+        let order = self.state.order;
+        let s2_op = self.s2_op.as_mut().unwrap();
+        {
+            let dy_new = self.op.as_ref().unwrap().tmp();
+            let eqn = s2_op.eqn_mut();
+            eqn.update_rhs_out_state(&self.y_new, &dy_new, t_new);
+            eqn.update_aug_state(&self.state.s, None);
+        }
+        Self::_predict_aug(
+            s2_op,
+            &mut self.s2_predict,
+            &self.state.s2diff,
+            self.gamma.as_slice(),
+            self.alpha.as_slice(),
+            order,
+        );
+        let c = self.state.h * self.alpha[order];
+        solve_with_jacobian_updates(
+            self,
+            &[SolverState::FirstConvergenceFail],
+            |s| {
+                let s2_new = &mut s.state.s2;
+                s2_new.copy_from(&s.s2_predict);
+                trace!("Solving second augmented equations");
+                let result = s.nonlinear_solver.solve_in_place(
+                    s.s2_op.as_ref().unwrap(),
+                    s2_new,
+                    t_new,
+                    &s.s2_predict,
+                    &mut s.s2_convergence,
+                );
+                s.statistics.number_of_nonlinear_solver_iterations += s.s2_convergence.niter();
+                result
+            },
+            |s, state| s._jacobian_updates_at(c, state, None),
+        )?;
+        Self::_aug_deltas(&mut self.s2_deltas, &self.state.s2, &self.s2_predict);
+        Ok(())
+    }
+
+    /// Predict the state of augmented equations at the new step from their differences `diff`,
+    /// and set up their BDF callable for the solve.
+    fn _predict_aug<A: OdeEquationsImplicit<T = Eqn::T, V = Eqn::V, M = Eqn::M, C = Eqn::C>>(
+        op: &mut BdfCallable<A>,
+        predict: &mut Eqn::V,
+        diff: &M,
+        gamma: &[Eqn::T],
+        alpha: &[Eqn::T],
+        order: usize,
+    ) {
+        Self::_predict_using_diff(predict, diff, order);
+        op.set_psi_and_y0(diff, &gamma[1..], alpha, order, predict);
+    }
+
+    /// `deltas = new - predict`, on every lane.
+    fn _aug_deltas(deltas: &mut Eqn::V, new: &Eqn::V, predict: &Eqn::V) {
+        Eqn::V::for_each_elem_mut([deltas], [new, predict], |[d], [new, predict], _lane, i| {
+            *d = new[i] - predict[i]
+        });
     }
 }
 
-impl<'a, M, Eqn, LS, AugmentedEqn> OdeSolverMethod<'a, Eqn> for Bdf<'a, Eqn, LS, M, AugmentedEqn>
+impl<'a, M, Eqn, LS, AugmentedEqn, Aug2Eqn> OdeSolverMethod<'a, Eqn>
+    for Bdf<'a, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicit,
     AugmentedEqn: AugmentedOdeEquations<Eqn> + OdeEquationsImplicit,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn> + OdeEquationsImplicit,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     Eqn::V: DefaultDenseMatrix,
     LS: LinearSolver<Eqn::M>,
@@ -1210,6 +1396,9 @@ where
         }
         if let Some(s_op) = self.s_op.as_mut() {
             s_op.set_c(self.state.h, self.alpha[self.state.order]);
+        }
+        if let Some(s2_op) = self.s2_op.as_mut() {
+            s2_op.set_c(self.state.h, self.alpha[self.state.order]);
         }
 
         // order might have changed
@@ -1285,27 +1474,15 @@ where
         t: <Eqn as Op>::T,
         sens: &mut Eqn::V,
     ) -> Result<(), DiffsolError> {
-        let state = &self.state;
-        check_interpolate_shape(sens, &state.s)?;
+        self.interpolate_aug_inplace(t, &self.state.s, &self.state.sdiff, sens)
+    }
 
-        // no sensitivities to interpolate
-        if state.s.len() == 0 {
-            return Ok(());
-        }
-
-        if !check_interpolate_time(
-            t,
-            sens,
-            &state.s,
-            state.t,
-            state.h,
-            None,
-            self.is_state_modified,
-        )? {
-            return Ok(());
-        }
-        Self::interpolate_from_diff(t, &state.sdiff, state.t, state.h, state.order, sens);
-        Ok(())
+    fn interpolate_sens2_inplace(
+        &self,
+        t: <Eqn as Op>::T,
+        sens2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        self.interpolate_aug_inplace(t, &self.state.s2, &self.state.s2diff, sens2)
     }
 
     fn problem(&self) -> &'a OdeSolverProblem<Eqn> {
@@ -1363,6 +1540,24 @@ where
                 current_h,
                 order,
                 &mut state.ds,
+            );
+        }
+        if self.s2_op.is_some() {
+            Self::interpolate_from_diff(
+                t,
+                &state.s2diff,
+                current_t,
+                current_h,
+                order,
+                &mut state.s2,
+            );
+            Self::interpolate_derivative_from_diff(
+                t,
+                &state.s2diff,
+                current_t,
+                current_h,
+                order,
+                &mut state.ds2,
             );
         }
         state.t = t;
@@ -1433,6 +1628,9 @@ where
             }
             if let Some(s_op) = self.s_op.as_mut() {
                 s_op.set_c(self.state.h, self.alpha[self.state.order]);
+            }
+            if let Some(s2_op) = self.s2_op.as_mut() {
+                s2_op.set_c(self.state.h, self.alpha[self.state.order]);
             }
             self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
             self.prev_error_norm = None;
@@ -1672,6 +1870,11 @@ where
                 state
                     .ds
                     .axpy_v(inv_h, &state.sdiff.column(1), Eqn::T::zero());
+            }
+            if self.s2_op.is_some() {
+                state
+                    .ds2
+                    .axpy_v(inv_h, &state.s2diff.column(1), Eqn::T::zero());
             }
         }
 

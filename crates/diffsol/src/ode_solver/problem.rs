@@ -6,8 +6,8 @@ use crate::{
     AugmentedOdeEquationsImplicit, BacktrackingLineSearch, Bdf, BdfState, CheckpointingPath,
     Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixRef, OdeEquations,
     OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState, Op, RkState, Scalar, Sdirk,
-    SensEquations, Tableau, VectorRef,
+    OdeEquationsImplicitHessian, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState, Op,
+    RkState, Scalar, Sdirk, Sens2Equations, SensEquations, Tableau, VectorRef,
 };
 
 /// Options for the initial condition solver used to find consistent initial conditions
@@ -257,6 +257,10 @@ where
     /// If `None`, the sensitivities are with respect to each parameter, as for an identity matrix (see [`SensEquations`]).
     /// If you change the number of directions, also change the lanes of [`Self::sens_atol`].
     pub sens_seed: Option<Eqn::V>,
+    /// Pairs `(k, l)` of sensitivity directions for which to calculate the second-order forward
+    /// sensitivities `d²y/dp² [v_k, v_l]` (see [`crate::Sens2Equations`]). The indices are into the directions of
+    /// [`Self::sens_seed`], or into the parameters if there is no seed. If `None`, every pair with `k <= l` is used.
+    pub sens_pairs: Option<Vec<(usize, usize)>>,
     /// Relative tolerance for output equations, if outputs are being integrated and used in error control.
     pub out_rtol: Option<Eqn::T>,
     /// Absolute tolerance for output equations, if outputs are being integrated and used in error control.
@@ -608,6 +612,18 @@ where
         }
     }
 
+    /// The pairs of sensitivity directions for the second-order forward sensitivities:
+    /// [`Self::sens_pairs`], or every pair `(k, l)` with `k <= l` if it is `None`.
+    pub fn sens2_pairs(&self) -> Vec<(usize, usize)> {
+        match &self.sens_pairs {
+            Some(pairs) => pairs.clone(),
+            None => {
+                let n = self.nsens_directions();
+                (0..n).flat_map(|k| (k..n).map(move |l| (k, l))).collect()
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         eqn: Eqn,
@@ -638,6 +654,7 @@ where
             sens_atol,
             sens_rtol,
             sens_seed: None,
+            sens_pairs: None,
             t0,
             h0,
             integrate_out,
@@ -1289,6 +1306,215 @@ where
         tsit45_solver_adjoint_from_state,
         tsit45
     );
+}
+
+macro_rules! sdirk_solver_sens2_from_tableau {
+    ($method_sens2:ident, $method_solver_sens2:ident, $tableau:ident) => {
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
+            "sensitivities (see [`Sens2Equations`]), given the initial state.")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_solver_sens2<LS: LinearSolver<Eqn::M>>(
+            &self,
+            state: RkState<Eqn::V>,
+        ) -> Result<
+            Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
+            DiffsolError,
+        > {
+            self.sdirk_solver_sens2(state, Tableau::<Eqn::T>::$tableau())
+        }
+
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
+            "sensitivities (see [`Sens2Equations`]) and a consistent initial state.")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_sens2<LS: LinearSolver<Eqn::M>>(
+            &self,
+        ) -> Result<
+            Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
+            DiffsolError,
+        > {
+            let tableau = Tableau::<Eqn::T>::$tableau();
+            let state = self.rk_state_sens2_and_consistent::<LS>(&tableau)?;
+            self.sdirk_solver_sens2(state, tableau)
+        }
+    };
+}
+
+/// Solvers with second-order forward sensitivities, see [`Sens2Equations`].
+impl<Eqn> OdeSolverProblem<Eqn>
+where
+    Eqn: OdeEquationsImplicitHessian,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
+    /// Create a new state for the Bdf solver with first- and second-order forward sensitivities
+    /// (see [`Sens2Equations`]). This will provide a consistent initial state, so might require
+    /// solving a nonlinear system if a mass matrix is present.
+    pub fn bdf_state_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+    ) -> Result<BdfState<Eqn::V>, DiffsolError> {
+        let mut sens = SensEquations::new(self)?;
+        let mut sens2 = Sens2Equations::new(self)?;
+        BdfState::new_with_augmented2_and_consistent::<LS, _, _, _>(self, &mut sens, &mut sens2, 1)
+    }
+
+    /// Create a new BDF solver instance with first- and second-order forward sensitivities (see
+    /// [`Sens2Equations`]), given the initial state.
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: BdfState<Eqn::V>,
+    ) -> Result<
+        Bdf<
+            '_,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        Bdf::new_augmented2(
+            state,
+            self,
+            SensEquations::new(self)?,
+            Sens2Equations::new(self)?,
+            LS::default(),
+        )
+    }
+
+    /// Create a new BDF solver instance with first- and second-order forward sensitivities (see
+    /// [`Sens2Equations`]) and a consistent initial state.
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+    ) -> Result<
+        Bdf<
+            '_,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        let state = self.bdf_state_sens2::<LS>()?;
+        self.bdf_solver_sens2(state)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers with first- and second-order forward
+    /// sensitivities. This does not provide a consistent initial state for problems with a mass
+    /// matrix: use [Self::rk_state_sens2_and_consistent] for these problems.
+    pub fn rk_state_sens2(
+        &self,
+        tableau: &Tableau<Eqn::T>,
+    ) -> Result<RkState<Eqn::V>, DiffsolError> {
+        let mut sens = SensEquations::new(self)?;
+        let mut sens2 = Sens2Equations::new(self)?;
+        RkState::new_with_augmented2(self, &mut sens, &mut sens2, tableau.order())
+    }
+
+    /// Create a new state for the Runge-Kutta solvers with first- and second-order forward
+    /// sensitivities. This will provide a consistent initial state, so might require solving a
+    /// nonlinear system if a mass matrix is present.
+    pub fn rk_state_sens2_and_consistent<LS: LinearSolver<Eqn::M>>(
+        &self,
+        tableau: &Tableau<Eqn::T>,
+    ) -> Result<RkState<Eqn::V>, DiffsolError> {
+        let mut sens = SensEquations::new(self)?;
+        let mut sens2 = Sens2Equations::new(self)?;
+        RkState::new_with_augmented2_and_consistent::<LS, _, _, _>(
+            self,
+            &mut sens,
+            &mut sens2,
+            tableau.order(),
+        )
+    }
+
+    /// Create a new SDIRK solver instance with first- and second-order forward sensitivities
+    /// (see [`Sens2Equations`]) and a custom tableau.
+    #[allow(clippy::type_complexity)]
+    pub fn sdirk_solver_sens2<
+        LS: LinearSolver<Eqn::M>,
+        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
+    >(
+        &self,
+        state: RkState<Eqn::V, DM>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<Sdirk<'_, Eqn, LS, DM, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>, DiffsolError>
+    {
+        Sdirk::new_augmented2(
+            self,
+            state,
+            tableau,
+            LS::default(),
+            SensEquations::new(self)?,
+            Sens2Equations::new(self)?,
+        )
+    }
+
+    sdirk_solver_sens2_from_tableau!(tr_bdf2_sens2, tr_bdf2_solver_sens2, tr_bdf2);
+    sdirk_solver_sens2_from_tableau!(esdirk34_sens2, esdirk34_solver_sens2, esdirk34);
+
+    /// Create a new explicit Runge-Kutta solver instance with first- and second-order forward
+    /// sensitivities (see [`Sens2Equations`]) and a custom tableau.
+    pub fn explicit_rk_solver_sens2<DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>>(
+        &self,
+        state: RkState<Eqn::V, DM>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<
+        ExplicitRk<'_, Eqn, DM, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
+        DiffsolError,
+    > {
+        ExplicitRk::new_augmented2(
+            self,
+            state,
+            tableau,
+            SensEquations::new(self)?,
+            Sens2Equations::new(self)?,
+        )
+    }
+
+    /// Create a new TSIT45 explicit Runge-Kutta solver instance with first- and second-order
+    /// forward sensitivities (see [`Sens2Equations`]), given the initial state.
+    #[allow(clippy::type_complexity)]
+    pub fn tsit45_solver_sens2(
+        &self,
+        state: RkState<Eqn::V>,
+    ) -> Result<
+        ExplicitRk<
+            '_,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        self.explicit_rk_solver_sens2(state, Tableau::<Eqn::T>::tsit45())
+    }
+
+    /// Create a new TSIT45 explicit Runge-Kutta solver instance with first- and second-order
+    /// forward sensitivities (see [`Sens2Equations`]).
+    #[allow(clippy::type_complexity)]
+    pub fn tsit45_sens2(
+        &self,
+    ) -> Result<
+        ExplicitRk<
+            '_,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        let tableau = Tableau::<Eqn::T>::tsit45();
+        let state = self.rk_state_sens2(&tableau)?;
+        self.explicit_rk_solver_sens2(state, tableau)
+    }
 }
 
 /// A single point in the ODE solver solution, consisting of the state vector and time.
