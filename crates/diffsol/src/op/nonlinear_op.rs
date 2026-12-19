@@ -263,6 +263,71 @@ pub trait NonLinearOpHessian: NonLinearOpJacobian + NonLinearOpSens {
         self.hess_mul_inplace(x, t, u1, v1, u2, v2, &mut y);
         y
     }
+
+    /// Compute `y = F_xt u + F_pt v`, the time derivative of `F_x u + F_p v`.
+    ///
+    /// `u` has size [Op::nstates], `v` has size [Op::nparams], and `y` has size [Op::nout]. The
+    /// default implementation is a central difference in `t` of [NonLinearOpJacobian::jac_mul_inplace]
+    /// plus [NonLinearOpSens::sens_mul_inplace], with the step `h = (1 + |t|) * EPSILON^(1/3)`.
+    /// Override this method to supply an exact value.
+    fn hess_time_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        u: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    ) {
+        let h = (Self::T::one() + t.abs()) * Self::T::EPSILON.cbrt();
+        let ctx = y.context().clone();
+        let mut tmp = Self::V::zeros(self.nout(), ctx.clone());
+        let mut minus = Self::V::zeros(self.nout(), ctx);
+        // y = (F_x u + F_p v)(t + h)
+        self.jac_mul_inplace(x, t + h, u, y);
+        self.sens_mul_inplace(x, t + h, v, &mut tmp);
+        *y += &tmp;
+        // minus = (F_x u + F_p v)(t - h)
+        self.jac_mul_inplace(x, t - h, u, &mut minus);
+        self.sens_mul_inplace(x, t - h, v, &mut tmp);
+        minus += &tmp;
+        *y -= &minus;
+        *y *= scale(Self::T::one() / (h + h));
+    }
+
+    /// Compute `F_xt u + F_pt v` and return it. The result has the lanes of `u`. Use
+    /// [Self::hess_time_mul_inplace] for a non-allocating version.
+    fn hess_time_mul(&self, x: &Self::V, t: Self::T, u: &Self::V, v: &Self::V) -> Self::V {
+        let mut y = Self::V::zeros(self.nout(), u.context().clone());
+        self.hess_time_mul_inplace(x, t, u, v, &mut y);
+        y
+    }
+
+    /// Compute the second partial time derivative `y = F_tt(x, t)`.
+    ///
+    /// The default implementation is the central second difference
+    /// `(F(t + h) - 2 F(t) + F(t - h)) / h²`, with the step `h = (1 + |t|) * EPSILON^(1/4)`,
+    /// which balances the truncation and round-off errors. Override this method to supply an
+    /// exact value.
+    fn time_partial2_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+        let h = (Self::T::one() + t.abs()) * Self::T::EPSILON.sqrt().sqrt();
+        let ctx = y.context().clone();
+        let mut mid = Self::V::zeros(self.nout(), ctx.clone());
+        let mut minus = Self::V::zeros(self.nout(), ctx);
+        self.call_inplace(x, t + h, y);
+        self.call_inplace(x, t, &mut mid);
+        self.call_inplace(x, t - h, &mut minus);
+        *y += &minus;
+        y.axpy(-(Self::T::one() + Self::T::one()), &mid, Self::T::one());
+        *y *= scale(Self::T::one() / (h * h));
+    }
+
+    /// Compute `F_tt(x, t)` and return it. Use [Self::time_partial2_inplace] for a
+    /// non-allocating version.
+    fn time_partial2(&self, x: &Self::V, t: Self::T) -> Self::V {
+        let mut y = Self::V::zeros(self.nout(), x.context().clone());
+        self.time_partial2_inplace(x, t, &mut y);
+        y
+    }
 }
 
 /// The state part of the second derivatives of the operator `F(x, p, t)`, in
@@ -316,8 +381,8 @@ pub trait NonLinearOpSensHessianAdjoint: NonLinearOpSensAdjoint {
 mod tests {
     use crate::{
         context::nalgebra::NalgebraContext, matrix::dense_nalgebra_serial::NalgebraMat,
-        DenseMatrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-        NonLinearOpSensAdjoint, Op, Vector,
+        DenseMatrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpJacobian,
+        NonLinearOpSens, NonLinearOpSensAdjoint, Op, Vector,
     };
 
     type M = NalgebraMat<f64>;
@@ -518,5 +583,101 @@ mod tests {
             &crate::NalgebraVec::from_vec(vec![1.0, -3.0], NalgebraContext::default()),
             1e-8,
         );
+    }
+
+    /// `F(x, p, t) = sin(t) x ∘ p`, with the finite-difference defaults for the time-mixed
+    /// second derivatives.
+    struct SinTimeOp {
+        ctx: NalgebraContext,
+        p: [f64; 2],
+    }
+
+    impl Op for SinTimeOp {
+        type T = f64;
+        type V = crate::NalgebraVec<f64>;
+        type M = M;
+        type C = NalgebraContext;
+
+        fn context(&self) -> &Self::C {
+            &self.ctx
+        }
+        fn nstates(&self) -> usize {
+            2
+        }
+        fn nout(&self) -> usize {
+            2
+        }
+        fn nparams(&self) -> usize {
+            2
+        }
+    }
+
+    impl NonLinearOp for SinTimeOp {
+        fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+            for (i, &p) in self.p.iter().enumerate() {
+                y.set_index(i, t.sin() * x.get_index(i) * p);
+            }
+        }
+    }
+
+    impl NonLinearOpJacobian for SinTimeOp {
+        fn jac_mul_inplace(&self, _x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
+            for (i, &p) in self.p.iter().enumerate() {
+                y.set_index(i, t.sin() * v.get_index(i) * p);
+            }
+        }
+    }
+
+    impl NonLinearOpSens for SinTimeOp {
+        fn sens_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
+            for i in 0..2 {
+                y.set_index(i, t.sin() * x.get_index(i) * v.get_index(i));
+            }
+        }
+    }
+
+    impl NonLinearOpHessian for SinTimeOp {
+        fn hess_mul_inplace(
+            &self,
+            _x: &Self::V,
+            t: Self::T,
+            u1: &Self::V,
+            v1: &Self::V,
+            u2: &Self::V,
+            v2: &Self::V,
+            y: &mut Self::V,
+        ) {
+            for i in 0..2 {
+                let d = u1.get_index(i) * v2.get_index(i) + u2.get_index(i) * v1.get_index(i);
+                y.set_index(i, t.sin() * d);
+            }
+        }
+    }
+
+    #[test]
+    fn nonlinear_op_hessian_time_defaults_use_finite_differences() {
+        let op = SinTimeOp {
+            ctx: NalgebraContext::default(),
+            p: [1.5, -0.5],
+        };
+        let ctx = NalgebraContext::default();
+        let x = crate::NalgebraVec::from_vec(vec![1.0, 2.0], ctx);
+        let u = crate::NalgebraVec::from_vec(vec![0.3, -0.7], ctx);
+        let v = crate::NalgebraVec::from_vec(vec![-1.1, 0.4], ctx);
+        let t: f64 = 0.8;
+
+        // F_xt u + F_pt v = cos(t) (u ∘ p + x ∘ v)
+        let expected: Vec<f64> = (0..2)
+            .map(|i| t.cos() * (u.get_index(i) * op.p[i] + x.get_index(i) * v.get_index(i)))
+            .collect();
+        op.hess_time_mul(&x, t, &u, &v)
+            .assert_eq_st(&crate::NalgebraVec::from_vec(expected, ctx), 1e-7);
+
+        // F_tt = -sin(t) x ∘ p
+        let expected: Vec<f64> = (0..2)
+            .map(|i| -t.sin() * x.get_index(i) * op.p[i])
+            .collect();
+        op.time_partial2(&x, t)
+            .assert_eq_st(&crate::NalgebraVec::from_vec(expected, ctx), 1e-5);
     }
 }
