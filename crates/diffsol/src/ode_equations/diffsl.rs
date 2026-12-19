@@ -3900,7 +3900,7 @@ mod tests {
         fn diffsl_second_order_sensitivities_through_resets() {
             use crate::{
                 ode_equations::test_models::hessian_models::{model_problem, LogisticReset},
-                DefaultSolver, DenseMatrix, OdeBuilder, SecondOrderSensitivitiesOdeSolverMethod,
+                DefaultSolver, DenseMatrix, OdeBuilder, Sensitivities2OdeSolverMethod,
             };
             type M = crate::NalgebraMat<f64>;
             type Ls = <M as DefaultSolver>::LS;

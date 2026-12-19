@@ -1,5 +1,5 @@
 //! Dense output of the second-order forward sensitivities. See
-//! [`SecondOrderSensitivitiesOdeSolverMethod`].
+//! [`Sensitivities2OdeSolverMethod`].
 
 use crate::{
     error::DiffsolError,
@@ -28,7 +28,7 @@ pub type DenseSecondOrderSensitivities<V, T> = (
 
 /// A solver of the main equations, the first-order forward sensitivities
 /// ([`SensEquations`]) and the second-order forward sensitivities ([`Sens2Equations`]).
-pub trait SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>:
+pub trait Sensitivities2OdeSolverMethod<'a, Eqn>:
     AugmentedOdeSolverMethod<'a, Eqn, SensEquations<'a, Eqn>>
 where
     Eqn: OdeEquationsImplicitHessian + 'a,
@@ -227,7 +227,7 @@ where
     }
 }
 
-impl<'a, M, Eqn, LS> SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>
+impl<'a, M, Eqn, LS> Sensitivities2OdeSolverMethod<'a, Eqn>
     for Bdf<'a, Eqn, LS, M, SensEquations<'a, Eqn>, Sens2Equations<'a, Eqn>>
 where
     Eqn: OdeEquationsImplicitHessian + 'a,
@@ -243,7 +243,7 @@ where
     }
 }
 
-impl<'a, M, Eqn, LS> SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>
+impl<'a, M, Eqn, LS> Sensitivities2OdeSolverMethod<'a, Eqn>
     for Sdirk<'a, Eqn, LS, M, SensEquations<'a, Eqn>, Sens2Equations<'a, Eqn>>
 where
     Eqn: OdeEquationsImplicitHessian + 'a,
@@ -259,7 +259,7 @@ where
     }
 }
 
-impl<'a, Eqn, M> SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>
+impl<'a, Eqn, M> Sensitivities2OdeSolverMethod<'a, Eqn>
     for ExplicitRk<'a, Eqn, M, SensEquations<'a, Eqn>, Sens2Equations<'a, Eqn>>
 where
     Eqn: OdeEquationsImplicitHessian + 'a,
@@ -286,8 +286,8 @@ mod tests {
         },
         Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, FaerMat, Matrix, NalgebraMat,
         OdeBuilder, OdeEquationsImplicitHessian, OdeSolverMethod, OdeSolverProblem,
-        SecondOrderSensitivitiesOdeSolverMethod, SensitivitiesOdeSolverMethod, Tableau, Vector,
-        VectorRef, VectorView,
+        Sensitivities2OdeSolverMethod, SensitivitiesOdeSolverMethod, Tableau, Vector, VectorRef,
+        VectorView,
     };
 
     type M = NalgebraMat<f64>;
@@ -314,7 +314,7 @@ mod tests {
     where
         Eqn: OdeEquationsImplicitHessian<T = f64> + 'a,
         Eqn::V: DefaultDenseMatrix<T = f64>,
-        S: SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>,
+        S: Sensitivities2OdeSolverMethod<'a, Eqn>,
     {
         let (ys, sens, sens2, _) = solver
             .solve_dense_second_order_sensitivities(t_eval)
