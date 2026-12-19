@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.3...diffsol-v0.21.0) - 2026-12-19
+
+### Added
+
+- *(diffsol)* forward-over-forward sensitivities ([#512](https://github.com/martinjrobins/diffsol/pull/512))
+- *(diffsol)* diffsl equations impl second order gradient traits ([#511](https://github.com/martinjrobins/diffsol/pull/511))
+- *(diffsol)* hessian traits for second order gradients ([#509](https://github.com/martinjrobins/diffsol/pull/509))
+- *(diffsol)* generalise forward sensitivities to over a set of user-defined directions ([#506](https://github.com/martinjrobins/diffsol/pull/506))
+- *(diffsol-c)* [**breaking**] add cuda backend ([#505](https://github.com/martinjrobins/diffsol/pull/505))
+- *(diffsol)* set_consistent rejects a mass matrix with off-diagonal non-zeros for algebraic block ([#503](https://github.com/martinjrobins/diffsol/pull/503))
+- *(diffsol)* [**breaking**] time partial now a provided method on the nonlinear op trait
+- *(diffsol)* [**breaking**] consistantly set dy, ds, dg in IC and resets ([#498](https://github.com/martinjrobins/diffsol/pull/498))
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+- *(diffsol, diffsol-c)* validate tolerances each >= 0, either > 0, and finite ([#496](https://github.com/martinjrobins/diffsol/pull/496))
+- add maximum adaptive timestep ([#442](https://github.com/martinjrobins/diffsol/pull/442))
+- *(diffsol)* make BacktrackingLineSearch::line_search pub ([#494](https://github.com/martinjrobins/diffsol/pull/494))
+- *(diffsol-la)* [**breaking**] un-deprecate cuda backend and align to cuda-oxide kernels ([#477](https://github.com/martinjrobins/diffsol/pull/477))
+
+### Fixed
+
+- hessian checker uses M::T instead of f64 ([#510](https://github.com/martinjrobins/diffsol/pull/510))
+- *(diffsol-la)* [**breaking**] return on error on linear solver factorisation failure ([#483](https://github.com/martinjrobins/diffsol/pull/483))
+
 ## [0.20.3](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.2...diffsol-v0.20.3) - 2026-12-01
 
 ### Fixed

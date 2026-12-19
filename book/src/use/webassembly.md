@@ -35,7 +35,7 @@ And add the necessary dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 yew = { version = "0.21.0", features = ["csr"] }
-diffsol = { version = "0.20", features = [] }
+diffsol = { version = "0.21", features = [] }
 nalgebra = "0.35"
 yew-plotly = "0.3.0"
 web-sys = "0.3.77"

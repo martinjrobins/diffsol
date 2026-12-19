@@ -31,8 +31,8 @@ missing_safety_doc = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
 [workspace.dependencies]
-diffsol-la = { path = "crates/diffsol-la", version = "0.3.1", default-features = false }
-diffsol-nl = { path = "crates/diffsol-nl", version = "0.4.0", default-features = false }
+diffsol-la = { path = "crates/diffsol-la", version = "0.4.0", default-features = false }
+diffsol-nl = { path = "crates/diffsol-nl", version = "0.5.0", default-features = false }
 nalgebra = "0.35"
 faer = { version = "0.24", default-features = false, features = [
   "std",
