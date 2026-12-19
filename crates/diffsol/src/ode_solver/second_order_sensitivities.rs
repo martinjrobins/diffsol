@@ -1,0 +1,777 @@
+//! Dense output of the second-order forward sensitivities. See
+//! [`SecondOrderSensitivitiesOdeSolverMethod`].
+
+use crate::{
+    error::DiffsolError,
+    matrix::MatrixRef,
+    ode_equations::{
+        augmented_channel,
+        sens2_equations::{add_pair_hessian, PairLanes, PairTemps},
+        sens_equations::ParamTerm,
+    },
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Bdf, Context,
+    DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixCommon, NonLinearOp,
+    NonLinearOpJacobian, OdeEquationsImplicitHessian, OdeSolverProblem, OdeSolverStopReason, Op,
+    Sdirk, Sens2Equations, SensEquations, Vector, VectorRef, VectorViewMut,
+};
+
+/// The dense output of a solve with second-order sensitivities: the solution, the first-order
+/// sensitivities (one matrix per direction), the second-order sensitivities (one matrix per
+/// pair) and the reason the solve stopped.
+pub type DenseSecondOrderSensitivities<V, T> = (
+    <V as DefaultDenseMatrix>::M,
+    Vec<<V as DefaultDenseMatrix>::M>,
+    Vec<<V as DefaultDenseMatrix>::M>,
+    OdeSolverStopReason<T>,
+);
+
+/// A solver of the main equations, the first-order forward sensitivities
+/// ([`SensEquations`]) and the second-order forward sensitivities ([`Sens2Equations`]).
+pub trait SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>:
+    AugmentedOdeSolverMethod<'a, Eqn, SensEquations<'a, Eqn>>
+where
+    Eqn: OdeEquationsImplicitHessian + 'a,
+{
+    /// The second-order sensitivity equations of the solver.
+    fn sens2_eqn(&self) -> &Sens2Equations<'a, Eqn>;
+
+    /// Solve the ODE, the forward sensitivity equations and the second-order forward
+    /// sensitivity equations (see [`Sens2Equations`]) from the current time to
+    /// `t_eval[t_eval.len()-1]`, and evaluate them at the times in `t_eval`.
+    ///
+    /// # Returns
+    /// A tuple `(ode_solution, sensitivities, second_order_sensitivities, stop_reason)`:
+    /// - `ode_solution` has one column per time in `t_eval` and one row per output (or per
+    ///   state if there is no output function).
+    /// - `sensitivities` has one matrix of the same shape for each sensitivity direction `v_k`:
+    ///   `d(out)/dp v_k`.
+    /// - `second_order_sensitivities` has one matrix of the same shape for each pair `(k, l)` of
+    ///   [`OdeSolverProblem::sens2_pairs`]: `d²(out)/dp² [v_k, v_l]`.
+    ///
+    /// If a root function is given and a root is found, the solve stops at the root, and the
+    /// last column holds the values at the root time (which may not be in `t_eval`).
+    fn solve_dense_second_order_sensitivities(
+        &mut self,
+        t_eval: &[Eqn::T],
+    ) -> Result<DenseSecondOrderSensitivities<Eqn::V, Eqn::T>, DiffsolError>
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let t0 = self.state().t;
+        if t_eval.is_empty() || t_eval.windows(2).any(|w| w[0] > w[1]) || t_eval[0] < t0 {
+            return Err(ode_solver_error!(InvalidTEval));
+        }
+        let problem = self.problem();
+        let sens_eqn = self.augmented_eqn().unwrap();
+        let lanes = self.sens2_eqn().lanes();
+        let nrows = problem
+            .eqn
+            .out()
+            .map(|out| out.nout())
+            .unwrap_or_else(|| problem.eqn.rhs().nout());
+        let ctx = problem.context().clone();
+        let mut ret = ctx.dense_mat_zeros::<Eqn::V>(nrows, t_eval.len());
+        let mut ret_sens =
+            vec![ctx.dense_mat_zeros::<Eqn::V>(nrows, t_eval.len()); lanes.ndirections()];
+        let mut ret_sens2 =
+            vec![ctx.dense_mat_zeros::<Eqn::V>(nrows, t_eval.len()); lanes.npairs()];
+        let mut out = Sens2Writer::new(problem, sens_eqn, lanes);
+        let nstates = problem.eqn.rhs().nstates();
+        let mut y = Eqn::V::zeros(nstates, ctx.clone());
+        let mut s = Eqn::V::zeros(nstates, sens_eqn.aug_context().clone());
+        let mut w = lanes.pair_zeros(nstates);
+
+        self.set_stop_time(t_eval[t_eval.len() - 1])?;
+        let mut col = 0;
+        let stop_reason = loop {
+            let stop_reason = self.step()?;
+            let t_current = match stop_reason {
+                OdeSolverStopReason::RootFound(t, _) => t,
+                _ => self.state().t,
+            };
+            while col < t_eval.len() && t_eval[col] <= t_current {
+                let t = t_eval[col];
+                self.interpolate_inplace(t, &mut y)?;
+                self.interpolate_sens_inplace(t, &mut s)?;
+                self.interpolate_sens2_inplace(t, &mut w)?;
+                out.write(
+                    self.sens2_eqn().lanes(),
+                    (&y, &s, &w),
+                    t,
+                    col,
+                    &mut ret,
+                    &mut ret_sens,
+                    &mut ret_sens2,
+                );
+                col += 1;
+            }
+            match stop_reason {
+                OdeSolverStopReason::InternalTimestep => {}
+                OdeSolverStopReason::TstopReached => {
+                    assert!(
+                        col == t_eval.len(),
+                        "Solver reached stop time before consuming all t_eval points, this should not happen"
+                    );
+                    break stop_reason;
+                }
+                OdeSolverStopReason::RootFound(t_root, _) => {
+                    self.state_mut_back(t_root)?;
+                    break stop_reason;
+                }
+            }
+        };
+
+        if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
+            if col < t_eval.len() {
+                let state = self.state();
+                out.write(
+                    self.sens2_eqn().lanes(),
+                    (state.y, state.s, state.s2),
+                    state.t,
+                    col,
+                    &mut ret,
+                    &mut ret_sens,
+                    &mut ret_sens2,
+                );
+                if col + 1 < ret.ncols() {
+                    ret.resize_cols(col + 1);
+                    for m in ret_sens.iter_mut().chain(ret_sens2.iter_mut()) {
+                        m.resize_cols(col + 1);
+                    }
+                }
+            }
+        }
+        Ok((ret, ret_sens, ret_sens2, stop_reason))
+    }
+}
+
+/// Writes the solution and its first- and second-order sensitivities, or those of the output
+/// function, into the columns of dense matrices.
+struct Sens2Writer<'p, Eqn>
+where
+    Eqn: OdeEquationsImplicitHessian,
+{
+    problem: &'p OdeSolverProblem<Eqn>,
+    /// the parameter term `g_p v_k` of the output function
+    out_sens: ParamTerm<'p, Eqn::M>,
+    /// one output, at the problem's batch count
+    tmp_nout: Eqn::V,
+    /// one state, at the problem's batch count
+    tmp_nstates: Eqn::V,
+    /// one output per (batch, first-order direction)
+    tmp_sens_out: Eqn::V,
+    /// one output per (batch, pair)
+    tmp_pair_out: Eqn::V,
+    tmp_pairs: PairTemps<Eqn::V>,
+}
+
+impl<'p, Eqn> Sens2Writer<'p, Eqn>
+where
+    Eqn: OdeEquationsImplicitHessian,
+{
+    fn new(
+        problem: &'p OdeSolverProblem<Eqn>,
+        sens_eqn: &SensEquations<'_, Eqn>,
+        lanes: &PairLanes<Eqn::V>,
+    ) -> Self {
+        let ctx = problem.context().clone();
+        let nstates = problem.eqn.rhs().nstates();
+        let nout = problem.eqn.out().map(|out| out.nout()).unwrap_or(0);
+        Self {
+            problem,
+            out_sens: ParamTerm::for_out(problem),
+            tmp_nout: Eqn::V::zeros(nout, ctx.clone()),
+            tmp_nstates: Eqn::V::zeros(nstates, ctx),
+            tmp_sens_out: Eqn::V::zeros(nout, sens_eqn.aug_context().clone()),
+            tmp_pair_out: lanes.pair_zeros(nout),
+            tmp_pairs: PairTemps::new(lanes, nstates, nout),
+        }
+    }
+
+    /// Write column `col` from the state `y`, the first-order sensitivities `s` and the
+    /// second-order sensitivities `w` at time `t`.
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        lanes: &PairLanes<Eqn::V>,
+        (y, s, w): (&Eqn::V, &Eqn::V, &Eqn::V),
+        t: Eqn::T,
+        col: usize,
+        ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
+        ret_sens: &mut [<Eqn::V as DefaultDenseMatrix>::M],
+        ret_sens2: &mut [<Eqn::V as DefaultDenseMatrix>::M],
+    ) where
+        Eqn::V: DefaultDenseMatrix,
+    {
+        let (s, w, tmp) = match self.problem.eqn.out() {
+            Some(out) => {
+                out.call_inplace(y, t, &mut self.tmp_nout);
+                ret.column_mut(col).copy_from(&self.tmp_nout);
+                // g_y s_k + g_p v_k
+                out.jac_mul_inplace(y, t, s, &mut self.tmp_sens_out);
+                self.out_sens.update(&out, y, t);
+                self.out_sens.add_to(&mut self.tmp_sens_out);
+                // g_y w + D²g[(s_k, v_k), (s_l, v_l)]
+                out.jac_mul_inplace(y, t, w, &mut self.tmp_pair_out);
+                add_pair_hessian(
+                    &out,
+                    lanes,
+                    y,
+                    t,
+                    s,
+                    &mut self.tmp_pair_out,
+                    &mut self.tmp_pairs,
+                );
+                (&self.tmp_sens_out, &self.tmp_pair_out, &mut self.tmp_nout)
+            }
+            None => {
+                ret.column_mut(col).copy_from(y);
+                (s, w, &mut self.tmp_nstates)
+            }
+        };
+        for (src, ret) in [(s, ret_sens), (w, ret_sens2)] {
+            let nchannels = ret.len();
+            for (c, m) in ret.iter_mut().enumerate() {
+                augmented_channel(src, nchannels, c, tmp);
+                m.column_mut(col).copy_from(&*tmp);
+            }
+        }
+    }
+}
+
+impl<'a, M, Eqn, LS> SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>
+    for Bdf<'a, Eqn, LS, M, SensEquations<'a, Eqn>, Sens2Equations<'a, Eqn>>
+where
+    Eqn: OdeEquationsImplicitHessian + 'a,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+    LS: LinearSolver<Eqn::M>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T>,
+{
+    fn sens2_eqn(&self) -> &Sens2Equations<'a, Eqn> {
+        self.augmented2_eqn()
+            .expect("a second-order sensitivity solver has second augmented equations")
+    }
+}
+
+impl<'a, M, Eqn, LS> SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>
+    for Sdirk<'a, Eqn, LS, M, SensEquations<'a, Eqn>, Sens2Equations<'a, Eqn>>
+where
+    Eqn: OdeEquationsImplicitHessian + 'a,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    LS: LinearSolver<Eqn::M>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
+    fn sens2_eqn(&self) -> &Sens2Equations<'a, Eqn> {
+        self.augmented2_eqn()
+            .expect("a second-order sensitivity solver has second augmented equations")
+    }
+}
+
+impl<'a, Eqn, M> SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>
+    for ExplicitRk<'a, Eqn, M, SensEquations<'a, Eqn>, Sens2Equations<'a, Eqn>>
+where
+    Eqn: OdeEquationsImplicitHessian + 'a,
+    M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+{
+    fn sens2_eqn(&self) -> &Sens2Equations<'a, Eqn> {
+        self.augmented2_eqn()
+            .expect("a second-order sensitivity solver has second augmented equations")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        matrix::MatrixRef,
+        ode_equations::test_models::{
+            ad_test_model::ad_test_problem,
+            hessian_models::{model_problem, HessModel, Logistic, ModelEqn, Robertson},
+        },
+        Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, FaerMat, Matrix, NalgebraMat,
+        OdeBuilder, OdeEquationsImplicitHessian, OdeSolverProblem,
+        SecondOrderSensitivitiesOdeSolverMethod, SensitivitiesOdeSolverMethod, Tableau, Vector,
+        VectorRef, VectorView,
+    };
+
+    type M = NalgebraMat<f64>;
+
+    /// The columns of a dense matrix: `[time][row]`
+    type Cols = Vec<Vec<f64>>;
+
+    fn cols<D: DenseMatrix<T = f64>>(m: &D) -> Cols {
+        (0..m.ncols())
+            .map(|i| m.column(i).into_owned().clone_as_vec())
+            .collect()
+    }
+
+    /// The result of a solve: the solution, the first-order sensitivities `[direction]` and the
+    /// second-order sensitivities `[pair]`, and the number of steps.
+    struct Solve2 {
+        ys: Cols,
+        sens: Vec<Cols>,
+        sens2: Vec<Cols>,
+        nsteps: usize,
+    }
+
+    fn solve2<'a, Eqn, S>(mut solver: S, t_eval: &[f64]) -> Solve2
+    where
+        Eqn: OdeEquationsImplicitHessian<T = f64> + 'a,
+        Eqn::V: DefaultDenseMatrix<T = f64>,
+        S: SecondOrderSensitivitiesOdeSolverMethod<'a, Eqn>,
+    {
+        let (ys, sens, sens2, _) = solver
+            .solve_dense_second_order_sensitivities(t_eval)
+            .unwrap();
+        Solve2 {
+            ys: cols(&ys),
+            sens: sens.iter().map(cols).collect(),
+            sens2: sens2.iter().map(cols).collect(),
+            nsteps: solver.get_statistics().number_of_steps,
+        }
+    }
+
+    /// The second-order sensitivities of every solver (the explicit one only with no mass
+    /// matrix).
+    fn solve_all<Eqn>(
+        problem: &OdeSolverProblem<Eqn>,
+        t_eval: &[f64],
+    ) -> Vec<(&'static str, Solve2)>
+    where
+        Eqn: OdeEquationsImplicitHessian<T = f64>,
+        Eqn::M: DefaultSolver,
+        Eqn::V: DefaultDenseMatrix<T = f64, C = Eqn::C>,
+        for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+        for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+    {
+        type Ls<Eqn> = <<Eqn as crate::Op>::M as DefaultSolver>::LS;
+        let mut ret = vec![
+            (
+                "bdf",
+                solve2(problem.bdf_sens2::<Ls<Eqn>>().unwrap(), t_eval),
+            ),
+            (
+                "tr_bdf2",
+                solve2(problem.tr_bdf2_sens2::<Ls<Eqn>>().unwrap(), t_eval),
+            ),
+            (
+                "esdirk34",
+                solve2(problem.esdirk34_sens2::<Ls<Eqn>>().unwrap(), t_eval),
+            ),
+        ];
+        if problem.eqn.mass().is_none() {
+            ret.push(("tsit45", solve2(problem.tsit45_sens2().unwrap(), t_eval)));
+        }
+        ret
+    }
+
+    /// Check that `actual` is `expected` to `rtol` of the largest value of `expected`.
+    fn assert_close(name: &str, actual: &Cols, expected: &Cols, rtol: f64) {
+        let size = expected
+            .iter()
+            .flatten()
+            .fold(0.0f64, |m, v| m.max(v.abs()));
+        assert_eq!(actual.len(), expected.len(), "{name}");
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            for (j, (a, e)) in a.iter().zip(e).enumerate() {
+                assert!(
+                    (a - e).abs() <= rtol * size + 1e-12,
+                    "{name}: time {i}, row {j}: {a} != {e} (size {size})"
+                );
+            }
+        }
+    }
+
+    /// The output `g = y^2` of the logistic model in closed form, with its first and second
+    /// derivatives wrt the parameters from central differences.
+    fn logistic_reference(p: &[f64], t_eval: &[f64]) -> (Cols, Vec<Cols>, Vec<Cols>) {
+        let g = |p: &[f64], t: f64| Logistic::solution(p, t).powi(2);
+        let shift = |p: &[f64], d: &[(usize, f64)]| {
+            let mut p = p.to_vec();
+            for &(i, h) in d {
+                p[i] += h;
+            }
+            p
+        };
+        let at = |f: &dyn Fn(f64) -> f64| t_eval.iter().map(|&t| vec![f(t)]).collect::<Cols>();
+        let ys = at(&|t| g(p, t));
+        let h = 1e-5;
+        let sens = (0..3)
+            .map(|k| {
+                at(&|t| (g(&shift(p, &[(k, h)]), t) - g(&shift(p, &[(k, -h)]), t)) / (2.0 * h))
+            })
+            .collect();
+        let h = 1e-4;
+        let pairs: Vec<_> = (0..3).flat_map(|k| (k..3).map(move |l| (k, l))).collect();
+        let sens2 = pairs
+            .iter()
+            .map(|&(k, l)| {
+                at(&|t| {
+                    let gs = |a: f64, b: f64| g(&shift(p, &[(k, a), (l, b)]), t);
+                    (gs(h, h) - gs(h, -h) - gs(-h, h) + gs(-h, -h)) / (4.0 * h * h)
+                })
+            })
+            .collect();
+        (ys, sens, sens2)
+    }
+
+    fn check_logistic<Mat>()
+    where
+        Mat: Matrix<T = f64> + DefaultSolver,
+        Mat::V: DefaultDenseMatrix<T = f64, C = Mat::C>,
+        for<'b> &'b Mat::V: VectorRef<Mat::V>,
+        for<'b> &'b Mat: MatrixRef<Mat>,
+    {
+        let p = [1.0, 2.0, 0.3];
+        let t_eval = [0.0, 1.0, 3.0, 6.0];
+        let problem = model_problem::<Logistic, Mat>(&p, 1e-10, 1e-10);
+        let (ys, sens, sens2) = logistic_reference(&p, &t_eval);
+        for (name, s) in solve_all(&problem, &t_eval) {
+            assert_close(name, &s.ys, &ys, 1e-6);
+            assert_eq!(s.sens.len(), 3);
+            assert_eq!(s.sens2.len(), 6);
+            for (a, e) in s.sens.iter().zip(&sens) {
+                assert_close(name, a, e, 1e-5);
+            }
+            for (a, e) in s.sens2.iter().zip(&sens2) {
+                assert_close(name, a, e, 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn logistic_matches_closed_form() {
+        check_logistic::<NalgebraMat<f64>>();
+        check_logistic::<FaerMat<f64>>();
+    }
+
+    /// The pairs `(0, 1)` and `(1, 0)` give the same second-order sensitivity.
+    #[test]
+    fn symmetric_pairs() {
+        let mut problem = model_problem::<Logistic, M>(&[1.0, 2.0, 0.3], 1e-10, 1e-10);
+        problem.sens_pairs = Some(vec![(0, 1), (1, 0), (2, 1), (1, 2)]);
+        for (name, s) in solve_all(&problem, &[0.5, 2.0, 5.0]) {
+            assert_eq!(s.sens2.len(), 4);
+            assert_close(name, &s.sens2[0], &s.sens2[1], 1e-12);
+            assert_close(name, &s.sens2[2], &s.sens2[3], 1e-12);
+        }
+    }
+
+    /// Set the seed of `problem` to the directions `p_k e_k`, so that each direction is a relative
+    /// change of one parameter.
+    fn set_relative_seed<D: HessModel>(problem: &mut OdeSolverProblem<ModelEqn<D, M>>, p: &[f64]) {
+        let np = p.len();
+        let seed = (0..np)
+            .flat_map(|k| (0..np).map(move |i| if i == k { p[k] } else { 0.0 }))
+            .collect();
+        let ctx = problem.context().clone_with_nbatch(np).unwrap();
+        problem.sens_seed = Some(<M as crate::MatrixCommon>::V::from_vec(seed, ctx));
+    }
+
+    /// The first-order sensitivities from BDF, `[direction][time][row]`.
+    fn bdf_sens<Eqn>(problem: &OdeSolverProblem<Eqn>, t_eval: &[f64]) -> Vec<Cols>
+    where
+        Eqn: OdeEquationsImplicitHessian<
+            T = f64,
+            M = M,
+            V = <M as crate::MatrixCommon>::V,
+            C = <M as crate::MatrixCommon>::C,
+        >,
+    {
+        let mut solver = problem.bdf_sens::<<M as DefaultSolver>::LS>().unwrap();
+        let (_, sens, _) = solver.solve_dense_sensitivities(t_eval).unwrap();
+        sens.iter().map(cols).collect()
+    }
+
+    /// Check the second-order sensitivities from BDF against central differences of the
+    /// first-order sensitivities: `w_kl = (s_k(p + h dp_l) - s_k(p - h dp_l)) / 2h`, where
+    /// `dp_l` is the direction `l` (with the seed `seed` held fixed) or `e_l` without a seed.
+    fn check_against_fd<Eqn>(
+        name: &str,
+        make: impl Fn(&[f64]) -> OdeSolverProblem<Eqn>,
+        p: &[f64],
+        directions: &[Vec<f64>],
+        t_eval: &[f64],
+        steps: &[f64],
+        rtol: f64,
+    ) where
+        Eqn: OdeEquationsImplicitHessian<
+            T = f64,
+            M = M,
+            V = <M as crate::MatrixCommon>::V,
+            C = <M as crate::MatrixCommon>::C,
+        >,
+    {
+        let problem = make(p);
+        let s = solve2(
+            problem.bdf_sens2::<<M as DefaultSolver>::LS>().unwrap(),
+            t_eval,
+        );
+        let base = bdf_sens(&problem, t_eval);
+        for (j, sens) in s.sens.iter().enumerate() {
+            assert_close(&format!("{name}: sens {j}"), sens, &base[j], 1e-8);
+        }
+        let pairs = problem.sens2_pairs();
+        assert_eq!(pairs.len(), s.sens2.len());
+        for (pair, w) in pairs.iter().zip(&s.sens2) {
+            let (k, l) = *pair;
+            let h = steps[l];
+            let shifted = |e: f64| {
+                let p: Vec<f64> = p
+                    .iter()
+                    .zip(&directions[l])
+                    .map(|(p, d)| p + e * d)
+                    .collect();
+                bdf_sens(&make(&p), t_eval).swap_remove(k)
+            };
+            let (sp, sm) = (shifted(h), shifted(-h));
+            let fd: Cols = sp
+                .iter()
+                .zip(&sm)
+                .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b) / (2.0 * h)).collect())
+                .collect();
+            assert_close(&format!("{name}: pair {pair:?}"), w, &fd, rtol);
+        }
+    }
+
+    fn unit_directions(n: usize) -> Vec<Vec<f64>> {
+        (0..n)
+            .map(|k| (0..n).map(|i| if i == k { 1.0 } else { 0.0 }).collect())
+            .collect()
+    }
+
+    #[test]
+    fn ad_test_model_matches_finite_differences() {
+        let p = [0.04, 3e2, 1.1];
+        for dae in [false, true] {
+            let make = |p: &[f64]| ad_test_problem::<M>([p[0], p[1], p[2]], dae, 1e-11);
+            // no seed: the directions are the unit vectors, so the step is scaled for each
+            // parameter by a seed of steps
+            check_against_fd(
+                if dae { "dae" } else { "ode" },
+                make,
+                &p,
+                &unit_directions(3),
+                &[0.5, 2.0, 5.0],
+                &[1e-4 * p[0], 1e-4 * p[1], 1e-4 * p[2]],
+                1e-4,
+            );
+        }
+    }
+
+    #[test]
+    fn robertson_matches_finite_differences() {
+        let p = [0.04, 1e4, 3e7];
+        let t_eval = [0.4, 4.0, 40.0, 400.0];
+        // the seed is relative to the base parameters, and is held fixed when p changes
+        let directions: Vec<Vec<f64>> = unit_directions(3)
+            .into_iter()
+            .zip(p)
+            .map(|(d, p)| d.iter().map(|d| d * p).collect())
+            .collect();
+        fn make<const DAE: bool>(
+            p: &[f64],
+            base: &[f64],
+        ) -> OdeSolverProblem<ModelEqn<Robertson<DAE>, M>> {
+            let mut problem = model_problem::<Robertson<DAE>, M>(p, 1e-10, 1e-14);
+            set_relative_seed(&mut problem, base);
+            problem
+        }
+        check_against_fd(
+            "robertson ode",
+            |q| make::<false>(q, &p),
+            &p,
+            &directions,
+            &t_eval,
+            &[1e-4; 3],
+            1e-3,
+        );
+        check_against_fd(
+            "robertson dae",
+            |q| make::<true>(q, &p),
+            &p,
+            &directions,
+            &t_eval,
+            &[1e-4; 3],
+            1e-3,
+        );
+    }
+
+    /// The second-order sensitivities are not in error control, so a solve with them takes
+    /// almost the same steps as one with the first-order sensitivities only, with and without
+    /// the first-order sensitivities in error control. The steps of the explicit solver are the
+    /// same. The steps of the implicit solvers can be different, because the solves of the
+    /// second-order sensitivities can cause more updates of the Newton matrix.
+    #[test]
+    fn steps_near_first_order() {
+        type Ls = <M as DefaultSolver>::LS;
+        fn nsteps<'a, Eqn, S>(mut solver: S, t_eval: &[f64]) -> usize
+        where
+            Eqn: OdeEquationsImplicitHessian<T = f64> + 'a,
+            Eqn::M: DefaultSolver,
+            Eqn::V: DefaultDenseMatrix<T = f64>,
+            S: SensitivitiesOdeSolverMethod<'a, Eqn>,
+        {
+            solver.solve_dense_sensitivities(t_eval).unwrap();
+            solver.get_statistics().number_of_steps
+        }
+        fn check<D: HessModel>(
+            mut problem: OdeSolverProblem<ModelEqn<D, M>>,
+            t_eval: &[f64],
+            implicit: bool,
+        ) {
+            for in_error_control in [false, true] {
+                if in_error_control {
+                    problem.sens_rtol = Some(1e-6);
+                    let ctx = *problem.context();
+                    problem.sens_atol = Some(<M as crate::MatrixCommon>::V::from_element(
+                        D::N,
+                        1e-10,
+                        ctx,
+                    ));
+                }
+                let mut pairs = vec![];
+                if implicit {
+                    pairs.push((
+                        "bdf",
+                        solve2(problem.bdf_sens2::<Ls>().unwrap(), t_eval).nsteps,
+                        nsteps(problem.bdf_sens::<Ls>().unwrap(), t_eval),
+                    ));
+                    pairs.push((
+                        "tr_bdf2",
+                        solve2(problem.tr_bdf2_sens2::<Ls>().unwrap(), t_eval).nsteps,
+                        nsteps(problem.tr_bdf2_sens::<Ls>().unwrap(), t_eval),
+                    ));
+                    pairs.push((
+                        "esdirk34",
+                        solve2(problem.esdirk34_sens2::<Ls>().unwrap(), t_eval).nsteps,
+                        nsteps(problem.esdirk34_sens::<Ls>().unwrap(), t_eval),
+                    ));
+                } else {
+                    pairs.push((
+                        "tsit45",
+                        solve2(problem.tsit45_sens2().unwrap(), t_eval).nsteps,
+                        nsteps(problem.tsit45_sens().unwrap(), t_eval),
+                    ));
+                }
+                for (name, with_w, without_w) in pairs {
+                    let msg = format!(
+                        "{name}, s in error control: {in_error_control}, steps {with_w} and {without_w}"
+                    );
+                    if implicit {
+                        assert!(with_w.abs_diff(without_w) * 10 <= without_w, "{msg}");
+                    } else {
+                        assert_eq!(with_w, without_w, "{msg}");
+                    }
+                }
+            }
+        }
+        let p = [0.04, 1e4, 3e7];
+        let mut problem = model_problem::<Robertson<false>, M>(&p, 1e-6, 1e-10);
+        set_relative_seed(&mut problem, &p);
+        check(problem, &[0.4, 4.0, 40.0, 400.0, 4000.0], true);
+        let mut problem = model_problem::<Robertson<true>, M>(&p, 1e-6, 1e-10);
+        set_relative_seed(&mut problem, &p);
+        check(problem, &[0.4, 4.0, 40.0, 400.0, 4000.0], true);
+        let problem = model_problem::<Logistic, M>(&[1.0, 2.0, 0.3], 1e-8, 1e-8);
+        check(problem, &[1.0, 5.0, 10.0], false);
+    }
+
+    #[test]
+    fn invalid_problems() {
+        type Ls = <M as DefaultSolver>::LS;
+        let mut problem = model_problem::<Logistic, M>(&[1.0, 2.0, 0.3], 1e-6, 1e-6);
+        problem.sens_pairs = Some(vec![(0, 3)]);
+        assert!(problem.bdf_sens2::<Ls>().is_err());
+        problem.sens_pairs = Some(vec![]);
+        assert!(problem.bdf_sens2::<Ls>().is_err());
+        problem.sens_pairs = None;
+        problem.integrate_out = true;
+        assert!(problem.bdf_sens2::<Ls>().is_err());
+        problem.integrate_out = false;
+        assert!(problem.bdf_sens2::<Ls>().is_ok());
+    }
+
+    /// A state from a second-order sensitivity constructor can start a solver of the
+    /// first-order sensitivities only: the solver does not change the second-order state.
+    #[test]
+    fn first_order_solvers_accept_sens2_state() {
+        type Ls = <M as DefaultSolver>::LS;
+        let problem = model_problem::<Logistic, M>(&[1.0, 2.0, 0.3], 1e-6, 1e-6);
+        fn step_and_go_back<'a, Eqn: crate::OdeEquations<T = f64> + 'a>(
+            mut solver: impl crate::OdeSolverMethod<'a, Eqn>,
+        ) {
+            let t0 = solver.state().t;
+            solver.step().unwrap();
+            solver.step().unwrap();
+            let t1 = solver.state().t;
+            solver.state_mut_back(0.5 * (t0 + t1)).unwrap();
+        }
+        let state = problem.rk_state_sens2(&Tableau::<f64>::tsit45()).unwrap();
+        step_and_go_back(problem.tsit45_solver_sens(state).unwrap());
+        let state = problem.rk_state_sens2(&Tableau::<f64>::esdirk34()).unwrap();
+        step_and_go_back(problem.esdirk34_solver_sens::<Ls>(state).unwrap());
+        let state = problem.bdf_state_sens2::<Ls>().unwrap();
+        step_and_go_back(problem.bdf_solver_sens::<Ls>(state).unwrap());
+    }
+
+    /// The second-order sensitivities need first augmented equations that integrate the main
+    /// equations, which the adjoint equations do not.
+    #[test]
+    fn sens2_after_adjoint_is_an_error() {
+        use crate::OdeSolverMethod;
+        type Ls = <M as DefaultSolver>::LS;
+        let problem = ad_test_problem::<M>([1.0, 2.0, 0.5], false, 1e-6);
+        let mut solver = problem.bdf::<Ls>().unwrap();
+        let (checkpointer, _, _) = solver.solve_dense_with_checkpointing(&[1.0], None).unwrap();
+        // one adjoint channel per parameter, so the state of the first augmented equations has
+        // the right shape
+        let adjoint_eqn = problem
+            .adjoint_equations(checkpointer, Some(solver), Some(3))
+            .unwrap();
+        let sens2 = crate::Sens2Equations::new(&problem).unwrap();
+        let state = problem.bdf_state_sens2::<Ls>().unwrap();
+        let err = crate::Bdf::new_augmented2(state, &problem, adjoint_eqn, sens2, Ls::default())
+            .err()
+            .expect("the solver must not accept the adjoint equations");
+        assert!(
+            err.to_string().contains("first augmented equations"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn builder_validates_pairs() {
+        let builder = || {
+            OdeBuilder::<M>::new()
+                .p([0.1, 1.0])
+                .rhs_sens_implicit(
+                    |x, p, _t, y| y[0] = -p[0] * x[0],
+                    |_x, p, _t, v, y| y[0] = -p[0] * v[0],
+                    |x, _p, _t, v, y| y[0] = -v[0] * x[0],
+                )
+                .init_sens(|p, _t, y| y[0] = p[1], |_p, _t, v, y| y[0] = v[1], 1)
+        };
+        assert!(builder().sens_pairs(vec![(0, 1)]).build().is_ok());
+        assert!(builder().sens_pairs(vec![(0, 2)]).build().is_err());
+        assert!(builder().sens_pairs(vec![]).build().is_err());
+        // one direction
+        assert!(builder()
+            .sens_seed([1.0, 1.0], 1)
+            .sens_pairs(vec![(0, 1)])
+            .build()
+            .is_err());
+        let problem = builder()
+            .sens_seed([1.0, 1.0], 1)
+            .sens_pairs(vec![(0, 0)])
+            .build()
+            .unwrap();
+        assert_eq!(problem.sens2_pairs(), vec![(0, 0)]);
+    }
+}

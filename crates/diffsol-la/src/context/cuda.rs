@@ -68,6 +68,7 @@ kernel_set!(
     vec_mul_assign_scalar,
     vec_axpy,
     vec_gather,
+    vec_gather_batches,
     vec_scatter,
     vec_copy_from_indices,
     vec_assign_at_indices,

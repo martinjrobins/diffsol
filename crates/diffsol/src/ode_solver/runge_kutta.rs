@@ -11,10 +11,10 @@ use crate::RkState;
 use crate::RootFinder;
 use crate::Tableau;
 use crate::{
-    ode_solver_error, AugmentedOdeEquations, Context, Convergence, DefaultDenseMatrix, DenseMatrix,
-    NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint, NonLinearSolver, OdeEquations,
-    OdeEquationsImplicitAdjoint, OdeSolverProblem, OdeSolverState, Op, Scalar, Vector,
-    VectorViewMut,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, Context, Convergence,
+    DefaultDenseMatrix, DenseMatrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
+    NonLinearSolver, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverProblem, OdeSolverState,
+    Op, Scalar, Vector, VectorViewMut,
 };
 use crate::{TableauMat, TableauVec};
 use log::info;
@@ -65,6 +65,8 @@ where
     tstop: Option<Eqn::T>,
     sdiff: M,
     sgdiff: M,
+    /// The stage increments of the state of the second augmented equations, if any
+    s2diff: M,
     gdiff: M,
     /// The state at the start of the last step, and the scratch state the next step attempt is
     /// built in, stage increments included, until it is accepted and swapped with `state`.
@@ -117,6 +119,7 @@ where
             is_state_mutated: self.is_state_mutated,
             sdiff: self.sdiff.clone(),
             sgdiff: self.sgdiff.clone(),
+            s2diff: self.s2diff.clone(),
             gdiff: self.gdiff.clone(),
             error: self.error.clone(),
             out_error: self.out_error.clone(),
@@ -206,6 +209,7 @@ where
             gdiff,
             sdiff: M::zeros(0, 0, ctx.clone()),
             sgdiff: M::zeros(0, 0, ctx.clone()),
+            s2diff: M::zeros(0, tableau.s(), ctx.clone()),
             error,
             out_error,
             sens_error: None,
@@ -249,6 +253,34 @@ where
             ret.out_error = None;
         }
         Ok(ret)
+    }
+
+    /// Set up the solver for second augmented equations `aug2` (see [AugmentedOdeEquations2]),
+    /// after [Self::new_augmented].
+    ///
+    /// # Errors
+    /// Returns an error if `augmented_eqn` or `aug2` does not integrate the main equations, if
+    /// `aug2` has an output or error control, or if the state does not hold the state of `aug2`.
+    pub(crate) fn set_augmented2(
+        &mut self,
+        augmented_eqn: &impl AugmentedOdeEquations<Eqn>,
+        aug2: &impl AugmentedOdeEquations2<Eqn>,
+    ) -> Result<(), DiffsolError> {
+        self.state
+            .check_sens2_consistent_with_problem(self.problem, augmented_eqn, aug2)?;
+        let nstates = aug2.rhs().nstates();
+        self.s2diff = M::zeros(nstates, self.tableau.s(), aug2.aug_context().clone());
+        Ok(())
+    }
+
+    /// True if the solver solves second augmented equations (see [Self::set_augmented2]).
+    fn has_aug2(&self) -> bool {
+        self.s2diff.nrows() > 0
+    }
+
+    /// The state of the first augmented equations at the stage that was solved last.
+    pub(crate) fn stage_aug_state(&self) -> &Eqn::V {
+        &self.old_state.s
     }
 
     pub(crate) fn check_explicit_rk(
@@ -459,6 +491,15 @@ where
         } else {
             None
         };
+        // the state can hold a state of second augmented equations that the solver does not
+        // solve: it is then not changed, as in the other solvers
+        let s2_interp = if self.has_aug2() {
+            let mut s2 = Eqn::V::zeros(nstates, self.state.s2.context().clone());
+            self.interpolate_sens2_inplace(t, &mut s2)?;
+            Some(s2)
+        } else {
+            None
+        };
         let state = self.state_mut();
         // the state is no longer the end of the recorded step
         state.last_step = None;
@@ -470,6 +511,9 @@ where
         }
         if let Some(s) = s_interp.as_ref() {
             state.s.copy_from(s);
+        }
+        if let Some(s2) = s2_interp.as_ref() {
+            state.s2.copy_from(s2);
         }
         Ok(())
     }
@@ -573,6 +617,11 @@ where
                 self.sgdiff
                     .column_mut(0)
                     .axpy(h, &self.state.dsg, Eqn::T::zero());
+                if self.has_aug2() {
+                    self.s2diff
+                        .column_mut(0)
+                        .axpy(h, &self.state.ds2, Eqn::T::zero());
+                }
             }
 
             // output function
@@ -589,6 +638,7 @@ where
         i: usize,
         h: Eqn::T,
         augmented_eqn: Option<&mut impl AugmentedOdeEquations<Eqn>>,
+        aug2: Option<&mut impl AugmentedOdeEquations2<Eqn>>,
     ) {
         let t = self.state.t + self.tableau.c()[i] * h;
 
@@ -655,6 +705,26 @@ where
                     .column_mut(i)
                     .axpy(h, &self.old_state.dsg, Eqn::T::zero());
             }
+        }
+
+        // the second augmented equations, with the stage of the first
+        if let Some(aug2) = aug2 {
+            aug2.update_rhs_out_state(&self.old_state.y, &self.old_state.dy, t);
+            aug2.update_aug_state(&self.old_state.s, None);
+            self.old_state.s2.copy_from(&self.state.s2);
+            self.s2diff.gemv_cols(
+                0,
+                i,
+                Eqn::T::one(),
+                self.tableau.stage_coeffs(i),
+                Eqn::T::one(),
+                &mut self.old_state.s2,
+            );
+            aug2.rhs()
+                .call_inplace(&self.old_state.s2, t, &mut self.old_state.ds2);
+            self.s2diff
+                .column_mut(i)
+                .axpy(h, &self.old_state.ds2, Eqn::T::zero());
         }
     }
 
@@ -750,7 +820,11 @@ where
     }
 
     /// Solve stage `i` of the augmented equations, after the main equations' stage `i` (if any)
-    /// has been solved by [Self::do_stage_sdirk].
+    /// has been solved by [Self::do_stage_sdirk]. With `second`, these are the second augmented
+    /// equations (see [AugmentedOdeEquations2]), whose state is `s2`, after the stage of the first
+    /// augmented equations: the caller updates them with the stage of the first augmented
+    /// equations ([Self::stage_aug_state]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn do_stage_sdirk_sens<AugEqn>(
         &mut self,
         i: usize,
@@ -758,6 +832,7 @@ where
         op: &mut SdirkCallable<AugEqn>,
         nonlinear_solver: &mut impl NonLinearSolver<Eqn::M>,
         convergence: &mut Convergence<'a, Eqn::V>,
+        second: bool,
     ) -> Result<(), DiffsolError>
     where
         Eqn: OdeEquationsImplicit,
@@ -768,46 +843,46 @@ where
         op.eqn_mut()
             .update_rhs_out_state(&self.old_state.y, &self.old_state.dy, t);
 
-        // solve for the sensitivity equations discretised using the sdirk equation, every
+        let (state, new) = (&*self.state, &mut *self.old_state);
+        let (diff, s0, ds0, s, ds) = if second {
+            (
+                &mut self.s2diff,
+                &state.s2,
+                &state.ds2,
+                &mut new.s2,
+                &mut new.ds2,
+            )
+        } else {
+            (
+                &mut self.sdiff,
+                &state.s,
+                &state.ds,
+                &mut new.s,
+                &mut new.ds,
+            )
+        };
+
+        // solve for the augmented equations discretised using the sdirk equation, every
         // channel at once
-        op.set_phi(
-            Eqn::T::one(),
-            &self.sdiff,
-            i,
-            &self.state.s,
-            self.tableau.stage_coeffs(i),
-        );
-        Self::predict_stage_sdirk(
-            i,
-            h,
-            &self.state.ds,
-            &self.sdiff,
-            &mut self.old_state.ds,
-            &self.tableau,
-        );
+        op.set_phi(Eqn::T::one(), diff, i, s0, self.tableau.stage_coeffs(i));
+        Self::predict_stage_sdirk(i, h, ds0, diff, ds, &self.tableau);
 
         if !nonlinear_solver.is_jacobian_set() {
-            nonlinear_solver.reset_jacobian::<SdirkCallable<AugEqn>>(op, &self.old_state.s, t)?;
+            nonlinear_solver.reset_jacobian::<SdirkCallable<AugEqn>>(op, s, t)?;
             self.statistics
                 .record_linear_solver_setup(SolverState::Checkpoint);
         }
 
         // solve every channel at once against the already-factorised Jacobian, which is
         // shared by all channels
-        let solver_result = nonlinear_solver.solve_in_place(
-            op,
-            &mut self.old_state.ds,
-            t,
-            &self.state.s,
-            convergence,
-        );
+        let solver_result = nonlinear_solver.solve_in_place(op, ds, t, s0, convergence);
         self.statistics.number_of_nonlinear_solver_iterations += convergence.niter();
         solver_result?;
 
-        op.get_f_eval(&self.old_state.ds, &mut self.old_state.s);
-        self.sdiff.column_mut(i).copy_from(&self.old_state.ds);
+        op.get_f_eval(ds, s);
+        diff.column_mut(i).copy_from(ds);
 
-        // calculate sdg and store in sgdiff
+        // calculate sdg and store in sgdiff (the second augmented equations have no output)
         if let Some(out) = op.eqn().out() {
             out.call_inplace(&self.old_state.s, t, &mut self.old_state.dsg);
             self.sgdiff
@@ -924,6 +999,7 @@ where
             let err = sens_out_error.squared_norm(&self.state.sg, atol, rtol);
             error_norm = error_norm.max(err);
         }
+
         Ok(error_norm)
     }
 
@@ -1026,6 +1102,7 @@ where
         if rescale_dy {
             self.old_state.dy *= scale(Eqn::T::one() / h);
             self.old_state.ds.mul_assign(scale(Eqn::T::one() / h));
+            self.old_state.ds2.mul_assign(scale(Eqn::T::one() / h));
         }
         std::mem::swap(&mut self.old_state, &mut self.state);
 
@@ -1329,15 +1406,36 @@ where
         t: Eqn::T,
         ret: &mut M::V,
     ) -> Result<(), DiffsolError> {
-        check_interpolate_shape(ret, &self.state.s)?;
-        // no sensitivities to interpolate
-        if self.state.s.len() == 0 {
+        self.interpolate_aug_inplace(t, &self.old_state.s, &self.state.s, &self.sdiff, ret)
+    }
+
+    pub(crate) fn interpolate_sens2_inplace(
+        &self,
+        t: Eqn::T,
+        ret: &mut M::V,
+    ) -> Result<(), DiffsolError> {
+        self.interpolate_aug_inplace(t, &self.old_state.s2, &self.state.s2, &self.s2diff, ret)
+    }
+
+    /// Interpolate an augmented state, with the value `s0` at the start of the step, `s1` at
+    /// the end, and the stage increments `diff`.
+    fn interpolate_aug_inplace(
+        &self,
+        t: Eqn::T,
+        s0: &M::V,
+        s1: &M::V,
+        diff: &M,
+        ret: &mut M::V,
+    ) -> Result<(), DiffsolError> {
+        check_interpolate_shape(ret, s1)?;
+        // no augmented state to interpolate
+        if s1.len() == 0 {
             return Ok(());
         }
         if !check_interpolate_time(
             t,
             ret,
-            &self.state.s,
+            s1,
             self.state.t,
             self.state.h,
             Some(self.old_state.t),
@@ -1350,16 +1448,9 @@ where
         let scale_diff = Eqn::T::one();
         if let Some(beta_t) = self.tableau.beta_t() {
             let beta_f = Self::interpolate_beta_weights(theta, beta_t, scale_diff);
-            Self::interpolate_from_diff(&self.old_state.s, beta_f.as_slice(), &self.sdiff, ret);
+            Self::interpolate_from_diff(s0, beta_f.as_slice(), diff, ret);
         } else {
-            Self::interpolate_hermite(
-                scale_diff,
-                theta,
-                &self.old_state.s,
-                &self.state.s,
-                &self.sdiff,
-                ret,
-            );
+            Self::interpolate_hermite(scale_diff, theta, s0, s1, diff, ret);
         }
         Ok(())
     }

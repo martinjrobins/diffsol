@@ -14,17 +14,19 @@ use crate::RkState;
 use crate::SensEquations;
 use crate::Tableau;
 use crate::{
-    ode_solver_error, AugmentedOdeEquations, DefaultDenseMatrix, DenseMatrix, ExplicitRkConfig,
-    OdeEquations, OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, StateRef, StateRefMut,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, DefaultDenseMatrix,
+    DenseMatrix, ExplicitRkConfig, OdeEquations, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
+    Op, StateRef, StateRefMut,
 };
 use log::debug;
 use num_traits::{One, ToPrimitive};
 
-impl<'a, Eqn, M, AugEqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
-    for ExplicitRk<'a, Eqn, M, AugEqn>
+impl<'a, Eqn, M, AugEqn, Aug2Eqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
+    for ExplicitRk<'a, Eqn, M, AugEqn, Aug2Eqn>
 where
     Eqn: OdeEquations,
     AugEqn: AugmentedOdeEquations<Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
@@ -79,28 +81,35 @@ pub struct ExplicitRk<
     Eqn,
     M = <<Eqn as Op>::V as DefaultDenseMatrix>::M,
     AugmentedEqn = NoAug<Eqn>,
+    Aug2Eqn = NoAug<Eqn>,
 > where
     Eqn: OdeEquations,
     M: DenseMatrix<V = Eqn::V, T = Eqn::T>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
 {
     rk: Rk<'a, Eqn, M>,
     augmented_eqn: Option<AugmentedEqn>,
+    /// The second augmented equations (see [AugmentedOdeEquations2]), solved after
+    /// `augmented_eqn`
+    aug2: Option<Aug2Eqn>,
     config: ExplicitRkConfig<Eqn::T>,
 }
 
-impl<Eqn, M, AugmentedEqn> Clone for ExplicitRk<'_, Eqn, M, AugmentedEqn>
+impl<Eqn, M, AugmentedEqn, Aug2Eqn> Clone for ExplicitRk<'_, Eqn, M, AugmentedEqn, Aug2Eqn>
 where
     Eqn: OdeEquations,
     M: DenseMatrix<V = Eqn::V, T = Eqn::T>,
     AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
 {
     fn clone(&self) -> Self {
         Self {
             rk: self.rk.clone(),
             augmented_eqn: self.augmented_eqn.clone(),
+            aug2: self.aug2.clone(),
             config: self.config.clone(),
         }
     }
@@ -122,6 +131,7 @@ where
         Ok(Self {
             rk: Rk::new(problem, state, tableau)?,
             augmented_eqn: None,
+            aug2: None,
             config: ExplicitRkConfig::new(&problem.ode_options),
         })
     }
@@ -132,20 +142,68 @@ where
         tableau: Tableau<Eqn::T>,
         augmented_eqn: AugmentedEqn,
     ) -> Result<Self, DiffsolError> {
+        Self::_new_augmented(problem, state, tableau, augmented_eqn, None)
+    }
+}
+
+impl<'a, Eqn, M, AugmentedEqn, Aug2Eqn> ExplicitRk<'a, Eqn, M, AugmentedEqn, Aug2Eqn>
+where
+    Eqn: OdeEquations,
+    M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
+    AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+{
+    /// The second augmented equations (see [AugmentedOdeEquations2]), if any.
+    pub fn augmented2_eqn(&self) -> Option<&Aug2Eqn> {
+        self.aug2.as_ref()
+    }
+
+    /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
+    /// augmented equations `aug2` (see [AugmentedOdeEquations2]), which the solver solves after
+    /// `augmented_eqn` at each stage.
+    ///
+    /// # Errors
+    /// Returns an error if `augmented_eqn` or `aug2` does not integrate the main equations, if
+    /// `aug2` has an output or error control, or if the state does not hold the state of `aug2`.
+    pub fn new_augmented2(
+        problem: &'a OdeSolverProblem<Eqn>,
+        state: RkState<Eqn::V, M>,
+        tableau: Tableau<Eqn::T>,
+        augmented_eqn: AugmentedEqn,
+        aug2: Aug2Eqn,
+    ) -> Result<Self, DiffsolError> {
+        Self::_new_augmented(problem, state, tableau, augmented_eqn, Some(aug2))
+    }
+
+    fn _new_augmented(
+        problem: &'a OdeSolverProblem<Eqn>,
+        state: RkState<Eqn::V, M>,
+        tableau: Tableau<Eqn::T>,
+        augmented_eqn: AugmentedEqn,
+        aug2: Option<Aug2Eqn>,
+    ) -> Result<Self, DiffsolError> {
         Rk::<Eqn, M>::check_explicit_rk(problem, &tableau)?;
+        let mut rk = Rk::new_augmented(problem, state, tableau, &augmented_eqn)?;
+        if let Some(aug2) = aug2.as_ref() {
+            rk.set_augmented2(&augmented_eqn, aug2)?;
+        }
         Ok(Self {
-            rk: Rk::new_augmented(problem, state, tableau, &augmented_eqn)?,
+            rk,
             augmented_eqn: Some(augmented_eqn),
+            aug2,
             config: ExplicitRkConfig::new(&problem.ode_options),
         })
     }
 }
 
-impl<'a, Eqn, M, AugmentedEqn> OdeSolverMethod<'a, Eqn> for ExplicitRk<'a, Eqn, M, AugmentedEqn>
+impl<'a, Eqn, M, AugmentedEqn, Aug2Eqn> OdeSolverMethod<'a, Eqn>
+    for ExplicitRk<'a, Eqn, M, AugmentedEqn, Aug2Eqn>
 where
     Eqn: OdeEquations,
     M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
 {
     type State = RkState<Eqn::V, M>;
@@ -217,7 +275,8 @@ where
             // start a step attempt
             self.rk.start_step_attempt(h, self.augmented_eqn.as_mut());
             for i in 1..self.rk.tableau().s() {
-                self.rk.do_stage(i, h, self.augmented_eqn.as_mut());
+                self.rk
+                    .do_stage(i, h, self.augmented_eqn.as_mut(), self.aug2.as_mut());
             }
             if fixed_step {
                 // no error control: accept the step
@@ -271,6 +330,14 @@ where
         sens: &mut Eqn::V,
     ) -> Result<(), DiffsolError> {
         self.rk.interpolate_sens_inplace(t, sens)
+    }
+
+    fn interpolate_sens2_inplace(
+        &self,
+        t: <Eqn as Op>::T,
+        sens2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        self.rk.interpolate_sens2_inplace(t, sens2)
     }
 
     fn interpolate_inplace(&self, t: <Eqn>::T, y: &mut Eqn::V) -> Result<(), DiffsolError> {

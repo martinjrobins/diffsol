@@ -1105,6 +1105,30 @@ impl<T: ScalarCuda> Vector for CudaVec<T> {
         let dest = self.operand_mut();
         launch_indexed(&ctx, &ctx.k::<T>().vec_gather, dest, &src, indices);
     }
+    fn gather_batches(&mut self, other: &Self, lanes: &Self::Index) {
+        let nstates = self.len();
+        let nbatch = self.context.nbatch();
+        assert_eq!(
+            nstates,
+            other.len(),
+            "gather_batches: the lanes have different lengths"
+        );
+        assert_eq!(
+            lanes.len(),
+            nbatch,
+            "gather_batches: there must be one source lane for each lane"
+        );
+        if nstates == 0 || nbatch == 0 {
+            return;
+        }
+        let ctx = self.context.clone();
+        let src = other.operand();
+        let dest = self.operand_mut();
+        let n = flat_count(nstates, nbatch);
+        let idx = device_ptr(&lanes.data);
+        launch!(ctx, &ctx.k::<T>().vec_gather_batches, CudaContext::grid_1d(n);
+            dest.ptr, src.ptr, idx, n, nstates as u32, dest.stride, src.stride);
+    }
     fn scatter(&self, indices: &Self::Index, other: &mut Self) {
         let ctx = other.context.clone();
         ctx.assert_broadcastable_into(self.context.nbatch(), "scatter");

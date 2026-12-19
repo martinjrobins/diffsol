@@ -136,6 +136,14 @@ where
         panic!("checkpoint replay solver is unavailable")
     }
 
+    fn interpolate_sens2_inplace(
+        &self,
+        _t: Eqn::T,
+        _sens2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        panic!("checkpoint replay solver is unavailable")
+    }
+
     fn state_mut_back(&mut self, _t: Eqn::T) -> Result<(), DiffsolError> {
         panic!("checkpoint replay solver is unavailable")
     }

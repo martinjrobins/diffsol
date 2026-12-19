@@ -191,7 +191,8 @@ pub trait Vector:
     type ViewMut<'a>: VectorViewMut<'a, T = Self::T, Owned = Self, View = Self::View<'a>>
     where
         Self: 'a;
-    type Index: VectorIndex;
+    /// The index type, in the same context as the vector.
+    type Index: VectorIndex<C = Self::C>;
 
     /// Get the context associated with this vector (for device placement, threading, etc.).
     fn context(&self) -> &Self::C;
@@ -596,6 +597,18 @@ pub trait Vector:
     /// Scatter values to `other` at indices: other\[indices\[i\]\] = self\[i\]
     fn scatter(&self, indices: &Self::Index, other: &mut Self);
 
+    /// Gather whole batch lanes: lane `b` of `self` is set to lane `lanes[b]` of `other`, for each
+    /// lane `b` in `0..self.context().nbatch()`. A lane of `other` can be used more than once,
+    /// and `self` can have more or fewer lanes than `other`.
+    ///
+    /// This is a gather over the lanes, not over the elements in a lane (see [Self::gather]).
+    /// All the lanes are copied in one operation (one kernel launch on a device).
+    ///
+    /// Panics if `self.len() != other.len()` or if `lanes.len()` is not the number of lanes of
+    /// `self`. Each entry of `lanes` must be less than the number of lanes of `other`: the host
+    /// backends panic if it is not, the device backends do not check it.
+    fn gather_batches(&mut self, other: &Self, lanes: &Self::Index);
+
     /// Assert that this vector equals `other` within a scalar tolerance `tol`.
     fn assert_eq_st(&self, other: &Self, tol: Self::T) {
         let tol = vec![tol; self.total_len()];
@@ -911,6 +924,10 @@ macro_rules! generate_vector_tests_batched {
             #[test]
             fn [<test_batched_rand_ $suffix>]() {
                 $crate::vector::tests::test_batched_rand::<$V>($ctx2);
+            }
+            #[test]
+            fn [<test_gather_batches_ $suffix>]() {
+                $crate::vector::tests::test_gather_batches::<$V>($ctx2);
             }
             #[test]
             fn [<test_batched_axpy_ $suffix>]() {
@@ -1495,6 +1512,26 @@ pub(crate) mod tests {
         let indices = V::Index::from_vec(vec![3, 0, 2], Default::default());
         result.gather(&v, &indices);
         assert_eq!(result.clone_as_vec(), fv::<V>(&[40.0, 10.0, 30.0]));
+    }
+
+    /// `ctx` has two lanes: the output has three lanes, from a two-lane input, with a repeated
+    /// lane.
+    pub fn test_gather_batches<V: Vector>(ctx: V::C) {
+        assert_eq!(ctx.nbatch(), 2);
+        let v = V::from_vec(fv::<V>(&[1.0, 2.0, 10.0, 20.0]), ctx.clone());
+        let ctx3 = ctx.clone_with_nbatch(3).unwrap();
+        let mut result = V::zeros(2, ctx3);
+        let lanes = V::Index::from_vec(vec![1, 0, 1], Default::default());
+        result.gather_batches(&v, &lanes);
+        assert_eq!(
+            result.clone_as_vec(),
+            fv::<V>(&[10.0, 20.0, 1.0, 2.0, 10.0, 20.0])
+        );
+        // fewer lanes than the input
+        let ctx1 = ctx.clone_with_nbatch(1).unwrap();
+        let mut result = V::zeros(2, ctx1);
+        result.gather_batches(&v, &V::Index::from_vec(vec![1], Default::default()));
+        assert_eq!(result.clone_as_vec(), fv::<V>(&[10.0, 20.0]));
     }
 
     pub fn test_scatter<V: Vector>() {
