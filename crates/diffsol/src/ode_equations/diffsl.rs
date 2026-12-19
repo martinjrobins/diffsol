@@ -3405,6 +3405,7 @@ mod tests {
             out_i { r * y * y, k * y }
         ";
 
+        #[cfg(feature = "diffsl-llvm")]
         const ROBERTSON: &str = "
             in_i { k1 = 0.04, k2 = 10000, k3 = 30000000 }
             u_i { x = 1, y = 0, z = 0 }
@@ -3415,6 +3416,7 @@ mod tests {
             }
         ";
 
+        #[cfg(feature = "diffsl-llvm")]
         // nonlinear input-dependent data tensors: the parameter terms through `a` and `b` must
         // be in the second derivatives
         const NONLINEAR_DATA: &str = "
