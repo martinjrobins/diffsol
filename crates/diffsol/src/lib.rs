@@ -419,7 +419,7 @@ pub use diffsol_la::{Context, FaerContext, NalgebraContext};
 pub use linear_solver::KLU;
 
 #[cfg(feature = "diffsl")]
-pub use ode_equations::diffsl::{DiffSl, DiffSlContext, DiffSlDeps};
+pub use ode_equations::diffsl::{DiffSl, DiffSlCompileOptions, DiffSlContext, DiffSlDeps};
 
 pub use diffsol_la::{
     DefaultSolver, DenseMatrix, FaerMat, FaerSparseMat, Matrix, MatrixCommon, NalgebraMat,
