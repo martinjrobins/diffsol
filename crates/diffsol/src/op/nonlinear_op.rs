@@ -614,16 +614,16 @@ mod tests {
 
     impl NonLinearOp for SinTimeOp {
         fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-            for i in 0..2 {
-                y.set_index(i, t.sin() * x.get_index(i) * self.p[i]);
+            for (i, &p) in self.p.iter().enumerate() {
+                y.set_index(i, t.sin() * x.get_index(i) * p);
             }
         }
     }
 
     impl NonLinearOpJacobian for SinTimeOp {
         fn jac_mul_inplace(&self, _x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-            for i in 0..2 {
-                y.set_index(i, t.sin() * v.get_index(i) * self.p[i]);
+            for (i, &p) in self.p.iter().enumerate() {
+                y.set_index(i, t.sin() * v.get_index(i) * p);
             }
         }
     }
