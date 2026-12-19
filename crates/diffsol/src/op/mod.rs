@@ -312,6 +312,9 @@ impl<C: LinearOp> LinearOp for &C {
     fn gemv_inplace(&self, x: &Self::V, t: Self::T, beta: Self::T, y: &mut Self::V) {
         C::gemv_inplace(*self, x, t, beta, y)
     }
+    fn time_partial_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+        C::time_partial_inplace(*self, x, t, y)
+    }
     fn sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
         C::sparsity(*self)
     }
@@ -544,7 +547,7 @@ mod tests {
         NonLinearOp::time_partial_inplace(&&op, &x, 0.0, &mut y);
         y.assert_eq_st(&expected_dt, 1e-12);
         NonLinearOp::time_partial(&&op, &x, 0.0).assert_eq_st(&expected_dt, 1e-12);
-        op.time_partial(&x, 0.0).assert_eq_st(&expected_dt, 1e-12);
+        NonLinearOp::time_partial(&op, &x, 0.0).assert_eq_st(&expected_dt, 1e-12);
 
         op.jac_mul_inplace(&x, 0.0, &x, &mut y);
         y.assert_eq_st(&x, 1e-12);

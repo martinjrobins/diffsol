@@ -9,6 +9,7 @@ use crate::{
         sens2_equations::{add_pair_hessian, PairLanes, PairTemps},
         sens_equations::ParamTerm,
     },
+    ode_solver::sensitivities::dense_loop,
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Bdf, Context,
     DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixCommon, NonLinearOp,
     NonLinearOpJacobian, OdeEquationsImplicitHessian, OdeSolverProblem, OdeSolverStopReason, Op,
@@ -48,8 +49,12 @@ where
     /// - `second_order_sensitivities` has one matrix of the same shape for each pair `(k, l)` of
     ///   [`OdeSolverProblem::sens2_pairs`]: `d²(out)/dp² [v_k, v_l]`.
     ///
-    /// If a root function is given and a root is found, the solve stops at the root, and the
-    /// last column holds the values at the root time (which may not be in `t_eval`).
+    /// If a root function is given and a root is found, and the problem has no reset operator,
+    /// the solve stops at the root, and the last column holds the values at the root time (which
+    /// may not be in `t_eval`). If the problem has a reset operator, the reset is applied with
+    /// [`crate::OdeSolverMethod::apply_reset_with_sens2`] and the solve continues to the last
+    /// time in `t_eval`: values in `t_eval` exactly at the root time are the values before the
+    /// reset.
     fn solve_dense_second_order_sensitivities(
         &mut self,
         t_eval: &[Eqn::T],
@@ -82,45 +87,27 @@ where
         let mut s = Eqn::V::zeros(nstates, sens_eqn.aug_context().clone());
         let mut w = lanes.pair_zeros(nstates);
 
-        self.set_stop_time(t_eval[t_eval.len() - 1])?;
-        let mut col = 0;
-        let stop_reason = loop {
-            let stop_reason = self.step()?;
-            let t_current = match stop_reason {
-                OdeSolverStopReason::RootFound(t, _) => t,
-                _ => self.state().t,
-            };
-            while col < t_eval.len() && t_eval[col] <= t_current {
-                let t = t_eval[col];
-                self.interpolate_inplace(t, &mut y)?;
-                self.interpolate_sens_inplace(t, &mut s)?;
-                self.interpolate_sens2_inplace(t, &mut w)?;
-                out.write(
-                    self.sens2_eqn().lanes(),
-                    (&y, &s, &w),
-                    t,
-                    col,
-                    &mut ret,
-                    &mut ret_sens,
-                    &mut ret_sens2,
-                );
-                col += 1;
-            }
-            match stop_reason {
-                OdeSolverStopReason::InternalTimestep => {}
-                OdeSolverStopReason::TstopReached => {
-                    assert!(
-                        col == t_eval.len(),
-                        "Solver reached stop time before consuming all t_eval points, this should not happen"
-                    );
-                    break stop_reason;
-                }
-                OdeSolverStopReason::RootFound(t_root, _) => {
-                    self.state_mut_back(t_root)?;
-                    break stop_reason;
-                }
-            }
+        let write = |solver: &Self, t, col| {
+            solver.interpolate_inplace(t, &mut y)?;
+            solver.interpolate_sens_inplace(t, &mut s)?;
+            solver.interpolate_sens2_inplace(t, &mut w)?;
+            out.write(
+                solver.sens2_eqn().lanes(),
+                (&y, &s, &w),
+                t,
+                col,
+                &mut ret,
+                &mut ret_sens,
+                &mut ret_sens2,
+            );
+            Ok(())
         };
+        let reset = problem
+            .eqn
+            .reset()
+            .is_some()
+            .then_some(|solver: &mut Self, root_idx| solver.apply_reset_with_sens2(root_idx));
+        let (stop_reason, col) = dense_loop(self, t_eval, 0, write, reset)?;
 
         if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
             if col < t_eval.len() {
@@ -292,10 +279,13 @@ mod tests {
         matrix::MatrixRef,
         ode_equations::test_models::{
             ad_test_model::ad_test_problem,
-            hessian_models::{model_problem, HessModel, Logistic, ModelEqn, Robertson},
+            hessian_models::{
+                model_problem, model_problem_batched, HessModel, Logistic, LogisticDaeReset,
+                LogisticReset, LogisticResetFd, ModelEqn, Robertson,
+            },
         },
         Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, FaerMat, Matrix, NalgebraMat,
-        OdeBuilder, OdeEquationsImplicitHessian, OdeSolverProblem,
+        OdeBuilder, OdeEquationsImplicitHessian, OdeSolverMethod, OdeSolverProblem,
         SecondOrderSensitivitiesOdeSolverMethod, SensitivitiesOdeSolverMethod, Tableau, Vector,
         VectorRef, VectorView,
     };
@@ -466,11 +456,8 @@ mod tests {
     /// Set the seed of `problem` to the directions `p_k e_k`, so that each direction is a relative
     /// change of one parameter.
     fn set_relative_seed<D: HessModel>(problem: &mut OdeSolverProblem<ModelEqn<D, M>>, p: &[f64]) {
-        let np = p.len();
-        let seed = (0..np)
-            .flat_map(|k| (0..np).map(move |i| if i == k { p[k] } else { 0.0 }))
-            .collect();
-        let ctx = problem.context().clone_with_nbatch(np).unwrap();
+        let seed = relative_directions(p).concat();
+        let ctx = problem.context().clone_with_nbatch(p.len()).unwrap();
         problem.sens_seed = Some(<M as crate::MatrixCommon>::V::from_vec(seed, ctx));
     }
 
@@ -519,25 +506,212 @@ mod tests {
         }
         let pairs = problem.sens2_pairs();
         assert_eq!(pairs.len(), s.sens2.len());
-        for (pair, w) in pairs.iter().zip(&s.sens2) {
-            let (k, l) = *pair;
-            let h = steps[l];
-            let shifted = |e: f64| {
-                let p: Vec<f64> = p
-                    .iter()
-                    .zip(&directions[l])
-                    .map(|(p, d)| p + e * d)
-                    .collect();
-                bdf_sens(&make(&p), t_eval).swap_remove(k)
-            };
-            let (sp, sm) = (shifted(h), shifted(-h));
-            let fd: Cols = sp
-                .iter()
-                .zip(&sm)
-                .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b) / (2.0 * h)).collect())
-                .collect();
-            assert_close(&format!("{name}: pair {pair:?}"), w, &fd, rtol);
+        let fd = fd_sens2(&make, p, directions, t_eval, steps, &pairs);
+        for ((pair, w), fd) in pairs.iter().zip(&s.sens2).zip(&fd) {
+            assert_close(&format!("{name}: pair {pair:?}"), w, fd, rtol);
         }
+    }
+
+    /// The second-order sensitivities of `pairs` from central differences of the first-order
+    /// sensitivities from BDF: `w_kl = (s_k(p + h dp_l) - s_k(p - h dp_l)) / 2h`, with the step
+    /// `h = steps[l]` along the direction `dp_l = directions[l]`.
+    fn fd_sens2<Eqn>(
+        make: &impl Fn(&[f64]) -> OdeSolverProblem<Eqn>,
+        p: &[f64],
+        directions: &[Vec<f64>],
+        t_eval: &[f64],
+        steps: &[f64],
+        pairs: &[(usize, usize)],
+    ) -> Vec<Cols>
+    where
+        Eqn: OdeEquationsImplicitHessian<
+            T = f64,
+            M = M,
+            V = <M as crate::MatrixCommon>::V,
+            C = <M as crate::MatrixCommon>::C,
+        >,
+    {
+        pairs
+            .iter()
+            .map(|&(k, l)| {
+                let h = steps[l];
+                let shifted = |e: f64| {
+                    let p: Vec<f64> = p
+                        .iter()
+                        .zip(&directions[l])
+                        .map(|(p, d)| p + e * d)
+                        .collect();
+                    bdf_sens(&make(&p), t_eval).swap_remove(k)
+                };
+                let (sp, sm) = (shifted(h), shifted(-h));
+                sp.iter()
+                    .zip(&sm)
+                    .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b) / (2.0 * h)).collect())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The parameters of the reset models: the resets are at t ≈ 0.605, 1.222, 1.827 and 2.438.
+    const RESET_P: [f64; 3] = [2.0, 2.0, 1.0];
+    /// Times between the resets, far enough from them for the central differences in `p`.
+    const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
+
+    /// The directions `p_k e_k` of [set_relative_seed].
+    fn relative_directions(p: &[f64]) -> Vec<Vec<f64>> {
+        unit_directions(p.len())
+            .into_iter()
+            .zip(p)
+            .map(|(d, p)| d.iter().map(|d| d * p).collect())
+            .collect()
+    }
+
+    /// Check the second-order sensitivities of all solvers through several resets against
+    /// central differences of the first-order sensitivities (which already go through the
+    /// resets).
+    fn check_reset_model<D: HessModel>(name: &str, set_alg_dv: bool, rtol: f64) {
+        let p = RESET_P;
+        let make_tol = |q: &[f64], tol: f64| {
+            let mut problem = model_problem::<D, M>(q, tol, tol);
+            problem.ic_options.set_alg_dv = set_alg_dv;
+            set_relative_seed(&mut problem, &p);
+            problem
+        };
+        let problem = make_tol(&p, 1e-10);
+        let pairs = problem.sens2_pairs();
+        // the central differences through the resets need tighter tolerances
+        let fd = fd_sens2(
+            &|q: &[f64]| make_tol(q, 1e-12),
+            &p,
+            &relative_directions(&p),
+            &RESET_T_EVAL,
+            &[1e-5; 3],
+            &pairs,
+        );
+        let base = bdf_sens(&problem, &RESET_T_EVAL);
+        for (solver, s) in solve_all(&problem, &RESET_T_EVAL) {
+            for (j, sens) in s.sens.iter().enumerate() {
+                assert_close(&format!("{name} {solver}: sens {j}"), sens, &base[j], 1e-4);
+            }
+            assert_eq!(s.sens2.len(), pairs.len());
+            for ((pair, w), fd) in pairs.iter().zip(&s.sens2).zip(&fd) {
+                assert_close(&format!("{name} {solver}: pair {pair:?}"), w, fd, rtol);
+            }
+        }
+    }
+
+    #[test]
+    fn logistic_reset_matches_finite_differences() {
+        check_reset_model::<LogisticReset>("logistic reset", false, 1e-4);
+    }
+
+    /// The finite-difference defaults of the time-mixed second derivatives of the root and the
+    /// reset give the same result, within their accuracy.
+    #[test]
+    fn logistic_reset_with_fd_time_terms_matches_finite_differences() {
+        check_reset_model::<LogisticResetFd>("logistic reset fd", false, 1e-4);
+    }
+
+    #[test]
+    fn dae_reset_matches_finite_differences() {
+        check_reset_model::<LogisticDaeReset>("dae reset", true, 1e-4);
+    }
+
+    /// The pairs `(k, l)` and `(l, k)` give the same second-order sensitivity through resets.
+    #[test]
+    fn symmetric_pairs_through_resets() {
+        let mut problem = model_problem::<LogisticReset, M>(&RESET_P, 1e-10, 1e-10);
+        set_relative_seed(&mut problem, &RESET_P);
+        problem.sens_pairs = Some(vec![(0, 1), (1, 0), (2, 1), (1, 2)]);
+        for (name, s) in solve_all(&problem, &RESET_T_EVAL) {
+            assert_close(name, &s.sens2[0], &s.sens2[1], 1e-9);
+            assert_close(name, &s.sens2[2], &s.sens2[3], 1e-9);
+        }
+    }
+
+    /// Two batches with different seeds give the results of two solves with one batch each.
+    #[test]
+    fn batched_reset_with_seed() {
+        // two directions for each of two batches: `[batch][direction][param]`
+        let seed = [
+            [[2.0, 0.0, 0.5], [0.0, 2.0, -1.0]],
+            [[0.3, 0.1, 0.0], [-1.0, 0.0, 1.0]],
+        ];
+        let pairs = vec![(0, 0), (0, 1), (1, 1)];
+        let batched = {
+            let mut problem = model_problem_batched::<LogisticReset, M>(&RESET_P, 1e-10, 1e-10, 2);
+            let ctx = problem.context().clone_with_nbatch(4).unwrap();
+            problem.sens_seed = Some(<M as crate::MatrixCommon>::V::from_vec(
+                seed.as_flattened().as_flattened().to_vec(),
+                ctx,
+            ));
+            problem.sens_pairs = Some(pairs.clone());
+            solve_all(&problem, &RESET_T_EVAL)
+        };
+        let single: Vec<_> = seed
+            .iter()
+            .map(|seed| {
+                let mut problem = model_problem::<LogisticReset, M>(&RESET_P, 1e-10, 1e-10);
+                let ctx = problem.context().clone_with_nbatch(2).unwrap();
+                problem.sens_seed = Some(<M as crate::MatrixCommon>::V::from_vec(
+                    seed.as_flattened().to_vec(),
+                    ctx,
+                ));
+                problem.sens_pairs = Some(pairs.clone());
+                solve_all(&problem, &RESET_T_EVAL)
+            })
+            .collect();
+        for (i, (name, s)) in batched.iter().enumerate() {
+            for (b, single) in single.iter().enumerate() {
+                let one = &single[i].1;
+                // one row (the output) per batch
+                let lane = |m: &Cols| m.iter().map(|c| vec![c[b]]).collect::<Cols>();
+                for (w, w1) in s.sens2.iter().zip(&one.sens2) {
+                    assert_close(&format!("{name}: batch {b}"), &lane(w), w1, 1e-6);
+                }
+            }
+        }
+    }
+
+    /// The first-order reset does not change the second-order sensitivities, so it is an error
+    /// on a solver of the second-order sensitivities.
+    #[test]
+    fn first_order_reset_on_sens2_solver_is_an_error() {
+        type Ls = <M as DefaultSolver>::LS;
+        let problem = model_problem::<LogisticReset, M>(&RESET_P, 1e-8, 1e-8);
+        fn check<'a, Eqn: OdeEquationsImplicitHessian<T = f64> + 'a>(
+            mut solver: impl crate::OdeSolverMethod<'a, Eqn>,
+        ) {
+            solver.set_stop_time(1.0).unwrap();
+            let root_idx = loop {
+                if let crate::OdeSolverStopReason::RootFound(t, idx) = solver.step().unwrap() {
+                    solver.state_mut_back(t).unwrap();
+                    break idx;
+                }
+            };
+            let err = solver.apply_reset_with_sens(root_idx).unwrap_err();
+            assert!(err.to_string().contains("apply_reset_with_sens2"), "{err}");
+            solver.apply_reset_with_sens2(root_idx).unwrap();
+        }
+        check(problem.bdf_sens2::<Ls>().unwrap());
+        check(problem.tr_bdf2_sens2::<Ls>().unwrap());
+        check(problem.tsit45_sens2().unwrap());
+    }
+
+    /// A grazing root (`r_y f + r_t = 0`) is an error, as for the first-order jump.
+    #[test]
+    fn grazing_root_is_an_error() {
+        type Ls = <M as DefaultSolver>::LS;
+        let problem = model_problem::<LogisticReset, M>(&RESET_P, 1e-8, 1e-8);
+        let mut solver = problem.bdf_sens2::<Ls>().unwrap();
+        // at y = 0 and t = 0: f = 0 and r_t = -r y / 10 = 0
+        {
+            let state = solver.state_mut();
+            state.y.fill(0.0);
+            state.dy.fill(0.0);
+        }
+        let err = solver.apply_reset_with_sens2(0).unwrap_err();
+        assert!(err.to_string().contains("zero"), "{err}");
     }
 
     fn unit_directions(n: usize) -> Vec<Vec<f64>> {
@@ -570,11 +744,7 @@ mod tests {
         let p = [0.04, 1e4, 3e7];
         let t_eval = [0.4, 4.0, 40.0, 400.0];
         // the seed is relative to the base parameters, and is held fixed when p changes
-        let directions: Vec<Vec<f64>> = unit_directions(3)
-            .into_iter()
-            .zip(p)
-            .map(|(d, p)| d.iter().map(|d| d * p).collect())
-            .collect();
+        let directions = relative_directions(&p);
         fn make<const DAE: bool>(
             p: &[f64],
             base: &[f64],
@@ -695,6 +865,9 @@ mod tests {
         problem.integrate_out = true;
         assert!(problem.bdf_sens2::<Ls>().is_err());
         problem.integrate_out = false;
+        assert!(problem.bdf_sens2::<Ls>().is_ok());
+        // a reset is no longer an error
+        let problem = model_problem::<LogisticReset, M>(&[1.0, 2.0, 0.3], 1e-6, 1e-6);
         assert!(problem.bdf_sens2::<Ls>().is_ok());
     }
 

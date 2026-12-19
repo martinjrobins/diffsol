@@ -3708,8 +3708,7 @@ mod tests {
             ode_equations::test_models::hessian_check::{
                 check_constant_op_hessian, check_nonlinear_op_hessian,
             },
-            OdeEquationsImplicitHessian, OdeEquationsImplicitHessianReset,
-            OdeEquationsImplicitSecondOrderAdjoint,
+            OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint,
         };
         use crate::{Matrix, NonLinearOpHessian, OdeEquations, Vector};
 
@@ -3893,13 +3892,62 @@ mod tests {
         }
         generate_tests_llvm_only!(diffsl_reset_root_time_mixed);
 
+        /// The second-order sensitivities through several resets (at t ≈ 0.605, 1.222, 1.827)
+        /// of a DiffSL model are those of the same hand-written model, `LogisticReset`, which
+        /// the tests of the second-order sensitivities check against finite differences.
+        #[cfg(feature = "diffsl-llvm")]
+        #[test]
+        fn diffsl_second_order_sensitivities_through_resets() {
+            use crate::{
+                ode_equations::test_models::hessian_models::{model_problem, LogisticReset},
+                DefaultSolver, DenseMatrix, OdeBuilder, SecondOrderSensitivitiesOdeSolverMethod,
+            };
+            type M = crate::NalgebraMat<f64>;
+            type Ls = <M as DefaultSolver>::LS;
+            const CODE: &str = "
+                in_i { r = 2.0, k = 2.0, y0 = 1.0 }
+                u_i { y = y0 }
+                F_i { r * y * (1 - y / k) }
+                stop_i { y * y / k - k / 2 - r * t * y / 10 }
+                reset_i { y0 * y * y / k * (1 + t * t / 20) }
+                out_i { y * y }
+            ";
+            let p = [2.0, 2.0, 1.0];
+            let t_eval = [0.3, 0.9, 1.5, 2.1];
+            let diffsl = OdeBuilder::<M>::new()
+                .p(p.to_vec())
+                .rtol(1e-10)
+                .atol([1e-10])
+                .build_from_eqn(compile::<crate::LlvmModule, M>(CODE, second_order()))
+                .unwrap();
+            let model = model_problem::<LogisticReset, M>(&p, 1e-10, 1e-10);
+            let (_, _, actual, _) = diffsl
+                .bdf_sens2::<Ls>()
+                .unwrap()
+                .solve_dense_second_order_sensitivities(&t_eval)
+                .unwrap();
+            let (_, _, expected, _) = model
+                .bdf_sens2::<Ls>()
+                .unwrap()
+                .solve_dense_second_order_sensitivities(&t_eval)
+                .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (pair, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                for i in 0..t_eval.len() {
+                    let (a, e) = (a.column(i)[0], e.column(i)[0]);
+                    assert!(
+                        (a - e).abs() <= 1e-6 * e.abs().max(1.0),
+                        "pair {pair}, time {i}: {a} != {e}"
+                    );
+                }
+            }
+        }
+
         #[cfg(feature = "diffsl-llvm")]
         #[test]
         fn diffsl_meets_second_order_equations_traits() {
             fn assert_impl<
-                E: OdeEquationsImplicitHessian
-                    + OdeEquationsImplicitHessianReset
-                    + OdeEquationsImplicitSecondOrderAdjoint,
+                E: OdeEquationsImplicitHessian + OdeEquationsImplicitSecondOrderAdjoint,
             >() {
             }
             assert_impl::<DiffSl<crate::NalgebraMat<f64>, crate::LlvmModule>>();

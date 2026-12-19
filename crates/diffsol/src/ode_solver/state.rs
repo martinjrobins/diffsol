@@ -16,6 +16,10 @@ use crate::{
     Vector, VectorIndex, VectorView,
 };
 use crate::{linear_solver::solve_with_matrix, non_linear_solver_error, NoLineSearch};
+use crate::{
+    ode_equations::sens2_equations::{hess_with_time_mul, PairLanes},
+    OdeEquationsImplicitHessian, Sens2Equations,
+};
 
 /// Zeros of `v`'s length with `ndirections` lanes for each of its lanes, lane
 /// `b * ndirections + k` holding direction `k` of batch `b`: one vector of a state from
@@ -114,6 +118,27 @@ pub struct StateRefMut<'a, V: Vector> {
     pub ds2: &'a mut V,
     pub t: &'a mut V::T,
     pub h: &'a mut V::T,
+}
+
+/// The error message of a first-order reset on a solver of the second-order sensitivities.
+pub(crate) const RESET_NEEDS_SENS2: &str =
+    "apply_reset_with_sens does not change the second-order sensitivities; use apply_reset_with_sens2 instead";
+
+/// The values of the first-order jump of the sensitivities at a reset (see
+/// [StateRefMut::reset_with_sens]), which the second-order jump uses again.
+pub(crate) struct ResetEvent<V: Vector> {
+    /// the state `y⁻` before the reset
+    pub(crate) y_minus: V,
+    /// `f⁻ = dy⁻`
+    pub(crate) f_minus: V,
+    /// the sensitivities `s⁻` before the reset (one lane per (batch, direction))
+    pub(crate) s_minus: V,
+    /// the time shift `τ_k` of the root, one value per (batch, direction)
+    pub(crate) tau: V,
+    /// `d = r_y f⁻ + r_t` of the active root, one value per batch
+    pub(crate) d: V,
+    /// `c = G_y f⁻ + G_t - f⁺`
+    pub(crate) c: V,
 }
 
 /// Check that the derivative of root `root_idx` along the flow, `r_y f + r_t`, is not zero in
@@ -662,15 +687,313 @@ impl<V: Vector> StateRefMut<'_, V> {
         self.set_consistent_augmented::<LS, _, _>(problem, &mut augmented_eqn)
     }
 
+    /// Set `ydd` to the second time derivative `ÿ` of the state, for a problem with no mass
+    /// matrix: `ÿ = f_y ẏ + f_t`, with `ẏ = dy`. See [Self::second_time_derivative].
+    pub(crate) fn second_time_derivative_without_mass<Eqn>(
+        &self,
+        problem: &OdeSolverProblem<Eqn>,
+        ydd: &mut V,
+    ) where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+    {
+        let rhs = problem.eqn.rhs();
+        let t = *self.t;
+        let mut f_t = V::zeros(ydd.len(), ydd.context().clone());
+        rhs.jac_mul_inplace(self.y, t, self.dy, ydd);
+        rhs.time_partial_inplace(self.y, t, &mut f_t);
+        *ydd += &f_t;
+    }
+
+    /// Set `ydd` to the second time derivative `ÿ` of the state. This is the "time
+    /// sensitivity" of the state: the time derivative of `M ẏ = f(y, t)` gives
+    /// `M ÿ = f_y ẏ + f_t - Ṁ ẏ`, with `ẏ = dy`. It uses the same rules as
+    /// [Self::set_consistent_augmented]:
+    ///
+    /// - With no mass matrix, `ÿ = f_y ẏ + f_t`.
+    /// - With a mass matrix that has no zero diagonal entries, `ÿ` is the solution of the
+    ///   equation above. `Ṁ ẏ` is from [crate::LinearOp::time_partial_inplace] of the mass
+    ///   matrix.
+    /// - With algebraic states, the second time derivative of the algebraic constraints
+    ///   `0 = g(y, t)` gives the algebraic rows `g_y ÿ = -(g_yy[ẏ, ẏ] + 2 g_yt ẏ + g_tt)`. If
+    ///   `ic_options.set_alg_dv` is not set, the algebraic part of `ÿ` is 0 (the
+    ///   differential part does not depend on it, because the mass matrix is semi-explicit).
+    ///
+    /// `y` and `dy` must be consistent (for example from [Self::set_consistent]).
+    pub(crate) fn second_time_derivative<LS, Eqn>(
+        &self,
+        problem: &OdeSolverProblem<Eqn>,
+        ydd: &mut V,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        self.second_time_derivative_without_mass(problem, ydd);
+        let eqn = &problem.eqn;
+        let Some(mass_op) = eqn.mass() else {
+            return Ok(());
+        };
+        let t = *self.t;
+        let ctx = ydd.context().clone();
+        let n = ydd.len();
+        let one = V::T::one();
+
+        // ydd -= Ṁ ẏ
+        let mut mass_t = V::zeros(n, ctx.clone());
+        mass_op.time_partial_inplace(self.dy, t, &mut mass_t);
+        *ydd -= &mass_t;
+
+        let mass = mass_op.matrix(t);
+        let (algebraic_indices, _) = mass.partition_indices_by_zero_diagonal();
+        if algebraic_indices.is_empty() {
+            solve_with_matrix::<LS, _>(&mass, ydd, false)?;
+            return Ok(());
+        }
+        let rhs = eqn.rhs();
+        let jac = rhs.jacobian(self.y, t);
+        // -(f_yy[ẏ, ẏ] + 2 f_yt ẏ + f_tt): the second derivative with time along (ẏ, 0, 1)
+        let mut neg_alg = V::zeros(n, ctx.clone());
+        let zero_p = V::zeros(rhs.nparams(), ctx.clone());
+        let ones = V::from_element(1, one, ctx);
+        hess_with_time_mul(
+            &rhs,
+            self.y,
+            t,
+            (self.dy, &zero_p, &ones),
+            (self.dy, &zero_p, &ones),
+            &mut neg_alg,
+        );
+        neg_alg *= scale(-one);
+        solve_consistent_derivative::<LS, _>(&mass, &jac, &algebraic_indices, &neg_alg, ydd)?;
+        if !problem.ic_options.set_alg_dv {
+            ydd.assign_at_indices(&algebraic_indices, V::T::zero());
+        }
+        Ok(())
+    }
+
+    /// Apply a reset operator to the current state and propagate the first- and the
+    /// second-order forward sensitivities through a time-dependent root-triggered event
+    /// correction (no mass matrix).
+    ///
+    /// The state must hold the second-order sensitivities of [Sens2Equations] in `s2`. After the
+    /// reset, `dy`, `ds` and `ds2` are calculated again for the new `y`, `s` and `s2`. See
+    /// [Self::apply_reset_with_sens2_mass] for the jump of `s2`.
+    ///
+    /// If a mass matrix is present use [`Self::apply_reset_with_sens2_mass`] instead.
+    pub fn apply_reset_with_sens2<Eqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        root_idx: usize,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+    {
+        if problem.eqn.mass().is_some() {
+            return Err(ode_solver_error!(
+                Other,
+                "apply_reset_with_sens2 cannot be used with a mass matrix; use apply_reset_with_sens2_mass instead"
+            ));
+        }
+        self.reset_with_sens2(
+            problem,
+            root_idx,
+            |state, sens| {
+                state.set_consistent_augmented_without_mass(sens);
+                Ok(())
+            },
+            |state, ydd| {
+                state.second_time_derivative_without_mass(problem, ydd);
+                Ok(())
+            },
+            |state| state.apply_reset::<Eqn>(problem),
+            |state, sens2| {
+                state.set_consistent_augmented2_without_mass(sens2);
+                Ok(())
+            },
+        )
+    }
+
+    /// Apply a reset operator to the current state and propagate the first- and the
+    /// second-order forward sensitivities through a time-dependent root-triggered event
+    /// correction, with mass-matrix support (semi-explicit DAEs, as
+    /// [Self::apply_reset_with_sens_mass]).
+    ///
+    /// The first-order jump is the one of [Self::apply_reset_with_sens_mass]. The
+    /// second-order jump differentiates the event condition `r(y(τ(p)), p, τ(p)) = 0` and the
+    /// reset `y⁺(τ(p)) = G(y⁻(τ(p)), p, τ(p))` one more time. For each pair `(k, l)`, with the
+    /// directions with time `ξ_k = (s⁻_k + f⁻ τ_k, v_k, τ_k)` and the second derivative with
+    /// time `D̃²` (see [Sens2Equations]):
+    ///
+    /// ```text
+    /// X_kl  = w⁻_kl + ṡ⁻_k τ_l + ṡ⁻_l τ_k + ÿ⁻ τ_k τ_l
+    /// τ_kl  = -(r_y X_kl + D̃²r[ξ_k, ξ_l]) / d
+    /// w⁺_kl = G_y X_kl + D̃²G[ξ_k, ξ_l] - ṡ⁺_k τ_l - ṡ⁺_l τ_k - ÿ⁺ τ_k τ_l + c τ_kl
+    /// ```
+    ///
+    /// where `d = r_y f⁻ + r_t`, `c = G_y f⁻ + G_t - f⁺` and `τ_k` are the values of the
+    /// first-order jump, `ṡ = ds` and `ÿ` is the second time derivative of the state. After the
+    /// jump, [Self::set_consistent_augmented2] gives `ds2` (and the algebraic part of `s2`).
+    pub fn apply_reset_with_sens2_mass<LS, Eqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        root_idx: usize,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        self.reset_with_sens2(
+            problem,
+            root_idx,
+            |state, sens| state.set_consistent_augmented::<LS, _, _>(problem, sens),
+            |state, ydd| state.second_time_derivative::<LS, _>(problem, ydd),
+            |state| state.apply_reset_with_mass::<LS, Eqn>(problem),
+            |state, sens2| state.set_consistent_augmented2::<LS, _, _>(problem, sens2),
+        )
+    }
+
+    /// The shared part of [Self::apply_reset_with_sens2] and
+    /// [Self::apply_reset_with_sens2_mass]. The closures make the first-order sensitivities
+    /// consistent, calculate `ÿ`, reset `y` and `dy`, and make the second-order sensitivities
+    /// consistent.
+    fn reset_with_sens2<'p, Eqn>(
+        &mut self,
+        problem: &'p OdeSolverProblem<Eqn>,
+        root_idx: usize,
+        consistent_sens: impl Fn(&mut Self, &mut SensEquations<'p, Eqn>) -> Result<(), DiffsolError>,
+        second_time_derivative: impl Fn(&Self, &mut V) -> Result<(), DiffsolError>,
+        reset_state: impl FnOnce(&mut Self) -> Result<(), DiffsolError>,
+        consistent_sens2: impl FnOnce(
+            &mut Self,
+            &mut Sens2Equations<'p, Eqn>,
+        ) -> Result<(), DiffsolError>,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+        V: 'p,
+    {
+        // these check the seed and the pairs, so make them before the state changes
+        let mut sens_eqn = SensEquations::new(problem)?;
+        let mut sens2_eqn = Sens2Equations::new(problem)?;
+        let lanes = sens2_eqn.lanes();
+        let nbatch = problem.context().nbatch();
+        if self.s2.context().nbatch() != nbatch * lanes.npairs() {
+            return Err(ode_solver_error!(StateProblemMismatch));
+        }
+        let nstates = problem.eqn.rhs().nstates();
+        let ctx = problem.context().clone();
+
+        // ṡ⁻ from the equations at (y⁻, s⁻), not the interpolated ds, and ÿ⁻
+        consistent_sens(self, &mut sens_eqn)?;
+        let ds_minus = self.ds.clone();
+        let mut ydd_minus = V::zeros(nstates, ctx.clone());
+        second_time_derivative(self, &mut ydd_minus)?;
+
+        let event = self.reset_with_sens(problem, root_idx, reset_state)?;
+        // s⁺ and ṡ⁺, and ÿ⁺
+        consistent_sens(self, &mut sens_eqn)?;
+        let mut ydd_plus = V::zeros(nstates, ctx);
+        second_time_derivative(self, &mut ydd_plus)?;
+
+        self.sens2_jump(
+            problem,
+            sens2_eqn.lanes(),
+            root_idx,
+            event,
+            (&ds_minus, &ydd_minus),
+            &ydd_plus,
+        );
+        consistent_sens2(self, &mut sens2_eqn)
+    }
+
+    /// The second-order jump of [Self::apply_reset_with_sens2_mass], for all pairs at once on
+    /// the pair lanes: `s2` holds `w⁻` on entry and `w⁺` on exit. `ds` must hold `ṡ⁺`.
+    ///
+    /// The derivation: `Y_kl = X_kl + f⁻ τ_kl` is the second derivative of `y⁻(τ(p))`, and
+    /// `Z_kl = G_y Y_kl + G_t τ_kl + D̃²G[ξ_k, ξ_l]` is the second derivative of `y⁺(τ(p))`. The
+    /// time shift back to the fixed time `τ` gives
+    /// `w⁺_kl = Z_kl - ṡ⁺_k τ_l - ṡ⁺_l τ_k - ÿ⁺ τ_k τ_l - f⁺ τ_kl`, and the `τ_kl` terms then
+    /// give `c τ_kl`. `τ_kl` is from the second derivative of the event condition,
+    /// `r_y Y_kl + r_t τ_kl + D̃²r[ξ_k, ξ_l] = 0`.
+    fn sens2_jump<Eqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        lanes: &PairLanes<V>,
+        root_idx: usize,
+        event: ResetEvent<V>,
+        (ds_minus, ydd_minus): (&V, &V),
+        ydd_plus: &V,
+    ) where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+    {
+        let eqn = &problem.eqn;
+        // reset_with_sens has checked that both are there
+        let reset_op = eqn.reset().expect("a reset operator");
+        let root_op = eqn.root().expect("a root operator");
+        let nstates = eqn.rhs().nstates();
+        let one = V::T::one();
+        let (t, y) = (*self.t, &event.y_minus);
+
+        // the directions with time on the pair lanes: Y = s⁻ + f⁻ τ, ṡ⁻, ṡ⁺ and τ of each pair
+        let mut y_dir = event.s_minus;
+        y_dir.batched_axpy(&event.tau, &event.f_minus, one);
+        let gather = |src: &V, len: usize| {
+            let (mut a, mut b) = (lanes.pair_zeros(len), lanes.pair_zeros(len));
+            lanes.gather_pair_sens(src, &mut a, &mut b);
+            (a, b)
+        };
+        let (y1, y2) = gather(&y_dir, nstates);
+        let (ds_minus1, ds_minus2) = gather(ds_minus, nstates);
+        let (ds_plus1, ds_plus2) = gather(self.ds, nstates);
+        let (mut tau1, mut tau2) = gather(&event.tau, 1);
+        let mut tau12 = lanes.pair_zeros(1);
+        tau12.for_each_batch([&tau1, &tau2], |o, [a, b], _| o[0] = a[0] * b[0]);
+
+        // X = w⁻ + ṡ⁻_k τ_l + ṡ⁻_l τ_k + ÿ⁻ τ_k τ_l
+        let mut x = self.s2.clone();
+        x.batched_axpy(&tau2, &ds_minus1, one);
+        x.batched_axpy(&tau1, &ds_minus2, one);
+        x.batched_axpy(&tau12, ydd_minus, one);
+
+        let (v1, v2) = lanes.pair_directions();
+
+        // τ_kl = -(r_y X + D̃²r[ξ_k, ξ_l]) / d
+        let nroots = root_op.nout();
+        let mut root_x = lanes.pair_zeros(nroots);
+        let mut d2 = lanes.pair_zeros(nroots);
+        root_op.jac_mul_inplace(y, t, &x, &mut root_x);
+        hess_with_time_mul(&root_op, y, t, (&y1, v1, &tau1), (&y2, v2, &tau2), &mut d2);
+        root_x += &d2;
+        let mut tau_kl = lanes.pair_zeros(1);
+        tau_kl.for_each_batch([&root_x, &event.d], |o, [rx, d], _| {
+            o[0] = -rx[root_idx] / d[0];
+        });
+
+        // w⁺ = G_y X + D̃²G[ξ_k, ξ_l] - ṡ⁺_k τ_l - ṡ⁺_l τ_k - ÿ⁺ τ_k τ_l + c τ_kl
+        let mut d2 = lanes.pair_zeros(nstates);
+        hess_with_time_mul(&reset_op, y, t, (&y1, v1, &tau1), (&y2, v2, &tau2), &mut d2);
+        let w = &mut *self.s2;
+        reset_op.jac_mul_inplace(y, t, &x, w);
+        *w += &d2;
+        for tau in [&mut tau1, &mut tau2, &mut tau12] {
+            *tau *= scale(-one);
+        }
+        w.batched_axpy(&tau2, &ds_plus1, one);
+        w.batched_axpy(&tau1, &ds_plus2, one);
+        w.batched_axpy(&tau12, ydd_plus, one);
+        w.batched_axpy(&tau_kl, &event.c, one);
+    }
+
     /// The shared part of [`Self::apply_reset_with_sens`] and
     /// [`Self::apply_reset_with_sens_mass`]: `reset_state` resets `y` and `dy`, and this function
-    /// applies the event correction to all sensitivity channels.
+    /// applies the event correction to all sensitivity channels. It returns the values of the
+    /// correction, for the second-order jump (see [`Self::apply_reset_with_sens2`]).
     fn reset_with_sens<Eqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
         root_idx: usize,
         reset_state: impl FnOnce(&mut Self) -> Result<(), DiffsolError>,
-    ) -> Result<(), DiffsolError>
+    ) -> Result<ResetEvent<V>, DiffsolError>
     where
         Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
     {
@@ -738,14 +1061,26 @@ impl<V: Vector> StateRefMut<'_, V> {
         root_p.update(&root_op, &y_before, t);
         root_p.add_to(&mut root_s);
 
+        // d = r_x f⁻ + r_t, one scalar per batch
+        let mut d = V::zeros(1, ctx);
+        d.for_each_batch([&root_flow, &root_t], |d, [rflow, rt], _| {
+            d[0] = rflow[root_idx] + rt[root_idx];
+        });
         // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
-        tau_p.for_each_batch([&root_flow, &root_t, &root_s], |tau, [rflow, rt, rs], _| {
-            tau[0] = -rs[root_idx] / (rflow[root_idx] + rt[root_idx]);
+        tau_p.for_each_batch([&root_s, &d], |tau, [rs, d], _| {
+            tau[0] = -rs[root_idx] / d[0];
         });
         s_plus.batched_axpy(&tau_p, &correction_dir, V::T::one());
         self.s.copy_from(&s_plus);
 
-        Ok(())
+        Ok(ResetEvent {
+            y_minus: y_before,
+            f_minus,
+            s_minus: s_before,
+            tau: tau_p,
+            d,
+            c: correction_dir,
+        })
     }
 
     /// Propagate adjoint variables through a time-dependent root-triggered reset.
@@ -1615,6 +1950,60 @@ mod test {
                 }
             }
         };
+    }
+
+    /// The second time derivative of the state: for an ODE, a central difference of
+    /// `f(y + e ẏ)`; for the DAE [LogisticDaeReset], the closed form from
+    /// `x' = r (x - z)`, `z = x² / k`.
+    #[test]
+    fn second_time_derivative() {
+        use crate::ode_equations::test_models::hessian_models::{
+            model_problem, Logistic, LogisticDaeReset,
+        };
+        type M = NalgebraMat<f64>;
+        type V = crate::NalgebraVec<f64>;
+        type LS = NalgebraLU<f64>;
+        let p = [2.0, 2.0, 1.0];
+
+        let problem = model_problem::<Logistic, M>(&p, 1e-8, 1e-8);
+        let mut state = BdfState::<V>::new_and_consistent::<LS, _>(&problem, 1).unwrap();
+        let mut ydd = V::zeros(1, *problem.context());
+        state
+            .as_mut()
+            .second_time_derivative::<LS, _>(&problem, &mut ydd)
+            .unwrap();
+        let rhs = problem.eqn.rhs();
+        let e = 1e-6;
+        let at = |c: f64| {
+            let mut y = state.y.clone();
+            y.axpy(c, &state.dy, 1.0);
+            rhs.call(&y, 0.0)
+        };
+        let mut fd = at(e);
+        fd -= &at(-e);
+        fd *= crate::scale(0.5 / e);
+        ydd.assert_eq_st(&fd, 1e-8);
+
+        for set_alg_dv in [true, false] {
+            let mut problem = model_problem::<LogisticDaeReset, M>(&p, 1e-8, 1e-8);
+            problem.ic_options.set_alg_dv = set_alg_dv;
+            let mut state = BdfState::<V>::new_and_consistent::<LS, _>(&problem, 1).unwrap();
+            let mut ydd = V::zeros(2, *problem.context());
+            state
+                .as_mut()
+                .second_time_derivative::<LS, _>(&problem, &mut ydd)
+                .unwrap();
+            let (r, k) = (p[0], p[1]);
+            let (x, dx, dz) = (state.y[0], state.dy[0], state.dy[1]);
+            let ddx = r * (dx - dz);
+            let ddz = if set_alg_dv {
+                2.0 * (dx * dx + x * ddx) / k
+            } else {
+                assert_eq!(dz, 0.0);
+                0.0
+            };
+            ydd.assert_eq_st(&V::from_vec(vec![ddx, ddz], *problem.context()), 1e-10);
+        }
     }
 
     consistency_tests!(test_consistent_initialisation);

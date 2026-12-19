@@ -298,6 +298,21 @@ where
         self.state_mut().apply_reset_with_sens(problem, root_idx)
     }
 
+    /// Apply the problem's configured reset operator to the current state and propagate the
+    /// first- and the second-order forward sensitivities (see [`crate::Sens2Equations`])
+    /// through the active root event.
+    ///
+    /// This is typically used after [`Self::state_mut_back`] has moved the solver to a root time.
+    /// See [`StateRefMut::apply_reset_with_sens2_mass`] for the jump of the second-order
+    /// sensitivities.
+    fn apply_reset_with_sens2(&mut self, root_idx: usize) -> Result<(), DiffsolError>
+    where
+        Eqn: crate::OdeEquationsImplicitHessian,
+    {
+        let problem = self.problem();
+        self.state_mut().apply_reset_with_sens2(problem, root_idx)
+    }
+
     /// Get the current order of accuracy of the solver (e.g. explict euler method is first-order)
     fn order(&self) -> usize;
 

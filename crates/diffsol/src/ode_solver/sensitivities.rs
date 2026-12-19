@@ -4,9 +4,9 @@ use crate::{
     ode_solver::method::write_state_out,
     ode_solver::solution::{Solution, SolutionMode},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Context, DefaultDenseMatrix,
-    DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
-    OdeEquationsImplicitSens, OdeSolverProblem, OdeSolverStopReason, Op, SensEquations, StateRef,
-    Vector, VectorViewMut,
+    DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian, OdeEquations,
+    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason, Op,
+    SensEquations, StateRef, Vector, VectorViewMut,
 };
 
 pub trait SensitivitiesOdeSolverMethod<'a, Eqn>:
@@ -68,6 +68,7 @@ where
             &mut out_sens,
             &mut self,
             start_col,
+            false,
         )?;
         soln.stop_reason = Some(stop_reason);
         soln.mode = SolutionMode::Tevals(col);
@@ -165,7 +166,8 @@ where
             return Err(ode_solver_error!(InvalidTEval));
         }
 
-        let (stop_reason, col) = solve_dense_sensitivities_auto_reset(
+        let has_reset = self.problem().eqn.reset().is_some();
+        let (stop_reason, col) = solve_dense_sensitivities(
             &mut ret,
             &mut ret_sens,
             t_eval,
@@ -176,6 +178,7 @@ where
             &mut tmp_out_sens,
             self,
             0,
+            has_reset,
         )?;
 
         if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
@@ -202,6 +205,64 @@ where
     }
 }
 
+/// The step loop of the dense solvers: step the solver to `t_eval[t_eval.len()-1]`, and call
+/// `write` for each time in `t_eval` from column `start_col`, when the solver has passed it.
+///
+/// At a root, the columns up to the root time are written and the solver is moved back to the
+/// root time. With `reset`, the reset is then applied and the solve continues (or stops with
+/// [OdeSolverStopReason::TstopReached] if the root is at the last time); without `reset`, the
+/// solve stops with [OdeSolverStopReason::RootFound].
+///
+/// Returns the stop reason and the first column that was not written.
+pub(crate) fn dense_loop<'a, Eqn, S>(
+    s: &mut S,
+    t_eval: &[Eqn::T],
+    start_col: usize,
+    mut write: impl FnMut(&S, Eqn::T, usize) -> Result<(), DiffsolError>,
+    mut reset: Option<impl FnMut(&mut S, usize) -> Result<(), DiffsolError>>,
+) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
+where
+    Eqn: OdeEquations + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    let t_final = t_eval[t_eval.len() - 1];
+    s.set_stop_time(t_final)?;
+    let mut col = start_col;
+    loop {
+        let stop_reason = s.step()?;
+        let t_current = match stop_reason {
+            OdeSolverStopReason::RootFound(t, _) => t,
+            _ => s.state().t,
+        };
+        while col < t_eval.len() && t_eval[col] <= t_current {
+            write(s, t_eval[col], col)?;
+            col += 1;
+        }
+        match stop_reason {
+            OdeSolverStopReason::InternalTimestep => {}
+            OdeSolverStopReason::TstopReached => {
+                assert!(
+                    col == t_eval.len(),
+                    "Solver reached stop time before consuming all t_eval points, this should not happen"
+                );
+                return Ok((stop_reason, col));
+            }
+            OdeSolverStopReason::RootFound(t_root, root_idx) => {
+                s.state_mut_back(t_root)?;
+                let Some(reset) = reset.as_mut() else {
+                    return Ok((stop_reason, col));
+                };
+                reset(s, root_idx)?;
+                if s.state().t < t_final {
+                    s.set_stop_time(t_final)?;
+                } else {
+                    return Ok((OdeSolverStopReason::TstopReached, col));
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_dense_sensitivities<'a, Eqn, S>(
     ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
@@ -215,154 +276,29 @@ fn solve_dense_sensitivities<'a, Eqn, S>(
     tmp_out_sens: &mut ParamTerm<'_, <Eqn as Op>::M>,
     s: &mut S,
     start_col: usize,
+    apply_resets: bool,
 ) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
 where
     Eqn: OdeEquationsImplicitSens + 'a,
     Eqn::V: DefaultDenseMatrix,
     S: SensitivitiesOdeSolverMethod<'a, Eqn>,
 {
-    s.set_stop_time(t_eval[t_eval.len() - 1])?;
-    let mut stop_reason: OdeSolverStopReason<Eqn::T>;
-    let mut col = start_col;
-    loop {
-        stop_reason = s.step()?;
-        let t_current = if let OdeSolverStopReason::RootFound(t, _) = stop_reason {
-            t
-        } else {
-            s.state().t
-        };
-        while col < t_eval.len() && t_eval[col] <= t_current {
-            dense_write_out_sensitivities(
-                s,
-                ret,
-                ret_sens,
-                t_eval[col],
-                col,
-                tmp_nout,
-                tmp_nstates,
-                tmp_nsens,
-                tmp_nsens_out,
-                tmp_out_sens,
-            )?;
-            col += 1;
-        }
-        match stop_reason {
-            OdeSolverStopReason::InternalTimestep => {}
-            OdeSolverStopReason::TstopReached => {
-                assert!(
-                    col == t_eval.len(),
-                    "Solver reached stop time before consuming all t_eval points, this should not happen"
-                );
-                break;
-            }
-            OdeSolverStopReason::RootFound(t_root, _) => {
-                s.state_mut_back(t_root)?;
-                break;
-            }
-        }
-    }
-    Ok((stop_reason, col))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn solve_dense_sensitivities_auto_reset<'a, Eqn, S>(
-    ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
-    ret_sens: &mut [<Eqn::V as DefaultDenseMatrix>::M],
-    t_eval: &[Eqn::T],
-    tmp_nout: &mut Eqn::V,
-    tmp_nstates: &mut Eqn::V,
-    tmp_nsens: &mut Eqn::V,
-    tmp_nsens_out: &mut Eqn::V,
-    // `tmp_out_sens` holds the output operator's parameter term `g_p`
-    tmp_out_sens: &mut ParamTerm<'_, <Eqn as Op>::M>,
-    s: &mut S,
-    start_col: usize,
-) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
-where
-    Eqn: OdeEquationsImplicitSens + 'a,
-    Eqn::V: DefaultDenseMatrix,
-    Eqn::M: DefaultSolver,
-    S: SensitivitiesOdeSolverMethod<'a, Eqn>,
-{
-    s.set_stop_time(t_eval[t_eval.len() - 1])?;
-    let has_reset = s.problem().eqn.reset().is_some();
-    let mut stop_reason: OdeSolverStopReason<Eqn::T>;
-    let mut col = start_col;
-    loop {
-        stop_reason = s.step()?;
-        match stop_reason {
-            OdeSolverStopReason::InternalTimestep => {
-                while col < t_eval.len() && t_eval[col] <= s.state().t {
-                    dense_write_out_sensitivities(
-                        s,
-                        ret,
-                        ret_sens,
-                        t_eval[col],
-                        col,
-                        tmp_nout,
-                        tmp_nstates,
-                        tmp_nsens,
-                        tmp_nsens_out,
-                        tmp_out_sens,
-                    )?;
-                    col += 1;
-                }
-            }
-            OdeSolverStopReason::TstopReached => {
-                while col < t_eval.len() && t_eval[col] <= s.state().t {
-                    dense_write_out_sensitivities(
-                        s,
-                        ret,
-                        ret_sens,
-                        t_eval[col],
-                        col,
-                        tmp_nout,
-                        tmp_nstates,
-                        tmp_nsens,
-                        tmp_nsens_out,
-                        tmp_out_sens,
-                    )?;
-                    col += 1;
-                }
-                assert!(
-                    col == t_eval.len(),
-                    "Solver reached stop time before consuming all t_eval points, this should not happen"
-                );
-                break;
-            }
-            OdeSolverStopReason::RootFound(t_root, root_idx) => {
-                while col < t_eval.len() && t_eval[col] <= t_root {
-                    dense_write_out_sensitivities(
-                        s,
-                        ret,
-                        ret_sens,
-                        t_eval[col],
-                        col,
-                        tmp_nout,
-                        tmp_nstates,
-                        tmp_nsens,
-                        tmp_nsens_out,
-                        tmp_out_sens,
-                    )?;
-                    col += 1;
-                }
-                s.state_mut_back(t_root)?;
-                if has_reset {
-                    s.apply_reset_with_sens(root_idx)?;
-                    if s.state().t < t_eval[t_eval.len() - 1] {
-                        s.set_stop_time(t_eval[t_eval.len() - 1])?;
-                    } else {
-                        stop_reason = OdeSolverStopReason::TstopReached;
-                        break;
-                    }
-                } else {
-                    stop_reason = OdeSolverStopReason::RootFound(t_root, root_idx);
-                    break;
-                }
-            }
-        }
-    }
-    Ok((stop_reason, col))
+    let write = |s: &S, t, col| {
+        dense_write_out_sensitivities(
+            s,
+            ret,
+            ret_sens,
+            t,
+            col,
+            tmp_nout,
+            tmp_nstates,
+            tmp_nsens,
+            tmp_nsens_out,
+            tmp_out_sens,
+        )
+    };
+    let reset = apply_resets.then_some(|s: &mut S, root_idx| s.apply_reset_with_sens(root_idx));
+    dense_loop(s, t_eval, start_col, write, reset)
 }
 
 #[allow(clippy::too_many_arguments)]

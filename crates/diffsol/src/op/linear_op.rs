@@ -1,4 +1,4 @@
-use super::Op;
+use super::{nonlinear_op::central_time_difference, Op};
 use crate::{Matrix, Vector};
 use num_traits::{One, Zero};
 
@@ -15,6 +15,25 @@ pub trait LinearOp: Op {
 
     /// Compute the operator via a GEMV operation (i.e. `y = A(t) * x + beta * y`)
     fn gemv_inplace(&self, x: &Self::V, t: Self::T, beta: Self::T, y: &mut Self::V);
+
+    /// Compute the partial time derivative of the operator, `y = ∂A/∂t(t) * x`, at a given
+    /// state and time (for a mass matrix `M(t)`, this is `Ṁ x`).
+    ///
+    /// The default implementation is a central finite difference in `t` of [Self::call_inplace],
+    /// with the step `h = (1 + |t|) * EPSILON^(1/3)`, as
+    /// [crate::NonLinearOp::time_partial_inplace]. It is exactly 0 for an operator that does
+    /// not depend on `t`. Override this method to supply an exact value.
+    fn time_partial_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+        central_time_difference(t, y, |t, y| self.call_inplace(x, t, y));
+    }
+
+    /// Compute the partial time derivative `∂A/∂t(t) * x` and return it. The result has the
+    /// lanes of `x`. Use [Self::time_partial_inplace] for a non-allocating version.
+    fn time_partial(&self, x: &Self::V, t: Self::T) -> Self::V {
+        let mut y = Self::V::zeros(self.nout(), x.context().clone());
+        self.time_partial_inplace(x, t, &mut y);
+        y
+    }
 
     /// Compute the matrix representation of the operator `A(t)` and return it.
     /// See [Self::matrix_inplace] for a non-allocating version.
@@ -204,6 +223,71 @@ mod tests {
                 NalgebraContext::default(),
             ));
         }
+    }
+
+    /// `A(t) = diag(t², sin t)`, with the default time partial derivative, or with
+    /// `exact = true` an override that gives `-x` (a value the default can not give), to check
+    /// that a reference forwards the override.
+    struct TimeLinearOp {
+        ctx: NalgebraContext,
+        exact: bool,
+    }
+
+    impl Op for TimeLinearOp {
+        type T = f64;
+        type V = crate::NalgebraVec<f64>;
+        type M = M;
+        type C = NalgebraContext;
+
+        fn context(&self) -> &Self::C {
+            &self.ctx
+        }
+        fn nstates(&self) -> usize {
+            2
+        }
+        fn nout(&self) -> usize {
+            2
+        }
+        fn nparams(&self) -> usize {
+            0
+        }
+    }
+
+    impl LinearOp for TimeLinearOp {
+        fn gemv_inplace(&self, x: &Self::V, t: Self::T, beta: Self::T, y: &mut Self::V) {
+            let out = Self::V::from_vec(
+                vec![t * t * x.get_index(0), t.sin() * x.get_index(1)],
+                self.ctx,
+            );
+            y.axpy(1.0, &out, beta);
+        }
+        fn time_partial_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+            if !self.exact {
+                return super::central_time_difference(t, y, |t, y| self.call_inplace(x, t, y));
+            }
+            y.copy_from(x);
+            *y *= crate::scale(-1.0);
+        }
+    }
+
+    #[test]
+    fn linear_op_time_partial() {
+        let ctx = NalgebraContext::default();
+        let x = crate::NalgebraVec::from_vec(vec![1.5, -2.0], ctx);
+        let t: f64 = 0.7;
+        let expected = crate::NalgebraVec::from_vec(vec![2.0 * t * 1.5, -2.0 * t.cos()], ctx);
+        let op = TimeLinearOp { ctx, exact: false };
+        op.time_partial(&x, t).assert_eq_st(&expected, 1e-9);
+        // constant in t: exactly 0
+        let constant = FakeLinearOp { ctx };
+        assert_eq!(constant.time_partial(&x, t).clone_as_vec(), vec![0.0, 0.0]);
+        // a reference forwards an override
+        let op = TimeLinearOp { ctx, exact: true };
+        let by_ref = &op;
+        assert_eq!(
+            LinearOp::time_partial(&by_ref, &x, t).clone_as_vec(),
+            vec![-1.5, 2.0]
+        );
     }
 
     #[test]

@@ -128,14 +128,20 @@ impl<V: Vector> PairLanes<V> {
         &self.pair_ctx
     }
 
+    /// The directions `v_k` and `v_l` of each pair, one lane per (batch, pair).
+    pub(crate) fn pair_directions(&self) -> (&V, &V) {
+        (&self.v1, &self.v2)
+    }
+
     /// A vector of zeros with one lane per (batch, pair).
     pub(crate) fn pair_zeros(&self, n: usize) -> V {
         V::zeros(n, self.pair_ctx.clone())
     }
 
     /// Copy the first-order sensitivities `s_k` and `s_l` of each pair out of `sens` (one lane
-    /// per (batch, first-order channel)) into `s1` and `s2` (one lane per (batch, pair)).
-    fn gather_pair_sens(&self, sens: &V, s1: &mut V, s2: &mut V) {
+    /// per (batch, first-order channel)) into `s1` and `s2` (one lane per (batch, pair)). This
+    /// works for any vector with one lane per (batch, first-order channel).
+    pub(crate) fn gather_pair_sens(&self, sens: &V, s1: &mut V, s2: &mut V) {
         s1.gather_batches(sens, &self.lanes_k);
         s2.gather_batches(sens, &self.lanes_l);
     }
@@ -175,6 +181,41 @@ pub(crate) fn add_pair_hessian<O>(
     lanes.gather_pair_sens(sens, &mut tmp.s1, &mut tmp.s2);
     op.hess_mul_inplace(x, t, &tmp.s1, &lanes.v1, &tmp.s2, &lanes.v2, &mut tmp.hess);
     *dst += &tmp.hess;
+}
+
+/// The second derivative with time of `F(x, p, t)` along the two directions `(u1, v1, a1)` and
+/// `(u2, v2, a2)` in `(x, p, t)` space, in `y`:
+///
+/// ```text
+/// D̃²F = D²F[(u1, v1), (u2, v2)] + a1 (F_xt u2 + F_pt v2) + a2 (F_xt u1 + F_pt v1) + a1 a2 F_tt
+/// ```
+///
+/// `u1`, `v1`, `u2`, `v2` and `y` have the lanes of the directions, `x` has the lanes of the
+/// state (see the [lane rule for directions](crate#lanes-of-directions)). `a1` and `a2` have
+/// one value (length 1) for each lane of the directions.
+pub(crate) fn hess_with_time_mul<O>(
+    op: &O,
+    x: &O::V,
+    t: O::T,
+    (u1, v1, a1): (&O::V, &O::V, &O::V),
+    (u2, v2, a2): (&O::V, &O::V, &O::V),
+    y: &mut O::V,
+) where
+    O: NonLinearOpHessian,
+{
+    let one = O::T::one();
+    let dir_ctx = y.context().clone();
+    let mut hess_time = O::V::zeros(op.nout(), dir_ctx.clone());
+    op.hess_mul_inplace(x, t, u1, v1, u2, v2, y);
+    op.hess_time_mul_inplace(x, t, u2, v2, &mut hess_time);
+    y.batched_axpy(a1, &hess_time, one);
+    op.hess_time_mul_inplace(x, t, u1, v1, &mut hess_time);
+    y.batched_axpy(a2, &hess_time, one);
+    let mut time2 = O::V::zeros(op.nout(), x.context().clone());
+    op.time_partial2_inplace(x, t, &mut time2);
+    let mut a12 = O::V::zeros(1, dir_ctx);
+    a12.for_each_batch([a1, a2], |a12, [a1, a2], _| a12[0] = a1[0] * a2[0]);
+    y.batched_axpy(&a12, &time2, one);
 }
 
 /// Initial condition of the second-order sensitivity equations, `w_kl(0) = y0_pp[v_k, v_l]`.
@@ -419,9 +460,8 @@ where
     ///
     /// # Errors
     /// Returns an error if the seed or [`OdeSolverProblem::sens_atol`] are not valid (see
-    /// [`crate::SensEquations`]), if a pair is not valid, if the problem integrates its output,
-    /// or if the problem has a reset operator (the jump conditions of the second-order
-    /// sensitivities are not supported).
+    /// [`crate::SensEquations`]), if a pair is not valid, or if the problem integrates its
+    /// output.
     pub(crate) fn new(problem: &'a OdeSolverProblem<Eqn>) -> Result<Self, DiffsolError> {
         check_sens_seed_and_atol(problem)?;
         if problem.integrate_out {
@@ -431,12 +471,6 @@ where
             ));
         }
         let eqn = &problem.eqn;
-        if eqn.reset().is_some() {
-            return Err(ode_solver_error!(
-                Other,
-                "Second-order sensitivities do not support a reset operator"
-            ));
-        }
         let lanes = Rc::new(PairLanes::new(problem)?);
         Ok(Self {
             eqn,
@@ -724,5 +758,56 @@ mod tests {
         let mut r = V::zeros(1, aug_ctx);
         eqn.rhs_total_time_derivative(&y0, &dy0, &w, 0.0, 1.0, &mut total, &mut r);
         total.assert_eq_st(&expected, 1e-6);
+    }
+
+    /// The second derivative with time against a central difference of
+    /// `F_x u1 + F_p v1 + a1 F_t` along `(u2, v2, a2)`, for the root and the reset of a model.
+    #[test]
+    fn hess_with_time_mul_matches_finite_differences() {
+        use super::hess_with_time_mul;
+        use crate::ode_equations::test_models::hessian_models::{
+            LogisticReset, ModelReset, ModelRoot,
+        };
+
+        fn check<O>(make: impl Fn(&[f64]) -> O)
+        where
+            O: crate::NonLinearOpHessian<T = f64, V = V, C = crate::NalgebraContext>,
+        {
+            let ctx = *make(&P).context();
+            let v = |a: &[f64]| V::from_vec(a.to_vec(), ctx);
+            let (x, t) = ([0.7], 1.3);
+            let (u1, v1, a1) = ([0.4], [0.3, -0.5, 0.8], [0.6]);
+            let (u2, v2, a2) = ([-0.9], [0.2, 0.7, -0.4], [1.1]);
+            // F_x u1 + F_p v1 + a1 F_t at (x + e u2, p + e v2, t + e a2)
+            let first = |e: f64| {
+                let p: Vec<f64> = P.iter().zip(&v2).map(|(p, d)| p + e * d).collect();
+                let op = make(&p);
+                let x = v(&[x[0] + e * u2[0]]);
+                let te = t + e * a2[0];
+                let mut y = op.jac_mul(&x, te, &v(&u1));
+                y += &op.sens_mul(&x, te, &v(&v1));
+                y.axpy(a1[0], &op.time_partial(&x, te), 1.0);
+                y
+            };
+            let h = 1e-5;
+            let mut fd = first(h);
+            fd -= &first(-h);
+            fd *= crate::scale(0.5 / h);
+
+            let op = make(&P);
+            let mut y = V::zeros(op.nout(), ctx);
+            hess_with_time_mul(
+                &op,
+                &v(&x),
+                t,
+                (&v(&u1), &v(&v1), &v(&a1)),
+                (&v(&u2), &v(&v2), &v(&a2)),
+                &mut y,
+            );
+            y.assert_eq_st(&fd, 1e-6);
+        }
+        let ctx = crate::NalgebraContext::default();
+        check(|p| ModelRoot::<LogisticReset, M>::new(p, ctx));
+        check(|p| ModelReset::<LogisticReset, M>::new(p, ctx));
     }
 }
