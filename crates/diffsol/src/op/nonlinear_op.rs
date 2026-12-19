@@ -26,12 +26,7 @@ pub trait NonLinearOp: Op {
     /// the truncation and round-off errors of a central difference. Override this method to
     /// supply an exact value.
     fn time_partial_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        let h = (Self::T::one() + t.abs()) * Self::T::EPSILON.cbrt();
-        let mut y_minus = Self::V::zeros(self.nout(), self.context().clone());
-        self.call_inplace(x, t + h, y);
-        self.call_inplace(x, t - h, &mut y_minus);
-        *y -= &y_minus;
-        *y *= scale(Self::T::one() / (h + h));
+        central_time_difference(t, y, |t, y| self.call_inplace(x, t, y));
     }
 
     /// Compute the partial time derivative `∂F/∂t(x, t)` and return it.
@@ -278,20 +273,7 @@ pub trait NonLinearOpHessian: NonLinearOpJacobian + NonLinearOpSens {
         v: &Self::V,
         y: &mut Self::V,
     ) {
-        let h = (Self::T::one() + t.abs()) * Self::T::EPSILON.cbrt();
-        let ctx = y.context().clone();
-        let mut tmp = Self::V::zeros(self.nout(), ctx.clone());
-        let mut minus = Self::V::zeros(self.nout(), ctx);
-        // y = (F_x u + F_p v)(t + h)
-        self.jac_mul_inplace(x, t + h, u, y);
-        self.sens_mul_inplace(x, t + h, v, &mut tmp);
-        *y += &tmp;
-        // minus = (F_x u + F_p v)(t - h)
-        self.jac_mul_inplace(x, t - h, u, &mut minus);
-        self.sens_mul_inplace(x, t - h, v, &mut tmp);
-        minus += &tmp;
-        *y -= &minus;
-        *y *= scale(Self::T::one() / (h + h));
+        fd_hess_time_mul(self, x, t, u, v, y);
     }
 
     /// Compute `F_xt u + F_pt v` and return it. The result has the lanes of `u`. Use
@@ -309,16 +291,7 @@ pub trait NonLinearOpHessian: NonLinearOpJacobian + NonLinearOpSens {
     /// which balances the truncation and round-off errors. Override this method to supply an
     /// exact value.
     fn time_partial2_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        let h = (Self::T::one() + t.abs()) * Self::T::EPSILON.sqrt().sqrt();
-        let ctx = y.context().clone();
-        let mut mid = Self::V::zeros(self.nout(), ctx.clone());
-        let mut minus = Self::V::zeros(self.nout(), ctx);
-        self.call_inplace(x, t + h, y);
-        self.call_inplace(x, t, &mut mid);
-        self.call_inplace(x, t - h, &mut minus);
-        *y += &minus;
-        y.axpy(-(Self::T::one() + Self::T::one()), &mid, Self::T::one());
-        *y *= scale(Self::T::one() / (h * h));
+        fd_time_partial2(self, x, t, y);
     }
 
     /// Compute `F_tt(x, t)` and return it. Use [Self::time_partial2_inplace] for a
@@ -328,6 +301,63 @@ pub trait NonLinearOpHessian: NonLinearOpJacobian + NonLinearOpSens {
         self.time_partial2_inplace(x, t, &mut y);
         y
     }
+}
+
+/// Set `y` to the central difference `(F(t + h) - F(t - h)) / 2h` of `eval(t, F)`, with the step
+/// `h = (1 + |t|) * EPSILON^(1/3)`, which balances the truncation and round-off errors. This is
+/// the default time partial derivative of [NonLinearOp::time_partial_inplace] and
+/// [crate::LinearOp::time_partial_inplace]. `y` gives the size and the lanes of `F`.
+pub(crate) fn central_time_difference<V: Vector>(
+    t: V::T,
+    y: &mut V,
+    mut eval: impl FnMut(V::T, &mut V),
+) {
+    let h = (V::T::one() + t.abs()) * V::T::EPSILON.cbrt();
+    let mut y_minus = V::zeros(y.len(), y.context().clone());
+    eval(t + h, y);
+    eval(t - h, &mut y_minus);
+    *y -= &y_minus;
+    *y *= scale(V::T::one() / (h + h));
+}
+
+/// The default of [NonLinearOpHessian::hess_time_mul_inplace]: a central difference in `t` of
+/// `F_x u + F_p v`.
+pub(crate) fn fd_hess_time_mul<O>(op: &O, x: &O::V, t: O::T, u: &O::V, v: &O::V, y: &mut O::V)
+where
+    O: NonLinearOpJacobian + NonLinearOpSens + ?Sized,
+{
+    let h = (O::T::one() + t.abs()) * O::T::EPSILON.cbrt();
+    let ctx = y.context().clone();
+    let mut tmp = O::V::zeros(op.nout(), ctx.clone());
+    let mut minus = O::V::zeros(op.nout(), ctx);
+    // y = (F_x u + F_p v)(t + h)
+    op.jac_mul_inplace(x, t + h, u, y);
+    op.sens_mul_inplace(x, t + h, v, &mut tmp);
+    *y += &tmp;
+    // minus = (F_x u + F_p v)(t - h)
+    op.jac_mul_inplace(x, t - h, u, &mut minus);
+    op.sens_mul_inplace(x, t - h, v, &mut tmp);
+    minus += &tmp;
+    *y -= &minus;
+    *y *= scale(O::T::one() / (h + h));
+}
+
+/// The default of [NonLinearOpHessian::time_partial2_inplace]: the central second difference
+/// `(F(t + h) - 2 F(t) + F(t - h)) / h²`.
+pub(crate) fn fd_time_partial2<O>(op: &O, x: &O::V, t: O::T, y: &mut O::V)
+where
+    O: NonLinearOp + ?Sized,
+{
+    let h = (O::T::one() + t.abs()) * O::T::EPSILON.sqrt().sqrt();
+    let ctx = y.context().clone();
+    let mut mid = O::V::zeros(op.nout(), ctx.clone());
+    let mut minus = O::V::zeros(op.nout(), ctx);
+    op.call_inplace(x, t + h, y);
+    op.call_inplace(x, t, &mut mid);
+    op.call_inplace(x, t - h, &mut minus);
+    *y += &minus;
+    y.axpy(-(O::T::one() + O::T::one()), &mid, O::T::one());
+    *y *= scale(O::T::one() / (h * h));
 }
 
 /// The state part of the second derivatives of the operator `F(x, p, t)`, in

@@ -1357,10 +1357,26 @@ where
     where
         Eqn: OdeEquationsImplicitSens,
     {
+        if self.s2_op.is_some() {
+            return Err(ode_solver_error!(
+                Other,
+                crate::ode_solver::state::RESET_NEEDS_SENS2
+            ));
+        }
         let problem = self.problem();
         self.state
             .as_mut()
             .apply_reset_with_sens_mass::<LS, _>(problem, root_idx)
+    }
+
+    fn apply_reset_with_sens2(&mut self, root_idx: usize) -> Result<(), DiffsolError>
+    where
+        Eqn: crate::OdeEquationsImplicitHessian,
+    {
+        let problem = self.problem();
+        self.state
+            .as_mut()
+            .apply_reset_with_sens2_mass::<LS, _>(problem, root_idx)
     }
 
     fn jacobian(&self) -> Option<Ref<'_, <Eqn>::M>> {

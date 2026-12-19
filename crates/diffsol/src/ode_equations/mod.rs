@@ -542,13 +542,17 @@ impl<T> OdeEquationsImplicitAdjoint for T where
 /// forward sensitivities.
 ///
 /// The right-hand side and the output function give [NonLinearOpHessian], and the initial
-/// condition gives [ConstantOpHessian]. The mass matrix must not depend on the parameters.
-/// The root and reset functions get no second-order bounds: see [OdeEquationsImplicitHessianReset].
+/// condition gives [ConstantOpHessian]. The root and the reset functions also give
+/// [NonLinearOpHessian], with the time-mixed terms [NonLinearOpHessian::hess_time_mul_inplace]
+/// and [NonLinearOpHessian::time_partial2_inplace], for the jump of the second-order
+/// sensitivities at a reset. The mass matrix must not depend on the parameters.
 pub trait OdeEquationsImplicitHessian:
     OdeEquationsImplicitSens<
     Rhs: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Out: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     Init: ConstantOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+    Reset: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+    Root: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
 >
 {
 }
@@ -558,25 +562,6 @@ impl<T> OdeEquationsImplicitHessian for T where
         Rhs: NonLinearOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
         Out: NonLinearOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
         Init: ConstantOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
-    >
-{
-}
-
-/// Equations that also give the forward-over-forward second derivatives of the root and reset
-/// functions, for second-order forward sensitivities through resets.
-///
-/// The reset and the root functions give [NonLinearOpHessian], with the time-mixed terms
-/// [NonLinearOpHessian::hess_time_mul_inplace] and [NonLinearOpHessian::time_partial2_inplace].
-pub trait OdeEquationsImplicitHessianReset:
-    OdeEquationsImplicitHessian<
-    Reset: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
-    Root: NonLinearOpHessian<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
->
-{
-}
-
-impl<T> OdeEquationsImplicitHessianReset for T where
-    T: OdeEquationsImplicitHessian<
         Reset: NonLinearOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
         Root: NonLinearOpHessian<M = T::M, V = T::V, T = T::T, C = T::C>,
     >
