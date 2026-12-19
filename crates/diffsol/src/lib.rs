@@ -347,7 +347,8 @@ pub mod nonlinear_solver;
 /// - [OdeEquationsImplicitSens] for forward sensitivity equations
 /// - [OdeEquationsAdjoint] for adjoint sensitivity equations
 /// - [OdeEquationsImplicitHessian] and [OdeEquationsImplicitSecondOrderAdjoint] for equations
-///   with second derivatives
+///   with second derivatives, and [OdeEquationsImplicitHessianReset] for the second derivatives
+///   of the root and reset functions
 ///
 /// It also provides implementations:
 /// - [DiffSl] for equations specified in the DiffSL domain-specific language
@@ -450,8 +451,9 @@ pub use ode_equations::{
     sens_equations::SensInit, sens_equations::SensRhs, AugmentedOdeEquations,
     AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, NoAug, OdeEquations,
     OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
-    OdeEquationsRef, OdeEquationsStoch, OdeSolverEquations,
+    OdeEquationsImplicitHessian, OdeEquationsImplicitHessianReset,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeEquationsRef,
+    OdeEquationsStoch, OdeSolverEquations,
 };
 use ode_solver::jacobian_update::JacobianUpdate;
 pub use ode_solver::sde::SdeSolverMethod;

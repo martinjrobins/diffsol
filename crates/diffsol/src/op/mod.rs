@@ -265,6 +265,19 @@ impl<C: NonLinearOpHessian> NonLinearOpHessian for &C {
     ) {
         C::hess_mul_inplace(*self, x, t, u1, v1, u2, v2, y)
     }
+    fn hess_time_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        u: &Self::V,
+        v: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::hess_time_mul_inplace(*self, x, t, u, v, y)
+    }
+    fn time_partial2_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+        C::time_partial2_inplace(*self, x, t, y)
+    }
 }
 
 impl<C: NonLinearOpHessianAdjoint> NonLinearOpHessianAdjoint for &C {
