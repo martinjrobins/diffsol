@@ -11,12 +11,18 @@
 //! - [Logistic]: `y' = r y (1 - y / k)`, `y(0) = y0`, `p = (r, k, y0)`, output `g = y^2`.
 //! - [Robertson]: the Robertson problem, as an ODE or (`DAE = true`) a DAE with the
 //!   conservation law `y0 + y1 + y2 = 1`, `p = (p0, p1, p2)`, no output.
+//! - [LogisticReset]: [Logistic] with a root and a reset that depend on the state, the
+//!   parameters and `t`.
+//!
+//! A model can give a root function ([ModelRoot]) and a reset function ([ModelReset]). These
+//! give exact time-mixed second derivatives ([NonLinearOpHessian::hess_time_mul_inplace] and
+//! [NonLinearOpHessian::time_partial2_inplace]), so the tests of the second-order sensitivities
+//! through events can use them as the reference.
 
 use num_traits::Zero;
 use std::marker::PhantomData;
 
 use crate::{
-    op::{unit::UnitCallable, ParameterisedOp},
     ConstantOp, ConstantOpHessian, ConstantOpSens, LinearOp, Matrix, NonLinearOp,
     NonLinearOpHessian, NonLinearOpJacobian, NonLinearOpSens, OdeEquations, OdeEquationsRef,
     OdeSolverProblem, Op, Scalar, Vector,
@@ -63,6 +69,60 @@ pub trait HessModel: 'static {
     fn mass_diag<T: Scalar>() -> Option<Vec<T>> {
         None
     }
+
+    /// The number of root functions, or 0 for no root function.
+    const NROOT: usize = 0;
+    /// `r(x, p, t)`
+    fn root<T: Scalar>(_x: &[T], _p: &[T], _t: T, _y: &mut [T]) {}
+    /// `y = r_x v`
+    fn root_jac<T: Scalar>(_x: &[T], _p: &[T], _t: T, _v: &[T], _y: &mut [T]) {}
+    /// `y = r_p v`
+    fn root_sens<T: Scalar>(_x: &[T], _p: &[T], _t: T, _v: &[T], _y: &mut [T]) {}
+    /// `y = D²r[(a, va), (b, vb)]`
+    fn root_hess<T: Scalar>(
+        _x: &[T],
+        _p: &[T],
+        _t: T,
+        _a: &[T],
+        _va: &[T],
+        _b: &[T],
+        _vb: &[T],
+        _y: &mut [T],
+    ) {
+    }
+    /// `y = r_t`
+    fn root_time<T: Scalar>(_x: &[T], _p: &[T], _t: T, _y: &mut [T]) {}
+    /// `y = r_xt u + r_pt v`
+    fn root_hess_time<T: Scalar>(_x: &[T], _p: &[T], _t: T, _u: &[T], _v: &[T], _y: &mut [T]) {}
+    /// `y = r_tt`
+    fn root_time2<T: Scalar>(_x: &[T], _p: &[T], _t: T, _y: &mut [T]) {}
+
+    /// `true` if the model has a reset function (of size [Self::N]).
+    const HAS_RESET: bool = false;
+    /// `G(x, p, t)`
+    fn reset<T: Scalar>(_x: &[T], _p: &[T], _t: T, _y: &mut [T]) {}
+    /// `y = G_x v`
+    fn reset_jac<T: Scalar>(_x: &[T], _p: &[T], _t: T, _v: &[T], _y: &mut [T]) {}
+    /// `y = G_p v`
+    fn reset_sens<T: Scalar>(_x: &[T], _p: &[T], _t: T, _v: &[T], _y: &mut [T]) {}
+    /// `y = D²G[(a, va), (b, vb)]`
+    fn reset_hess<T: Scalar>(
+        _x: &[T],
+        _p: &[T],
+        _t: T,
+        _a: &[T],
+        _va: &[T],
+        _b: &[T],
+        _vb: &[T],
+        _y: &mut [T],
+    ) {
+    }
+    /// `y = G_t`
+    fn reset_time<T: Scalar>(_x: &[T], _p: &[T], _t: T, _y: &mut [T]) {}
+    /// `y = G_xt u + G_pt v`
+    fn reset_hess_time<T: Scalar>(_x: &[T], _p: &[T], _t: T, _u: &[T], _v: &[T], _y: &mut [T]) {}
+    /// `y = G_tt`
+    fn reset_time2<T: Scalar>(_x: &[T], _p: &[T], _t: T, _y: &mut [T]) {}
 }
 
 fn f<T: Scalar>(a: f64) -> T {
@@ -113,6 +173,85 @@ model_op!(ModelRhs, D::N);
 model_op!(ModelInit, D::N);
 model_op!(ModelOut, D::NOUT);
 model_op!(ModelMass, D::N);
+model_op!(ModelRoot, D::NROOT);
+model_op!(ModelReset, D::N);
+
+/// The operator traits of an event function (root or reset) of a [HessModel], with exact
+/// time derivatives, from the [HessModel] methods that the macro arguments name.
+macro_rules! model_event_op {
+    ($ty:ident, $f:ident, $time:ident, $jac:ident, $sens:ident, $hess:ident, $hess_time:ident, $time2:ident) => {
+        impl<D: HessModel, M: Matrix> NonLinearOp for $ty<D, M> {
+            fn call_inplace(&self, x: &M::V, t: M::T, y: &mut M::V) {
+                let p = &self.p;
+                y.for_each_batch_host([x], |y, [x], _| D::$f(x, p, t, y));
+            }
+            fn time_partial_inplace(&self, x: &M::V, t: M::T, y: &mut M::V) {
+                let p = &self.p;
+                y.for_each_batch_host([x], |y, [x], _| D::$time(x, p, t, y));
+            }
+        }
+
+        impl<D: HessModel, M: Matrix> NonLinearOpJacobian for $ty<D, M> {
+            fn jac_mul_inplace(&self, x: &M::V, t: M::T, v: &M::V, y: &mut M::V) {
+                let p = &self.p;
+                y.for_each_batch_host([x, v], |y, [x, v], _| D::$jac(x, p, t, v, y));
+            }
+        }
+
+        impl<D: HessModel, M: Matrix> NonLinearOpSens for $ty<D, M> {
+            fn sens_mul_inplace(&self, x: &M::V, t: M::T, v: &M::V, y: &mut M::V) {
+                let p = &self.p;
+                y.for_each_batch_host([x, v], |y, [x, v], _| D::$sens(x, p, t, v, y));
+            }
+        }
+
+        impl<D: HessModel, M: Matrix> NonLinearOpHessian for $ty<D, M> {
+            fn hess_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                u1: &M::V,
+                v1: &M::V,
+                u2: &M::V,
+                v2: &M::V,
+                y: &mut M::V,
+            ) {
+                let p = &self.p;
+                y.for_each_batch_host([x, u1, v1, u2, v2], |y, [x, a, va, b, vb], _| {
+                    D::$hess(x, p, t, a, va, b, vb, y)
+                });
+            }
+            fn hess_time_mul_inplace(&self, x: &M::V, t: M::T, u: &M::V, v: &M::V, y: &mut M::V) {
+                let p = &self.p;
+                y.for_each_batch_host([x, u, v], |y, [x, u, v], _| D::$hess_time(x, p, t, u, v, y));
+            }
+            fn time_partial2_inplace(&self, x: &M::V, t: M::T, y: &mut M::V) {
+                let p = &self.p;
+                y.for_each_batch_host([x], |y, [x], _| D::$time2(x, p, t, y));
+            }
+        }
+    };
+}
+model_event_op!(
+    ModelRoot,
+    root,
+    root_time,
+    root_jac,
+    root_sens,
+    root_hess,
+    root_hess_time,
+    root_time2
+);
+model_event_op!(
+    ModelReset,
+    reset,
+    reset_time,
+    reset_jac,
+    reset_sens,
+    reset_hess,
+    reset_hess_time,
+    reset_time2
+);
 
 impl<D: HessModel, M: Matrix> NonLinearOp for ModelRhs<D, M> {
     fn call_inplace(&self, x: &M::V, _t: M::T, y: &mut M::V) {
@@ -230,6 +369,8 @@ pub struct ModelEqn<D: HessModel, M: Matrix> {
     init: ModelInit<D, M>,
     out: ModelOut<D, M>,
     mass: ModelMass<D, M>,
+    root: ModelRoot<D, M>,
+    reset: ModelReset<D, M>,
     ctx: M::C,
 }
 
@@ -259,10 +400,10 @@ impl<D: HessModel, M: Matrix> Op for ModelEqn<D, M> {
 impl<'a, D: HessModel, M: Matrix> OdeEquationsRef<'a> for ModelEqn<D, M> {
     type Rhs = &'a ModelRhs<D, M>;
     type Mass = &'a ModelMass<D, M>;
-    type Root = ParameterisedOp<'a, UnitCallable<M>>;
+    type Root = &'a ModelRoot<D, M>;
     type Init = &'a ModelInit<D, M>;
     type Out = &'a ModelOut<D, M>;
-    type Reset = ParameterisedOp<'a, UnitCallable<M>>;
+    type Reset = &'a ModelReset<D, M>;
 }
 
 impl<D: HessModel, M: Matrix> OdeEquations for ModelEqn<D, M> {
@@ -278,11 +419,19 @@ impl<D: HessModel, M: Matrix> OdeEquations for ModelEqn<D, M> {
     fn out(&self) -> Option<&ModelOut<D, M>> {
         (D::NOUT > 0).then_some(&self.out)
     }
+    fn root(&self) -> Option<&ModelRoot<D, M>> {
+        (D::NROOT > 0).then_some(&self.root)
+    }
+    fn reset(&self) -> Option<&ModelReset<D, M>> {
+        D::HAS_RESET.then_some(&self.reset)
+    }
     fn set_params(&mut self, p: &M::V) {
         let p = p.clone_as_vec();
         self.rhs.p.copy_from_slice(&p);
         self.init.p.copy_from_slice(&p);
         self.out.p.copy_from_slice(&p);
+        self.root.p.copy_from_slice(&p);
+        self.reset.p.copy_from_slice(&p);
     }
     fn get_params(&self, p: &mut M::V) {
         let params = &self.rhs.p;
@@ -317,6 +466,8 @@ pub fn model_problem_batched<D: HessModel, M: Matrix>(
         init: ModelInit::new(&p, ctx.clone()),
         out: ModelOut::new(&p, ctx.clone()),
         mass: ModelMass::new(&p, ctx.clone()),
+        root: ModelRoot::new(&p, ctx.clone()),
+        reset: ModelReset::new(&p, ctx.clone()),
         ctx: ctx.clone(),
     };
     let atol = M::V::from_element(D::N, f(atol), ctx);
@@ -486,9 +637,216 @@ impl<const DAE: bool> HessModel for Robertson<DAE> {
     }
 }
 
+/// [Logistic] (`p = (r, k, y0)`) with one root and a reset:
+/// ```text
+/// root:  r(x, p, t) = x² / k - k / 2 - r t x / 10
+/// reset: G(x, p, t) = y0 x² / k · (1 + t² / 20)
+/// ```
+pub struct LogisticReset;
+
+impl HessModel for LogisticReset {
+    const N: usize = 1;
+    const NP: usize = 3;
+    const NOUT: usize = 1;
+
+    fn rhs<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        Logistic::rhs(x, p, y)
+    }
+    fn rhs_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        Logistic::rhs_jac(x, p, v, y)
+    }
+    fn rhs_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        Logistic::rhs_sens(x, p, v, y)
+    }
+    fn rhs_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        Logistic::rhs_hess(x, p, a, va, b, vb, y)
+    }
+    fn init<T: Scalar>(p: &[T], y: &mut [T]) {
+        Logistic::init(p, y)
+    }
+    fn init_sens<T: Scalar>(p: &[T], v: &[T], y: &mut [T]) {
+        Logistic::init_sens(p, v, y)
+    }
+    fn init_hess<T: Scalar>(p: &[T], v1: &[T], v2: &[T], y: &mut [T]) {
+        Logistic::init_hess(p, v1, v2, y)
+    }
+    fn out<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        Logistic::out(x, p, y)
+    }
+    fn out_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        Logistic::out_jac(x, p, v, y)
+    }
+    fn out_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        Logistic::out_sens(x, p, v, y)
+    }
+    fn out_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        Logistic::out_hess(x, p, a, va, b, vb, y)
+    }
+
+    const NROOT: usize = 1;
+    fn root<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        let (r, k, x) = (p[0], p[1], x[0]);
+        y[0] = x * x / k - k / f(2.0) - r * t * x / f(10.0);
+    }
+    fn root_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        let (r, k, x) = (p[0], p[1], x[0]);
+        y[0] = (f::<T>(2.0) * x / k - r * t / f(10.0)) * v[0];
+    }
+    fn root_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        let (k, x) = (p[1], x[0]);
+        y[0] = -t * x / f(10.0) * v[0] - (x * x / (k * k) + f(0.5)) * v[1];
+    }
+    fn root_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        let (k, x, a, b) = (p[1], x[0], a[0], b[0]);
+        let two = f::<T>(2.0);
+        let r_xx = two / k;
+        let r_xr = -t / f(10.0);
+        let r_xk = -two * x / (k * k);
+        let r_kk = two * x * x / (k * k * k);
+        y[0] = r_xx * a * b
+            + r_xr * (a * vb[0] + b * va[0])
+            + r_xk * (a * vb[1] + b * va[1])
+            + r_kk * va[1] * vb[1];
+    }
+    fn root_time<T: Scalar>(x: &[T], p: &[T], _t: T, y: &mut [T]) {
+        y[0] = -p[0] * x[0] / f(10.0);
+    }
+    fn root_hess_time<T: Scalar>(x: &[T], p: &[T], _t: T, u: &[T], v: &[T], y: &mut [T]) {
+        y[0] = -(p[0] * u[0] + x[0] * v[0]) / f(10.0);
+    }
+    fn root_time2<T: Scalar>(_x: &[T], _p: &[T], _t: T, y: &mut [T]) {
+        y[0] = T::zero();
+    }
+
+    const HAS_RESET: bool = true;
+    fn reset<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        let (k, y0, x) = (p[1], p[2], x[0]);
+        y[0] = y0 * x * x / k * reset_c(t);
+    }
+    fn reset_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        let (k, y0, x) = (p[1], p[2], x[0]);
+        y[0] = f::<T>(2.0) * y0 * x / k * reset_c(t) * v[0];
+    }
+    fn reset_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        let (k, y0, x) = (p[1], p[2], x[0]);
+        let c = reset_c(t);
+        y[0] = -y0 * x * x * c / (k * k) * v[1] + x * x * c / k * v[2];
+    }
+    fn reset_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        let (k, y0, x, a, b) = (p[1], p[2], x[0], a[0], b[0]);
+        let (two, c) = (f::<T>(2.0), reset_c(t));
+        let g_xx = two * y0 * c / k;
+        let g_xk = -two * y0 * x * c / (k * k);
+        let g_xy0 = two * x * c / k;
+        let g_kk = two * y0 * x * x * c / (k * k * k);
+        let g_ky0 = -x * x * c / (k * k);
+        y[0] = g_xx * a * b
+            + g_xk * (a * vb[1] + b * va[1])
+            + g_xy0 * (a * vb[2] + b * va[2])
+            + g_kk * va[1] * vb[1]
+            + g_ky0 * (va[1] * vb[2] + va[2] * vb[1]);
+    }
+    fn reset_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        let (k, y0, x) = (p[1], p[2], x[0]);
+        y[0] = y0 * x * x / k * reset_dc(t);
+    }
+    fn reset_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        let (k, y0, x) = (p[1], p[2], x[0]);
+        let dc = reset_dc(t);
+        y[0] = f::<T>(2.0) * y0 * x * dc / k * u[0] - y0 * x * x * dc / (k * k) * v[1]
+            + x * x * dc / k * v[2];
+    }
+    fn reset_time2<T: Scalar>(x: &[T], p: &[T], _t: T, y: &mut [T]) {
+        let (k, y0, x) = (p[1], p[2], x[0]);
+        y[0] = y0 * x * x / k / f(10.0);
+    }
+}
+
+/// The time factor `c(t) = 1 + t² / 20` of the reset of [LogisticReset].
+fn reset_c<T: Scalar>(t: T) -> T {
+    T::one() + t * t / f(20.0)
+}
+
+/// `c'(t) = t / 10`
+fn reset_dc<T: Scalar>(t: T) -> T {
+    t / f(10.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ode_equations::test_models::hessian_check::{
+            check_nonlinear_op_hessian_fwd, check_nonlinear_op_hessian_time,
+        },
+        NalgebraMat, OdeEquationsImplicitHessianReset,
+    };
+
+    fn check_logistic_reset_events<M: Matrix>(tol: f64, tol_time: f64) {
+        let (x, p) = ([0.7], [1.2, 2.5, 0.3]);
+        let problem = model_problem::<LogisticReset, M>(&p, 1e-6, 1e-6);
+        let eqn = &problem.eqn;
+        assert!(eqn.root().is_some() && eqn.reset().is_some());
+        let ctx = eqn.context().clone();
+        for k in [1, 2] {
+            let root = |p: &[M::T]| ModelRoot::<LogisticReset, M>::new(p, ctx.clone());
+            check_nonlinear_op_hessian_fwd::<M, _>(root, &x, &p, k, tol);
+            let reset = |p: &[M::T]| ModelReset::<LogisticReset, M>::new(p, ctx.clone());
+            check_nonlinear_op_hessian_fwd::<M, _>(reset, &x, &p, k, tol);
+            for time in [0.0, 1.7] {
+                check_nonlinear_op_hessian_time::<M, _>(
+                    &eqn.root().unwrap(),
+                    &x,
+                    time,
+                    k,
+                    tol_time,
+                );
+                check_nonlinear_op_hessian_time::<M, _>(
+                    &eqn.reset().unwrap(),
+                    &x,
+                    time,
+                    k,
+                    tol_time,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn logistic_reset_events_match_finite_differences() {
+        check_logistic_reset_events::<NalgebraMat<f64>>(1e-6, 1e-6);
+    }
+
+    #[test]
+    fn logistic_reset_meets_hessian_reset_trait() {
+        fn assert_impl<E: OdeEquationsImplicitHessianReset>() {}
+        assert_impl::<ModelEqn<LogisticReset, NalgebraMat<f64>>>();
+        assert_impl::<ModelEqn<Logistic, NalgebraMat<f64>>>();
+    }
+
+    #[test]
+    fn models_without_events_have_no_root_or_reset() {
+        let problem = model_problem::<Logistic, NalgebraMat<f64>>(&[1.2, 2.5, 0.3], 1e-6, 1e-6);
+        assert!(problem.eqn.root().is_none() && problem.eqn.reset().is_none());
+    }
 
     /// Check `rhs_hess` against central differences of `rhs_jac` and `rhs_sens`, for a few
     /// directions.
