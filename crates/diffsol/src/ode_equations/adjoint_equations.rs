@@ -26,6 +26,12 @@ where
     active_checkpointer: usize,
     solver: Option<RefCell<Method>>,
     x: Eqn::V,
+    /// the forward sensitivities at `s_t` (one lane per (batch, direction)), if the
+    /// checkpoints hold them, else empty
+    s: Eqn::V,
+    /// the time of `s`: [Self::sens_at_state] interpolates `s` only when it is read, so a solve
+    /// that does not use the sensitivities does not interpolate them
+    s_t: Option<Eqn::T>,
     /// scratch output for the rhs call in `set_state`
     rhs_tmp: Eqn::V,
     max_index: usize,
@@ -56,6 +62,15 @@ where
         let ctx = eqn.context();
         let x = <Eqn::V as Vector>::zeros(eqn.rhs().nstates(), ctx.clone());
         let rhs_tmp = <Eqn::V as Vector>::zeros(eqn.rhs().nout(), ctx.clone());
+        let s = {
+            let last = checkpointers.last().unwrap();
+            let s = last.last_checkpoint().as_ref().s;
+            if last.records_sens() {
+                <Eqn::V as Vector>::zeros(s.len(), s.context().clone())
+            } else {
+                <Eqn::V as Vector>::zeros(0, ctx.clone())
+            }
+        };
         Self {
             eqn,
             t0,
@@ -69,6 +84,8 @@ where
                 RefCell::new(solver)
             }),
             x,
+            s,
+            s_t: None,
             rhs_tmp,
             max_index,
             aug_ctx,
@@ -116,18 +133,11 @@ where
             self.active_checkpointer += 1;
         }
         let active_checkpointer = self.active_checkpointer;
-        let x = &mut self.x;
-        match self.solver.as_ref() {
-            Some(solver) => {
-                let mut solver = solver.borrow_mut();
-                self.checkpointers[active_checkpointer]
-                    .interpolate(Some(&mut *solver), t_interp, x)
-                    .unwrap();
-            }
-            None => self.checkpointers[active_checkpointer]
-                .interpolate::<Method>(None, t_interp, x)
-                .unwrap(),
-        }
+        let checkpointer = &self.checkpointers[active_checkpointer];
+        let mut solver = self.solver.as_ref().map(|solver| solver.borrow_mut());
+        checkpointer
+            .interpolate(solver.as_deref_mut(), t_interp, &mut self.x)
+            .unwrap();
         // for diffsl, we need to set data for the adjoint state!
         // basically just involves calling the normal rhs function with the new self.x
         // todo: this seems a bit hacky, perhaps a dedicated function on the trait for this?
@@ -138,6 +148,45 @@ where
 
     pub fn state(&self) -> &Eqn::V {
         &self.x
+    }
+
+    /// True if the checkpoints hold the forward sensitivities.
+    pub fn has_sens(&self) -> bool {
+        self.s.len() > 0
+    }
+
+    /// The forward sensitivities at the time of the last [Self::set_state], one lane per
+    /// (batch, direction). Empty if the checkpoints do not hold them.
+    pub fn sens_at_state(&mut self) -> &Eqn::V {
+        if self.has_sens() && self.s_t != self.last_t {
+            let t = self
+                .last_t
+                .expect("set_state must come before sens_at_state");
+            let checkpointer = &self.checkpointers[self.active_checkpointer];
+            let mut solver = self.solver.as_ref().map(|solver| solver.borrow_mut());
+            checkpointer
+                .interpolate_sens(solver.as_deref_mut(), t, &mut self.s)
+                .unwrap();
+            self.s_t = self.last_t;
+        }
+        &self.s
+    }
+
+    /// The number of adjoint channels (the outputs of the loss) for each batch.
+    pub(crate) fn max_index(&self) -> usize {
+        self.max_index
+    }
+
+    /// A new context with clones of the checkpoints and the replay solver, and no cached state.
+    pub(crate) fn clone_fresh(&self) -> Self {
+        Self::new(
+            self.eqn,
+            self.t0,
+            self.checkpointers.clone(),
+            self.solver.as_ref().map(|solver| solver.borrow().clone()),
+            self.max_index,
+            self.aug_ctx.clone(),
+        )
     }
 
     /// The context of the augmented state, holding `nbatch * max_index` batches.
@@ -563,18 +612,7 @@ where
     Method: OdeSolverMethod<'a, Eqn>,
 {
     fn clone(&self) -> Self {
-        let context_ref = self.context.borrow();
-        let context = Rc::new(RefCell::new(AdjointContext::new(
-            context_ref.eqn,
-            context_ref.t0,
-            context_ref.checkpointers.clone(),
-            context_ref
-                .solver
-                .as_ref()
-                .map(|solver| solver.borrow().clone()),
-            context_ref.max_index,
-            context_ref.aug_ctx.clone(),
-        )));
+        let context = Rc::new(RefCell::new(self.context.borrow().clone_fresh()));
         let rhs = AdjointRhs::new(self.eqn, context.clone(), self.rhs.with_out);
         let init = AdjointInit::new(self.eqn, context.clone(), self.rhs.with_out);
         let out = AdjointOut::new(self.eqn, context.clone(), self.out.with_out);
@@ -703,6 +741,33 @@ where
         context.set_state(t);
         y.copy_from(context.state());
         Ok(())
+    }
+
+    /// Interpolate the forward sensitivities at `t` into `s` (one lane per (batch, direction)).
+    ///
+    /// # Errors
+    /// Returns an error if the checkpoints do not hold the forward sensitivities.
+    pub fn interpolate_forward_sens(&self, t: Eqn::T, s: &mut Eqn::V) -> Result<(), DiffsolError> {
+        let mut context = self.context.borrow_mut();
+        if !context.has_sens() {
+            return Err(DiffsolError::Other(
+                "the checkpoints do not hold the forward sensitivities".to_string(),
+            ));
+        }
+        context.set_state(t);
+        s.copy_from(context.sens_at_state());
+        Ok(())
+    }
+
+    /// The shared context of the forward solution (see [AdjointContext]).
+    pub(crate) fn context(&self) -> &Rc<RefCell<AdjointContext<'a, Eqn, Method::State, Method>>> {
+        &self.context
+    }
+
+    /// True if the checkpoints hold the forward sensitivities (see
+    /// [crate::SensitivitiesOdeSolverMethod::solve_with_sens_checkpointing]).
+    pub fn has_forward_sens(&self) -> bool {
+        self.context.borrow().has_sens()
     }
 
     pub fn checkpointing_last_state(&self, index: usize) -> Method::State {
@@ -915,6 +980,8 @@ mod tests {
             dsg: Vcpu::zeros(0, *ctx),
             s2: Vcpu::zeros(0, *ctx),
             ds2: Vcpu::zeros(0, *ctx),
+            sg2: Vcpu::zeros(0, *ctx),
+            dsg2: Vcpu::zeros(0, *ctx),
             s: Vcpu::zeros(0, *ctx),
             ds: Vcpu::zeros(0, *ctx),
             h: 0.0,
@@ -966,6 +1033,8 @@ mod tests {
             dsg: Vcpu::zeros(0, *ctx),
             s2: Vcpu::zeros(0, *ctx),
             ds2: Vcpu::zeros(0, *ctx),
+            sg2: Vcpu::zeros(0, *ctx),
+            dsg2: Vcpu::zeros(0, *ctx),
             s: Vcpu::zeros(0, *ctx),
             ds: Vcpu::zeros(0, *ctx),
             h: 0.0,
@@ -1063,6 +1132,8 @@ mod tests {
             dsg: FaerVec::zeros(0, *ctx),
             s2: FaerVec::zeros(0, *ctx),
             ds2: FaerVec::zeros(0, *ctx),
+            sg2: FaerVec::zeros(0, *ctx),
+            dsg2: FaerVec::zeros(0, *ctx),
             s: FaerVec::zeros(0, *ctx),
             ds: FaerVec::zeros(0, *ctx),
             h: 0.0,

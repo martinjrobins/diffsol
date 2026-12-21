@@ -57,11 +57,12 @@ where
 {
 }
 
-impl<'a, Eqn, M, Solver> AdjointOdeSolverMethod<'a, Eqn, Solver>
-    for ExplicitRk<'a, Eqn, M, crate::AdjointEquations<'a, Eqn, Solver>>
+impl<'a, Eqn, M, Solver, Aug2Eqn> AdjointOdeSolverMethod<'a, Eqn, Solver>
+    for ExplicitRk<'a, Eqn, M, crate::AdjointEquations<'a, Eqn, Solver>, Aug2Eqn>
 where
     Eqn: crate::OdeEquationsImplicitAdjoint + 'a,
     Solver: OdeSolverMethod<'a, Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,

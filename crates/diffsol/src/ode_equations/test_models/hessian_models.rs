@@ -16,6 +16,10 @@
 //! - [LogisticDaeReset]: [Logistic] as a semi-explicit DAE with an algebraic state, with a root
 //!   and a reset.
 //!
+//! The operators also give the adjoint traits (first order and forward-over-reverse second
+//! order), from the same formulas: column `j` of a transpose is the forward formula along the
+//! unit vector `e_j` (the models are small).
+//!
 //! A model can give a root function ([ModelRoot]) and a reset function ([ModelReset]). These
 //! give exact time-mixed second derivatives ([NonLinearOpHessian::hess_time_mul_inplace] and
 //! [NonLinearOpHessian::time_partial2_inplace]), so the tests of the second-order sensitivities
@@ -25,9 +29,11 @@ use num_traits::Zero;
 use std::marker::PhantomData;
 
 use crate::{
-    ConstantOp, ConstantOpHessian, ConstantOpSens, LinearOp, Matrix, NonLinearOp,
-    NonLinearOpHessian, NonLinearOpJacobian, NonLinearOpSens, OdeEquations, OdeEquationsRef,
-    OdeSolverProblem, Op, Scalar, Vector,
+    ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensAdjoint,
+    ConstantOpSensHessianAdjoint, LinearOp, LinearOpTranspose, Matrix, NonLinearOp,
+    NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpJacobian,
+    NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsRef, OdeSolverProblem, Op, Scalar, Vector,
 };
 
 /// The formulas of a model, for one lane. `x` is the state, `p` the parameters, `a`, `b` state
@@ -373,6 +379,145 @@ impl<D: HessModel, M: Matrix> LinearOp for ModelMass<D, M> {
                 y[i] = d[i] * x[i] + beta * y[i];
             }
         });
+    }
+}
+
+/// `y = -A^T λ` on one lane, where column `j` of `A` is `fwd(e_j)` (size `nout`) and `y` has
+/// size `n_in`.
+fn neg_transpose<T: Scalar>(
+    n_in: usize,
+    nout: usize,
+    lambda: &[T],
+    y: &mut [T],
+    mut fwd: impl FnMut(&[T], &mut [T]),
+) {
+    let mut e = vec![T::zero(); n_in];
+    let mut col = vec![T::zero(); nout];
+    for j in 0..n_in {
+        e.fill(T::zero());
+        e[j] = T::one();
+        col.fill(T::zero());
+        fwd(&e, &mut col);
+        y[j] = -(0..nout).fold(T::zero(), |acc, i| acc + lambda[i] * col[i]);
+    }
+}
+
+/// The first-order adjoint traits of an operator with the forward formulas `$jac` (`F_x v`) and
+/// `$sens` (`F_p v`), which take the arguments `(x, p, [t,] v, y)`.
+macro_rules! model_adjoint {
+    ($ty:ident, $nout:expr, |$x:ident, $p:ident, $t:ident, $v:ident, $y:ident| $jac:expr, $sens:expr) => {
+        impl<D: HessModel, M: Matrix> NonLinearOpAdjoint for $ty<D, M> {
+            fn jac_transpose_mul_inplace(&self, x: &M::V, $t: M::T, lambda: &M::V, y: &mut M::V) {
+                let $p = &self.p;
+                y.for_each_batch_host([x, lambda], |y, [$x, lambda], _| {
+                    neg_transpose(D::N, $nout, lambda, y, |$v, $y| $jac)
+                });
+            }
+        }
+        impl<D: HessModel, M: Matrix> NonLinearOpSensAdjoint for $ty<D, M> {
+            fn sens_transpose_mul_inplace(&self, x: &M::V, $t: M::T, lambda: &M::V, y: &mut M::V) {
+                let $p = &self.p;
+                y.for_each_batch_host([x, lambda], |y, [$x, lambda], _| {
+                    neg_transpose(D::NP, $nout, lambda, y, |$v, $y| $sens)
+                });
+            }
+        }
+    };
+}
+model_adjoint!(
+    ModelRhs,
+    D::N,
+    |x, p, _t, v, y| D::rhs_jac(x, p, v, y),
+    D::rhs_sens(x, p, v, y)
+);
+model_adjoint!(
+    ModelOut,
+    D::NOUT,
+    |x, p, _t, v, y| D::out_jac(x, p, v, y),
+    D::out_sens(x, p, v, y)
+);
+model_adjoint!(
+    ModelRoot,
+    D::NROOT,
+    |x, p, t, v, y| D::root_jac(x, p, t, v, y),
+    D::root_sens(x, p, t, v, y)
+);
+model_adjoint!(
+    ModelReset,
+    D::N,
+    |x, p, t, v, y| D::reset_jac(x, p, t, v, y),
+    D::reset_sens(x, p, t, v, y)
+);
+
+/// The forward-over-reverse traits of an operator with the second derivative formula `$hess`
+/// (`D²F[(a, va), (b, vb)]`, arguments `(x, p, a, va, b, vb, y)`).
+macro_rules! model_hessian_adjoint {
+    ($ty:ident, $nout:expr, $hess:ident) => {
+        impl<D: HessModel, M: Matrix> NonLinearOpHessianAdjoint for $ty<D, M> {
+            fn hess_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                _t: M::T,
+                lambda: &M::V,
+                u: &M::V,
+                v: &M::V,
+                y: &mut M::V,
+            ) {
+                let p = &self.p;
+                let zp = vec![M::T::zero(); D::NP];
+                y.for_each_batch_host([x, lambda, u, v], |y, [x, lambda, u, v], _| {
+                    neg_transpose(D::N, $nout, lambda, y, |e, out| {
+                        D::$hess(x, p, e, &zp, u, v, out)
+                    })
+                });
+            }
+        }
+        impl<D: HessModel, M: Matrix> NonLinearOpSensHessianAdjoint for $ty<D, M> {
+            fn sens_hess_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                _t: M::T,
+                lambda: &M::V,
+                u: &M::V,
+                v: &M::V,
+                y: &mut M::V,
+            ) {
+                let p = &self.p;
+                let zx = vec![M::T::zero(); D::N];
+                y.for_each_batch_host([x, lambda, u, v], |y, [x, lambda, u, v], _| {
+                    neg_transpose(D::NP, $nout, lambda, y, |e, out| {
+                        D::$hess(x, p, &zx, e, u, v, out)
+                    })
+                });
+            }
+        }
+    };
+}
+model_hessian_adjoint!(ModelRhs, D::N, rhs_hess);
+model_hessian_adjoint!(ModelOut, D::NOUT, out_hess);
+
+impl<D: HessModel, M: Matrix> ConstantOpSensAdjoint for ModelInit<D, M> {
+    fn sens_transpose_mul_inplace(&self, _t: M::T, lambda: &M::V, y: &mut M::V) {
+        let p = &self.p;
+        y.for_each_batch_host([lambda], |y, [lambda], _| {
+            neg_transpose(D::NP, D::N, lambda, y, |v, out| D::init_sens(p, v, out))
+        });
+    }
+}
+
+impl<D: HessModel, M: Matrix> ConstantOpSensHessianAdjoint for ModelInit<D, M> {
+    fn sens_hess_transpose_mul_inplace(&self, _t: M::T, lambda: &M::V, v: &M::V, y: &mut M::V) {
+        let p = &self.p;
+        y.for_each_batch_host([lambda, v], |y, [lambda, v], _| {
+            neg_transpose(D::NP, D::N, lambda, y, |e, out| D::init_hess(p, e, v, out))
+        });
+    }
+}
+
+impl<D: HessModel, M: Matrix> LinearOpTranspose for ModelMass<D, M> {
+    fn gemv_transpose_inplace(&self, x: &M::V, t: M::T, beta: M::T, y: &mut M::V) {
+        // the mass matrix is diagonal
+        self.gemv_inplace(x, t, beta, y);
     }
 }
 
@@ -955,10 +1100,34 @@ mod tests {
     use super::*;
     use crate::{
         ode_equations::test_models::hessian_check::{
-            check_nonlinear_op_hessian_fwd, check_nonlinear_op_hessian_time,
+            check_constant_op_hessian, check_nonlinear_op_hessian, check_nonlinear_op_hessian_fwd,
+            check_nonlinear_op_hessian_time,
         },
-        NalgebraMat, OdeEquationsImplicitHessian,
+        NalgebraMat, OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint,
     };
+
+    /// The adjoint traits of the models (from the transposes of the forward formulas) against
+    /// central differences of the first-order adjoint traits.
+    #[test]
+    fn adjoint_traits() {
+        type M = NalgebraMat<f64>;
+        fn is_second_order_adjoint<E: OdeEquationsImplicitSecondOrderAdjoint>(_: &E) {}
+        let ctx = <M as crate::MatrixCommon>::C::default();
+        for k in [1, 2] {
+            let (x, p) = ([0.7], [1.2, 2.5, 0.3]);
+            is_second_order_adjoint(&model_problem::<Logistic, M>(&p, 1e-6, 1e-6).eqn);
+            let rhs = |p: &[f64]| ModelRhs::<Logistic, M>::new(p, ctx);
+            check_nonlinear_op_hessian::<M, _>(rhs, &x, &p, k, 1e-6);
+            let out = |p: &[f64]| ModelOut::<Logistic, M>::new(p, ctx);
+            check_nonlinear_op_hessian::<M, _>(out, &x, &p, k, 1e-6);
+            let init = |p: &[f64]| ModelInit::<Logistic, M>::new(p, ctx);
+            check_constant_op_hessian::<M, _>(init, &p, k, 1e-6);
+
+            let (x, p) = ([0.8, 1e-4, 0.2], [0.04, 1e4, 3e7]);
+            let rhs = |p: &[f64]| ModelRhs::<Robertson<false>, M>::new(p, ctx);
+            check_nonlinear_op_hessian::<M, _>(rhs, &x, &p, k, 1e-3);
+        }
+    }
 
     fn check_logistic_reset_events<M: Matrix>(tol: f64, tol_time: f64) {
         let (x, p) = ([0.7], [1.2, 2.5, 0.3]);

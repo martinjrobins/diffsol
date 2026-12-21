@@ -8,6 +8,7 @@ use crate::{
 use num_traits::{One, Signed, Zero};
 use serde::Serialize;
 
+pub mod adjoint2_equations;
 pub mod adjoint_equations;
 #[cfg(feature = "diffsl")]
 pub mod diffsl;
@@ -168,9 +169,12 @@ pub(crate) fn augmented_channel<V: Vector>(src: &V, nchannels: usize, i: usize, 
 /// rhs, the solver calls [AugmentedOdeEquations::update_rhs_out_state] with the state of the
 /// main equations, and [Self::update_aug_state] with the state of the first augmented equations.
 ///
-/// The solvers do not support an output ([OdeEquations::out]) or error control
-/// ([AugmentedOdeEquations::include_in_error_control]) for these equations, and the main
-/// equations must be integrated ([AugmentedOdeEquations::integrate_main_eqn]).
+/// The solvers do not support error control ([AugmentedOdeEquations::include_in_error_control])
+/// for these equations. An output ([OdeEquations::out]) is integrated into `sg2` of the state.
+/// These equations must integrate the main equations
+/// ([AugmentedOdeEquations::integrate_main_eqn]) if and only if the first augmented equations
+/// do: the forward second-order sensitivities do, and the second-order adjoint (see
+/// [crate::Adjoint2Equations]) does not.
 pub trait AugmentedOdeEquations2<Eqn: OdeEquations>: AugmentedOdeEquations<Eqn> {
     /// Update the equations for a new state `s` of the first augmented equations. `ds` is the
     /// time derivative of `s`, if it is known. It is necessary only for

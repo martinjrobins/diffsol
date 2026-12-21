@@ -6,7 +6,7 @@ use crate::{
     matrix::MatrixRef,
     ode_equations::{
         augmented_channel,
-        sens2_equations::{add_pair_hessian, PairLanes, PairTemps},
+        sens2_equations::{add_pair_hessian, PairTemps, Sens2Lanes},
         sens_equations::ParamTerm,
     },
     ode_solver::sensitivities::dense_loop,
@@ -85,7 +85,7 @@ where
         let nstates = problem.eqn.rhs().nstates();
         let mut y = Eqn::V::zeros(nstates, ctx.clone());
         let mut s = Eqn::V::zeros(nstates, sens_eqn.aug_context().clone());
-        let mut w = lanes.pair_zeros(nstates);
+        let mut w = lanes.zeros(nstates);
 
         let write = |solver: &Self, t, col| {
             solver.interpolate_inplace(t, &mut y)?;
@@ -160,7 +160,7 @@ where
     fn new(
         problem: &'p OdeSolverProblem<Eqn>,
         sens_eqn: &SensEquations<'_, Eqn>,
-        lanes: &PairLanes<Eqn::V>,
+        lanes: &Sens2Lanes<Eqn::V>,
     ) -> Self {
         let ctx = problem.context().clone();
         let nstates = problem.eqn.rhs().nstates();
@@ -171,7 +171,7 @@ where
             tmp_nout: Eqn::V::zeros(nout, ctx.clone()),
             tmp_nstates: Eqn::V::zeros(nstates, ctx),
             tmp_sens_out: Eqn::V::zeros(nout, sens_eqn.aug_context().clone()),
-            tmp_pair_out: lanes.pair_zeros(nout),
+            tmp_pair_out: lanes.zeros(nout),
             tmp_pairs: PairTemps::new(lanes, nstates, nout),
         }
     }
@@ -181,7 +181,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn write(
         &mut self,
-        lanes: &PairLanes<Eqn::V>,
+        lanes: &Sens2Lanes<Eqn::V>,
         (y, s, w): (&Eqn::V, &Eqn::V, &Eqn::V),
         t: Eqn::T,
         col: usize,

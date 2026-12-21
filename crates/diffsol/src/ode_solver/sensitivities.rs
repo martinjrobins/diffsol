@@ -1,12 +1,15 @@
 use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
-    ode_solver::method::write_state_out,
+    ode_solver::method::{
+        allocate_return, dense_allocate_return, solve, solve_dense, write_state_out,
+        CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
+    },
     ode_solver::solution::{Solution, SolutionMode},
-    ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Context, DefaultDenseMatrix,
-    DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian, OdeEquations,
-    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason, Op,
-    SensEquations, StateRef, Vector, VectorViewMut,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, CheckpointingPath, Context,
+    DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
+    OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason,
+    Op, SensEquations, StateRef, Vector, VectorViewMut,
 };
 
 pub trait SensitivitiesOdeSolverMethod<'a, Eqn>:
@@ -202,6 +205,81 @@ where
             }
         }
         Ok((ret, ret_sens, stop_reason))
+    }
+
+    /// As [OdeSolverMethod::solve_with_checkpointing], but the checkpoints also hold the forward
+    /// sensitivities (see [crate::Checkpointing::interpolate_sens]). Use the returned path and
+    /// this solver (as the replay solver) for the second-order adjoint
+    /// ([crate::Adjoint2OdeSolverMethod]).
+    ///
+    /// A reset does not continue the solve: the solve stops at a root (the sensitivities of a
+    /// reset are not in the checkpoints).
+    #[allow(clippy::type_complexity)]
+    fn solve_with_sens_checkpointing(
+        &mut self,
+        final_time: Eqn::T,
+        max_steps_between_checkpoints: Option<usize>,
+    ) -> Result<
+        (
+            CheckpointingPath<Eqn, Self::State>,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            Vec<Eqn::T>,
+            OdeSolverStopReason<Eqn::T>,
+        ),
+        DiffsolError,
+    >
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let mut ret_t = Vec::new();
+        let (mut ret_y, mut tmp_nout) = allocate_return(self)?;
+        let (stop_reason, checkpointers) = solve(
+            &mut ret_y,
+            &mut ret_t,
+            &mut tmp_nout,
+            self,
+            final_time,
+            false,
+            CheckpointMode::StatesAndSens,
+            max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS),
+        )?;
+        ret_y.resize_cols(ret_t.len());
+        Ok((checkpointers.unwrap(), ret_y, ret_t, stop_reason))
+    }
+
+    /// As [OdeSolverMethod::solve_dense_with_checkpointing], but the checkpoints also hold the
+    /// forward sensitivities. See [Self::solve_with_sens_checkpointing].
+    #[allow(clippy::type_complexity)]
+    fn solve_dense_with_sens_checkpointing(
+        &mut self,
+        t_eval: &[Eqn::T],
+        max_steps_between_checkpoints: Option<usize>,
+    ) -> Result<
+        (
+            CheckpointingPath<Eqn, Self::State>,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            OdeSolverStopReason<Eqn::T>,
+        ),
+        DiffsolError,
+    >
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let (mut ret, mut tmp_nout, mut tmp_nstates) = dense_allocate_return(self, t_eval)?;
+        let (stop_reason, _, checkpointers) = solve_dense(
+            &mut ret,
+            t_eval,
+            &mut tmp_nout,
+            &mut tmp_nstates,
+            self,
+            0,
+            false,
+            CheckpointMode::StatesAndSens,
+            max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS),
+        )?;
+        Ok((checkpointers.unwrap(), ret, stop_reason))
     }
 }
 

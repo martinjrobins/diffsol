@@ -69,11 +69,12 @@ where
 {
 }
 
-impl<'a, M, Eqn, LS, Solver> AdjointOdeSolverMethod<'a, Eqn, Solver>
-    for Sdirk<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>>
+impl<'a, M, Eqn, LS, Solver, Aug2Eqn> AdjointOdeSolverMethod<'a, Eqn, Solver>
+    for Sdirk<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>, Aug2Eqn>
 where
     Eqn: crate::OdeEquationsImplicitAdjoint + 'a,
     Solver: OdeSolverMethod<'a, Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     LS: LinearSolver<Eqn::M>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
@@ -81,8 +82,11 @@ where
     for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
 {
     fn set_adjoint_atol(&mut self, atol: Eqn::V) {
-        // without a main equation, the nonlinear solves for the adjoint use `convergence`
+        // without a main equation, the nonlinear solves for the adjoint use `convergence`, and
+        // those of the second augmented equations (if any) use `s2_convergence`, with the same
+        // tolerance broadcast over their extra channels
         self.convergence.set_atol(atol.clone());
+        self.s2_convergence.set_atol(atol.clone());
         self.augmented_eqn_mut().unwrap().set_atol(atol);
     }
 }
@@ -297,7 +301,13 @@ where
         derivative_convergence.set_tolerance(problem.ode_options.derivative_solve_tolerance);
         derivative_convergence.set_max_iter(problem.ode_options.derivative_solve_max_iter);
         let s_convergence = derivative_convergence.clone();
-        let s2_convergence = derivative_convergence.clone();
+        // in an adjoint solve, the second augmented equations (μ) are adjoint equations as the
+        // first (λ), so they use the settings of the nonlinear solver, as λ does
+        let s2_convergence = if integrate_main_eqn {
+            derivative_convergence.clone()
+        } else {
+            convergence.clone()
+        };
         // The first update of a transposed solve in StepVjp::step_vjp, w1 = P^-T b, can be
         // dominated by error components the preconditioner removes almost at once, so a rate
         // measured from it can be far faster than the one the rest of the error contracts at.

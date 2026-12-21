@@ -353,6 +353,7 @@ pub mod nonlinear_solver;
 /// - [DiffSl] for equations specified in the DiffSL domain-specific language
 /// - [SensEquations] and [AdjointEquations] for sensitivity computations
 /// - [Sens2Equations] for second-order forward sensitivity computations
+/// - [Adjoint2Equations] for second-order adjoint (Hessian-vector product) computations
 ///
 /// All the test equations used in diffsol's test suite are also provided here.
 pub mod ode_equations;
@@ -444,20 +445,23 @@ pub use nonlinear_solver::{
     NonLinearSolver,
 };
 pub use ode_equations::{
-    adjoint_equations::AdjointContext, adjoint_equations::AdjointEquations,
-    adjoint_equations::AdjointInit, adjoint_equations::AdjointRhs, sens2_equations::Sens2Equations,
-    sens2_equations::Sens2Init, sens2_equations::Sens2Rhs, sens_equations::SensEquations,
-    sens_equations::SensInit, sens_equations::SensRhs, AugmentedOdeEquations,
-    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, NoAug, OdeEquations,
-    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
-    OdeEquationsRef, OdeEquationsStoch, OdeSolverEquations,
+    adjoint2_equations::Adjoint2Equations, adjoint2_equations::Adjoint2Out,
+    adjoint2_equations::Adjoint2Rhs, adjoint_equations::AdjointContext,
+    adjoint_equations::AdjointEquations, adjoint_equations::AdjointInit,
+    adjoint_equations::AdjointRhs, sens2_equations::Sens2Equations, sens2_equations::Sens2Init,
+    sens2_equations::Sens2Rhs, sens_equations::SensEquations, sens_equations::SensInit,
+    sens_equations::SensRhs, AugmentedOdeEquations, AugmentedOdeEquations2,
+    AugmentedOdeEquationsImplicit, NoAug, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeEquationsRef,
+    OdeEquationsStoch, OdeSolverEquations,
 };
 use ode_solver::jacobian_update::JacobianUpdate;
 pub use ode_solver::sde::SdeSolverMethod;
 pub use ode_solver::state::{StateRef, StateRefMut};
 pub use ode_solver::{
     adjoint::AdjointOdeSolverMethod,
+    adjoint2::Adjoint2OdeSolverMethod,
     bdf::Bdf,
     bdf_state::BdfState,
     builder::OdeBuilder,

@@ -42,6 +42,7 @@ where
     pub(crate) gdiff: M,
     pub(crate) sgdiff: M,
     pub(crate) s2diff: M,
+    pub(crate) sg2diff: M,
     pub(crate) y: V,
     pub(crate) dy: V,
     pub(crate) g: V,
@@ -52,6 +53,8 @@ where
     pub(crate) dsg: V,
     pub(crate) s2: V,
     pub(crate) ds2: V,
+    pub(crate) sg2: V,
+    pub(crate) dsg2: V,
     pub(crate) t: V::T,
     pub(crate) h: V::T,
     pub(crate) diff_initialised: bool,
@@ -59,6 +62,7 @@ where
     pub(crate) gdiff_initialised: bool,
     pub(crate) sgdiff_initialised: bool,
     pub(crate) s2diff_initialised: bool,
+    pub(crate) sg2diff_initialised: bool,
     /// The last step taken to reach this state, if any.
     pub(crate) last_step: Option<BdfStepRecord<V::T>>,
     /// The step size `diff` was last initialised to first order with, until a step runs from it.
@@ -83,6 +87,7 @@ where
             gdiff: default_m.clone(),
             sgdiff: default_m.clone(),
             s2diff: default_m.clone(),
+            sg2diff: default_m.clone(),
             y: default_v.clone(),
             dy: default_v.clone(),
             g: default_v.clone(),
@@ -93,6 +98,8 @@ where
             dsg: default_v.clone(),
             s2: default_v.clone(),
             ds2: default_v.clone(),
+            sg2: default_v.clone(),
+            dsg2: default_v.clone(),
             t: V::T::zero(),
             h: V::T::zero(),
             diff_initialised: false,
@@ -100,6 +107,7 @@ where
             gdiff_initialised: false,
             sgdiff_initialised: false,
             s2diff_initialised: false,
+            sg2diff_initialised: false,
             last_step: None,
             h_init: None,
         }
@@ -127,6 +135,14 @@ where
             .column_mut(1)
             .axpy(self.h, &self.ds2, M::T::zero());
         self.s2diff_initialised = true;
+    }
+
+    pub fn initialise_sg2diff_to_first_order(&mut self) {
+        self.sg2diff.column_mut(0).copy_from(&self.sg2);
+        self.sg2diff
+            .column_mut(1)
+            .axpy(self.h, &self.dsg2, M::T::zero());
+        self.sg2diff_initialised = true;
     }
 
     pub fn initialise_gdiff_to_first_order(&mut self) {
@@ -211,6 +227,8 @@ where
             dsg,
             s2,
             ds2,
+            sg2,
+            dsg2,
             t,
             h,
         } = state;
@@ -222,6 +240,7 @@ where
         let gdiff = M::zeros(g.len(), MAX_ORDER + 3, ctx.clone());
         let sgdiff = M::zeros(sg.len(), MAX_ORDER + 3, sg.context().clone());
         let s2diff = M::zeros(s2.len(), MAX_ORDER + 3, s2.context().clone());
+        let sg2diff = M::zeros(sg2.len(), MAX_ORDER + 3, sg2.context().clone());
         Self {
             order: 1,
             diff,
@@ -229,6 +248,7 @@ where
             gdiff,
             sgdiff,
             s2diff,
+            sg2diff,
             y,
             dy,
             g,
@@ -239,6 +259,8 @@ where
             dsg,
             s2,
             ds2,
+            sg2,
+            dsg2,
             t,
             h,
             diff_initialised: false,
@@ -246,6 +268,7 @@ where
             gdiff_initialised: false,
             sgdiff_initialised: false,
             s2diff_initialised: false,
+            sg2diff_initialised: false,
             last_step: None,
             h_init: None,
         }
@@ -263,6 +286,7 @@ where
             gdiff: m(&self.gdiff)?,
             sgdiff: m(&self.sgdiff)?,
             s2diff: m(&self.s2diff)?,
+            sg2diff: m(&self.sg2diff)?,
             y: v(&self.y)?,
             dy: v(&self.dy)?,
             g: v(&self.g)?,
@@ -273,6 +297,8 @@ where
             dsg: v(&self.dsg)?,
             s2: v(&self.s2)?,
             ds2: v(&self.ds2)?,
+            sg2: v(&self.sg2)?,
+            dsg2: v(&self.dsg2)?,
             t: self.t,
             h: self.h,
             diff_initialised: self.diff_initialised,
@@ -280,6 +306,7 @@ where
             gdiff_initialised: self.gdiff_initialised,
             sgdiff_initialised: self.sgdiff_initialised,
             s2diff_initialised: self.s2diff_initialised,
+            sg2diff_initialised: self.sg2diff_initialised,
             last_step: self.last_step,
             h_init: self.h_init,
         })
@@ -297,6 +324,8 @@ where
             dsg: self.dsg,
             s2: self.s2,
             ds2: self.ds2,
+            sg2: self.sg2,
+            dsg2: self.dsg2,
             t: self.t,
             h: self.h,
         }
@@ -314,6 +343,8 @@ where
             dsg: &self.dsg,
             s2: &self.s2,
             ds2: &self.ds2,
+            sg2: &self.sg2,
+            dsg2: &self.dsg2,
             t: self.t,
             h: self.h,
         }
@@ -325,6 +356,7 @@ where
         self.gdiff_initialised = false;
         self.sgdiff_initialised = false;
         self.s2diff_initialised = false;
+        self.sg2diff_initialised = false;
         // a modified state is no longer the end of the recorded step
         self.last_step = None;
         StateRefMut {
@@ -338,6 +370,8 @@ where
             dsg: &mut self.dsg,
             s2: &mut self.s2,
             ds2: &mut self.ds2,
+            sg2: &mut self.sg2,
+            dsg2: &mut self.dsg2,
             t: &mut self.t,
             h: &mut self.h,
         }

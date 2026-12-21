@@ -553,6 +553,8 @@ mod tests {
             dsg: Vcpu::zeros(0, ctx),
             s2: Vcpu::zeros(0, ctx),
             ds2: Vcpu::zeros(0, ctx),
+            sg2: Vcpu::zeros(0, ctx),
+            dsg2: Vcpu::zeros(0, ctx),
             s: Vcpu::zeros(0, ctx),
             ds: Vcpu::zeros(0, ctx),
             h: 0.0,

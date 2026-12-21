@@ -17,7 +17,7 @@ use crate::{
 };
 use crate::{linear_solver::solve_with_matrix, non_linear_solver_error, NoLineSearch};
 use crate::{
-    ode_equations::sens2_equations::{hess_with_time_mul, PairLanes},
+    ode_equations::sens2_equations::{hess_with_time_mul, Sens2Lanes},
     OdeEquationsImplicitHessian, Sens2Equations,
 };
 
@@ -58,6 +58,8 @@ pub struct StateCommon<V: Vector> {
     pub dsg: V,
     pub s2: V,
     pub ds2: V,
+    pub sg2: V,
+    pub dsg2: V,
     pub t: V::T,
     pub h: V::T,
 }
@@ -76,6 +78,8 @@ pub struct StateCommon<V: Vector> {
 /// - the derivative of the sensitivity vectors of the output function wrt time `dsg`
 /// - the state of the second augmented equations `s2`, one per channel in its batch lanes (see
 ///   [`crate::AugmentedOdeEquations2`]), and its derivative wrt time `ds2`
+/// - the output (quadrature) of the second augmented equations `sg2`, and its derivative wrt
+///   time `dsg2` (empty if the second augmented equations have no output)
 pub struct StateRef<'a, V: Vector> {
     pub y: &'a V,
     pub dy: &'a V,
@@ -87,6 +91,8 @@ pub struct StateRef<'a, V: Vector> {
     pub dsg: &'a V,
     pub s2: &'a V,
     pub ds2: &'a V,
+    pub sg2: &'a V,
+    pub dsg2: &'a V,
     pub t: V::T,
     pub h: V::T,
 }
@@ -105,6 +111,8 @@ pub struct StateRef<'a, V: Vector> {
 /// - the derivative of the sensitivity vectors of the output function wrt time `dsg`
 /// - the state of the second augmented equations `s2`, one per channel in its batch lanes (see
 ///   [`crate::AugmentedOdeEquations2`]), and its derivative wrt time `ds2`
+/// - the output (quadrature) of the second augmented equations `sg2`, and its derivative wrt
+///   time `dsg2` (empty if the second augmented equations have no output)
 pub struct StateRefMut<'a, V: Vector> {
     pub y: &'a mut V,
     pub dy: &'a mut V,
@@ -116,6 +124,8 @@ pub struct StateRefMut<'a, V: Vector> {
     pub dsg: &'a mut V,
     pub s2: &'a mut V,
     pub ds2: &'a mut V,
+    pub sg2: &'a mut V,
+    pub dsg2: &'a mut V,
     pub t: &'a mut V::T,
     pub h: &'a mut V::T,
 }
@@ -525,8 +535,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
     }
 
-    /// A view of this state with the states of the first and the second augmented equations
-    /// (`s`, `ds` and `s2`, `ds2`) changed over, so that the functions for the first augmented
+    /// A view of this state with the states and outputs of the first and the second augmented
+    /// equations (`s`, `ds`, `sg`, `dsg` and `s2`, `ds2`, `sg2`, `dsg2`) changed over, so that the functions for the first augmented
     /// equations apply to the second.
     fn swap_augmented(&mut self) -> StateRefMut<'_, V> {
         StateRefMut {
@@ -536,10 +546,12 @@ impl<V: Vector> StateRefMut<'_, V> {
             dg: &mut *self.dg,
             s: &mut *self.s2,
             ds: &mut *self.ds2,
-            sg: &mut *self.sg,
-            dsg: &mut *self.dsg,
+            sg: &mut *self.sg2,
+            dsg: &mut *self.dsg2,
             s2: &mut *self.s,
             ds2: &mut *self.ds,
+            sg2: &mut *self.sg,
+            dsg2: &mut *self.dsg,
             t: &mut *self.t,
             h: &mut *self.h,
         }
@@ -918,7 +930,7 @@ impl<V: Vector> StateRefMut<'_, V> {
     fn sens2_jump<Eqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
-        lanes: &PairLanes<V>,
+        lanes: &Sens2Lanes<V>,
         root_idx: usize,
         event: ResetEvent<V>,
         (ds_minus, ydd_minus): (&V, &V),
@@ -938,15 +950,15 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut y_dir = event.s_minus;
         y_dir.batched_axpy(&event.tau, &event.f_minus, one);
         let gather = |src: &V, len: usize| {
-            let (mut a, mut b) = (lanes.pair_zeros(len), lanes.pair_zeros(len));
-            lanes.gather_pair_sens(src, &mut a, &mut b);
+            let (mut a, mut b) = (lanes.zeros(len), lanes.zeros(len));
+            lanes.gather_sens(src, &mut a, &mut b);
             (a, b)
         };
         let (y1, y2) = gather(&y_dir, nstates);
         let (ds_minus1, ds_minus2) = gather(ds_minus, nstates);
         let (ds_plus1, ds_plus2) = gather(self.ds, nstates);
         let (mut tau1, mut tau2) = gather(&event.tau, 1);
-        let mut tau12 = lanes.pair_zeros(1);
+        let mut tau12 = lanes.zeros(1);
         tau12.for_each_batch([&tau1, &tau2], |o, [a, b], _| o[0] = a[0] * b[0]);
 
         // X = w⁻ + ṡ⁻_k τ_l + ṡ⁻_l τ_k + ÿ⁻ τ_k τ_l
@@ -955,22 +967,22 @@ impl<V: Vector> StateRefMut<'_, V> {
         x.batched_axpy(&tau1, &ds_minus2, one);
         x.batched_axpy(&tau12, ydd_minus, one);
 
-        let (v1, v2) = lanes.pair_directions();
+        let (v1, v2) = lanes.directions();
 
         // τ_kl = -(r_y X + D̃²r[ξ_k, ξ_l]) / d
         let nroots = root_op.nout();
-        let mut root_x = lanes.pair_zeros(nroots);
-        let mut d2 = lanes.pair_zeros(nroots);
+        let mut root_x = lanes.zeros(nroots);
+        let mut d2 = lanes.zeros(nroots);
         root_op.jac_mul_inplace(y, t, &x, &mut root_x);
         hess_with_time_mul(&root_op, y, t, (&y1, v1, &tau1), (&y2, v2, &tau2), &mut d2);
         root_x += &d2;
-        let mut tau_kl = lanes.pair_zeros(1);
+        let mut tau_kl = lanes.zeros(1);
         tau_kl.for_each_batch([&root_x, &event.d], |o, [rx, d], _| {
             o[0] = -rx[root_idx] / d[0];
         });
 
         // w⁺ = G_y X + D̃²G[ξ_k, ξ_l] - ṡ⁺_k τ_l - ṡ⁺_l τ_k - ÿ⁺ τ_k τ_l + c τ_kl
-        let mut d2 = lanes.pair_zeros(nstates);
+        let mut d2 = lanes.zeros(nstates);
         hess_with_time_mul(&reset_op, y, t, (&y1, v1, &tau1), (&y2, v2, &tau2), &mut d2);
         let w = &mut *self.s2;
         reset_op.jac_mul_inplace(y, t, &x, w);
@@ -1462,7 +1474,7 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let mut z = self.clone();
         let zm = z.as_mut();
         for v in [
-            zm.y, zm.dy, zm.g, zm.dg, zm.s, zm.ds, zm.sg, zm.dsg, zm.s2, zm.ds2,
+            zm.y, zm.dy, zm.g, zm.dg, zm.s, zm.ds, zm.sg, zm.dsg, zm.s2, zm.ds2, zm.sg2, zm.dsg2,
         ] {
             *v = zeros_with_directions(v, ndirections)?;
         }
@@ -1495,16 +1507,16 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         augmented_eqn: &AugmentedEqn,
         aug2: &Aug2,
     ) -> Result<(), DiffsolError> {
-        if !augmented_eqn.integrate_main_eqn() {
+        if aug2.integrate_main_eqn() != augmented_eqn.integrate_main_eqn() {
             return Err(ode_solver_error!(
                 Other,
-                "The first augmented equations must integrate the main equations if there are second augmented equations"
+                "The second augmented equations must integrate the main equations if and only if the first augmented equations do"
             ));
         }
-        if aug2.out().is_some() || !aug2.integrate_main_eqn() || aug2.include_in_error_control() {
+        if aug2.include_in_error_control() || aug2.include_out_in_error_control() {
             return Err(ode_solver_error!(
                 Other,
-                "The second augmented equations must integrate the main equations, and must have no output and no error control"
+                "The second augmented equations and their output must not be in error control"
             ));
         }
         let state = self.as_ref();
@@ -1512,6 +1524,12 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let nstates = problem.eqn.rhs().nstates();
         for v in [state.s2, state.ds2] {
             if v.context().nbatch() != nlanes || v.len() != nstates {
+                return Err(ode_solver_error!(StateProblemMismatch));
+            }
+        }
+        let nout = aug2.out().map_or(0, |out| out.nout());
+        for v in [state.sg2, state.dsg2] {
+            if v.len() != nout || (nout > 0 && v.context().nbatch() != nlanes) {
                 return Err(ode_solver_error!(StateProblemMismatch));
             }
         }
@@ -1751,6 +1769,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             dsg: zeros(0),
             s2: zeros(0),
             ds2: zeros(0),
+            sg2: zeros(0),
+            dsg2: zeros(0),
             y,
             t,
             h,
@@ -1834,16 +1854,48 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
         Aug2: AugmentedOdeEquations2<Eqn>,
     {
-        let mut state =
+        let state =
             Self::new_without_initialise_augmented(ode_problem, augmented_eqn)?.into_common();
+        Ok(Self::initialise_augmented2_state(aug2, state))
+    }
+
+    /// As [Self::new_without_initialise_augmented2], at the time `t` (see
+    /// [Self::new_without_initialise_augmented_at]).
+    fn new_without_initialise_augmented2_at<Eqn, AugmentedEqn, Aug2>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        aug2: &mut Aug2,
+        t: V::T,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
+        let state =
+            Self::new_without_initialise_augmented_at(ode_problem, augmented_eqn, t)?.into_common();
+        Ok(Self::initialise_augmented2_state(aug2, state))
+    }
+
+    /// Allocate the part of `state` for the second augmented equations `aug2`, set `s2` from the
+    /// initial operator of `aug2`, and set `ds2` and `dsg2` as if `aug2` has no mass matrix,
+    /// with the state `s` of the first augmented equations.
+    fn initialise_augmented2_state<Eqn, Aug2>(aug2: &mut Aug2, mut state: StateCommon<V>) -> Self
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
         let nstates = aug2.rhs().nstates();
+        let nout = aug2.out().map_or(0, |out| out.nout());
         let aug_ctx = aug2.aug_context().clone();
         state.s2 = V::zeros(nstates, aug_ctx.clone());
         aug2.init().call_inplace(state.t, &mut state.s2);
-        state.ds2 = V::zeros(nstates, aug_ctx);
+        state.ds2 = V::zeros(nstates, aug_ctx.clone());
+        state.sg2 = V::zeros(nout, aug_ctx.clone());
+        state.dsg2 = V::zeros(nout, aug_ctx);
         let mut state = Self::new_from_common(state);
         state.as_mut().set_consistent_augmented2_without_mass(aug2);
-        Ok(state)
+        state
     }
 
     /// [Self::set_initial_step_size], then cap the step size with the options of `ode_problem`.
@@ -2546,6 +2598,8 @@ mod test {
             dsg,
             s2: TestVec::zeros(0, ctx),
             ds2: TestVec::zeros(0, ctx),
+            sg2: TestVec::zeros(0, ctx),
+            dsg2: TestVec::zeros(0, ctx),
             t,
             h: 0.0,
         })
@@ -3180,6 +3234,8 @@ mod test {
             dsg: TestVec::zeros(2, crate::NalgebraContext::default()),
             s2: TestVec::zeros(0, crate::NalgebraContext::default()),
             ds2: TestVec::zeros(0, crate::NalgebraContext::default()),
+            sg2: TestVec::zeros(0, crate::NalgebraContext::default()),
+            dsg2: TestVec::zeros(0, crate::NalgebraContext::default()),
             t: 0.0,
             h: 0.0,
         };

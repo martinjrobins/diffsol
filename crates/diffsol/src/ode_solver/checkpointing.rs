@@ -6,6 +6,9 @@ use crate::{
 };
 use num_traits::{abs, One};
 
+/// An interpolation of a [HermiteInterpolator] (of the state or of the sensitivities) at a time.
+type InterpolateFn<V, T> = fn(&HermiteInterpolator<V>, T, &mut V) -> Option<()>;
+
 /// Hermite interpolator for ODE solution trajectories.
 ///
 /// This interpolator uses cubic Hermite interpolation based on solution values and
@@ -19,6 +22,11 @@ where
 {
     ys: Vec<V>,
     ydots: Vec<V>,
+    /// the forward sensitivities and their time derivatives at each time point, if
+    /// [Self::records_sens]
+    ss: Vec<V>,
+    sdots: Vec<V>,
+    record_sens: bool,
     ts: Vec<V::T>,
 }
 
@@ -30,6 +38,9 @@ where
         HermiteInterpolator {
             ys: Vec::new(),
             ydots: Vec::new(),
+            ss: Vec::new(),
+            sdots: Vec::new(),
+            record_sens: false,
             ts: Vec::new(),
         }
     }
@@ -50,7 +61,54 @@ where
     /// All three vectors must have the same length. The time points should be
     /// sorted in increasing or decreasing order for proper interpolation.
     pub fn new(ys: Vec<V>, ydots: Vec<V>, ts: Vec<V::T>) -> Self {
-        HermiteInterpolator { ys, ydots, ts }
+        HermiteInterpolator {
+            ys,
+            ydots,
+            ss: Vec::new(),
+            sdots: Vec::new(),
+            record_sens: false,
+            ts,
+        }
+    }
+
+    /// As [Self::new], with the forward sensitivities `ss` and their time derivatives `sdots` at
+    /// each time point as well. A [Self::reset] of this interpolator records the sensitivities of
+    /// the solver too, so the solver must solve the forward sensitivities.
+    pub fn new_with_sens(
+        ys: Vec<V>,
+        ydots: Vec<V>,
+        ss: Vec<V>,
+        sdots: Vec<V>,
+        ts: Vec<V::T>,
+    ) -> Self {
+        assert_eq!(ss.len(), ts.len(), "one sensitivity per time point");
+        assert_eq!(
+            sdots.len(),
+            ts.len(),
+            "one sensitivity derivative per time point"
+        );
+        HermiteInterpolator {
+            ys,
+            ydots,
+            ss,
+            sdots,
+            record_sens: true,
+            ts,
+        }
+    }
+
+    /// An empty interpolator that records the forward sensitivities on [Self::reset] if
+    /// `record_sens`.
+    pub(crate) fn empty(record_sens: bool) -> Self {
+        HermiteInterpolator {
+            record_sens,
+            ..Default::default()
+        }
+    }
+
+    /// True if the interpolator holds the forward sensitivities.
+    pub fn records_sens(&self) -> bool {
+        self.record_sens
     }
 
     /// Get the last time point in the interpolator.
@@ -99,36 +157,66 @@ where
         Method: OdeSolverMethod<'a, Eqn, State = State>,
         State: OdeSolverState<V>,
     {
-        let state0_ref = state0.as_ref();
-        let state1_ref = state1.as_ref();
+        let state1_t = state1.as_ref().t;
         // overwrite the stored vectors in place and allocate only when the segment is longer
-        self.ts.clear();
-        self.store(0, state0_ref.y, state0_ref.dy, state0_ref.t);
+        self.clear();
+        self.push(&state0.as_ref());
 
         solver.set_state(state0.clone());
         let mut result = Ok(());
-        while solver.state().t < state1_ref.t {
+        while solver.state().t < state1_t {
             if let Err(e) = solver.step() {
                 result = Err(e);
                 break;
             }
-            let state = solver.state();
-            self.store(self.ts.len(), state.y, state.dy, state.t);
+            self.push(&solver.state());
         }
-        self.ys.truncate(self.ts.len());
-        self.ydots.truncate(self.ts.len());
+        self.truncate_to_samples();
         result
     }
 
-    fn store(&mut self, i: usize, y: &V, dy: &V, t: V::T) {
-        if i < self.ys.len() {
-            self.ys[i].copy_from(y);
-            self.ydots[i].copy_from(dy);
-        } else {
-            self.ys.push(y.clone());
-            self.ydots.push(dy.clone());
+    /// Remove all the samples. The stored vectors stay allocated, and [Self::push] overwrites
+    /// them.
+    pub(crate) fn clear(&mut self) {
+        self.ts.clear();
+    }
+
+    /// Add the state (and, if [Self::records_sens], the sensitivities) of `state` as the next
+    /// sample.
+    pub(crate) fn push(&mut self, state: &crate::StateRef<'_, V>) {
+        let i = self.ts.len();
+        Self::store_pair(&mut self.ys, &mut self.ydots, i, state.y, state.dy);
+        if self.record_sens {
+            Self::store_pair(&mut self.ss, &mut self.sdots, i, state.s, state.ds);
         }
-        self.ts.push(t);
+        self.ts.push(state.t);
+    }
+
+    /// Free the stored vectors that are not samples.
+    fn truncate_to_samples(&mut self) {
+        let n = self.ts.len();
+        self.ys.truncate(n);
+        self.ydots.truncate(n);
+        self.ss.truncate(n);
+        self.sdots.truncate(n);
+    }
+
+    /// Take the samples out as an interpolator, and leave an empty interpolator with the same
+    /// [Self::records_sens].
+    pub(crate) fn take(&mut self) -> Self {
+        self.truncate_to_samples();
+        std::mem::replace(self, Self::empty(self.record_sens))
+    }
+
+    /// Write `x` and `dx` to entry `i` of `xs` and `dxs`, and allocate only if `i` is new.
+    fn store_pair(xs: &mut Vec<V>, dxs: &mut Vec<V>, i: usize, x: &V, dx: &V) {
+        if i < xs.len() {
+            xs[i].copy_from(x);
+            dxs[i].copy_from(dx);
+        } else {
+            xs.push(x.clone());
+            dxs.push(dx.clone());
+        }
     }
 
     /// Interpolate the solution at a given time point.
@@ -143,26 +231,40 @@ where
     /// `Some(())` if the interpolation succeeded (t is within range), `None` if
     /// t is outside the range of stored time points.
     pub fn interpolate(&self, t: V::T, y: &mut V) -> Option<()> {
-        if t < self.ts[0] || t > self.ts[self.ts.len() - 1] {
+        Self::hermite(&self.ts, &self.ys, &self.ydots, t, y)
+    }
+
+    /// Interpolate the forward sensitivities at a given time point, as [Self::interpolate].
+    ///
+    /// # Returns
+    /// `None` if `t` is outside the range of stored time points, or if the interpolator does not
+    /// hold the sensitivities.
+    pub fn interpolate_sens(&self, t: V::T, s: &mut V) -> Option<()> {
+        if !self.record_sens {
             return None;
         }
-        if t == self.ts[0] {
-            y.copy_from(&self.ys[0]);
+        Self::hermite(&self.ts, &self.ss, &self.sdots, t, s)
+    }
+
+    /// The cubic Hermite interpolant of the values `us` with derivatives `fs` at the times `ts`.
+    fn hermite(ts: &[V::T], us: &[V], fs: &[V], t: V::T, y: &mut V) -> Option<()> {
+        if t < ts[0] || t > ts[ts.len() - 1] {
+            return None;
+        }
+        if t == ts[0] {
+            y.copy_from(&us[0]);
             return Some(());
         }
         // ts is strictly increasing, so a binary search gives the first t0 > t
-        let idx = self
-            .ts
-            .partition_point(|&t0| t0 <= t)
-            .min(self.ts.len() - 1);
-        let t0 = self.ts[idx - 1];
-        let t1 = self.ts[idx];
+        let idx = ts.partition_point(|&t0| t0 <= t).min(ts.len() - 1);
+        let t0 = ts[idx - 1];
+        let t1 = ts[idx];
         let h = t1 - t0;
         let theta = (t - t0) / h;
-        let u0 = &self.ys[idx - 1];
-        let u1 = &self.ys[idx];
-        let f0 = &self.ydots[idx - 1];
-        let f1 = &self.ydots[idx];
+        let u0 = &us[idx - 1];
+        let u1 = &us[idx];
+        let f0 = &fs[idx - 1];
+        let f1 = &fs[idx];
 
         // p(theta) = theta * (theta - 1) * Q(theta) + (1 - theta) * u0 + theta * u1, where
         // Q(theta) = (1 - 2 theta) (u1 - u0) + h (theta - 1) f0 + h theta f1
@@ -361,9 +463,53 @@ where
         Eqn: 'a,
         Method: OdeSolverMethod<'a, Eqn, State = State>,
     {
+        self.interpolate_with(solver, t, y, HermiteInterpolator::interpolate)
+    }
+
+    /// True if the segments hold the forward sensitivities (see
+    /// [crate::SensitivitiesOdeSolverMethod::solve_with_sens_checkpointing]).
+    pub fn records_sens(&self) -> bool {
+        self.segment.borrow().records_sens()
+    }
+
+    /// Interpolate the forward sensitivities at a given time point, as [Self::interpolate]. To
+    /// rebuild a segment, `solver` must solve the forward sensitivities.
+    ///
+    /// # Errors
+    /// As [Self::interpolate], and if the segments do not hold the sensitivities.
+    pub fn interpolate_sens<'a, Method>(
+        &self,
+        solver: Option<&mut Method>,
+        t: Eqn::T,
+        s: &mut Eqn::V,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: 'a,
+        Method: OdeSolverMethod<'a, Eqn, State = State>,
+    {
+        if !self.records_sens() {
+            return Err(other_error!(
+                "the checkpoints do not hold the forward sensitivities"
+            ));
+        }
+        self.interpolate_with(solver, t, s, HermiteInterpolator::interpolate_sens)
+    }
+
+    /// Find (or rebuild) the segment that holds `t`, and interpolate it with `interp`.
+    fn interpolate_with<'a, Method>(
+        &self,
+        solver: Option<&mut Method>,
+        t: Eqn::T,
+        y: &mut Eqn::V,
+        interp: InterpolateFn<Eqn::V, Eqn::T>,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: 'a,
+        Method: OdeSolverMethod<'a, Eqn, State = State>,
+    {
         {
             let segment = self.segment.borrow();
-            if segment.interpolate(t, y).is_some() {
+            if interp(&segment, t, y).is_some() {
                 return Ok(());
             }
         }
@@ -371,7 +517,7 @@ where
         {
             let previous_segment = self.previous_segment.borrow();
             if let Some(previous_segment) = previous_segment.as_ref() {
-                if previous_segment.interpolate(t, y).is_some() {
+                if interp(previous_segment, t, y).is_some() {
                     return Ok(());
                 }
             }
@@ -406,8 +552,9 @@ where
             other_error!("solver is required to rebuild checkpoint interpolation segments")
         })?;
         if self.previous_segment.borrow().is_none() {
+            let record_sens = self.records_sens();
             self.previous_segment
-                .replace(Some(HermiteInterpolator::default()));
+                .replace(Some(HermiteInterpolator::empty(record_sens)));
         }
         let mut previous_segment = self.previous_segment.borrow_mut();
         let mut segment = self.segment.borrow_mut();
@@ -417,7 +564,7 @@ where
             &self.checkpoints[idx + 1],
         )?;
         std::mem::swap(&mut *segment, previous_segment.as_mut().unwrap());
-        segment.interpolate(t, y).unwrap();
+        interp(&segment, t, y).unwrap();
         Ok(())
     }
 }
@@ -483,6 +630,71 @@ mod tests {
                 .unwrap();
             y.assert_eq_norm(&point.state, &problem.atol, problem.rtol, 10.0);
         }
+    }
+
+    /// The checkpoints of a solve with the forward sensitivities interpolate the sensitivities,
+    /// also in segments that the replay solver rebuilds.
+    #[test]
+    fn test_sens_checkpointing() {
+        use crate::{
+            ode_equations::test_models::hessian_models::{model_problem, Logistic},
+            SensitivitiesOdeSolverMethod,
+        };
+        type M = NalgebraMat<f64>;
+        type LS = NalgebraLU<f64>;
+        let mut problem = model_problem::<Logistic, M>(&[1.2, 2.0, 0.3], 1e-8, 1e-8);
+        // the sensitivities in error control, so that two solves with different steps (a
+        // checkpoint updates the Jacobian) agree. The Hermite interpolant of the checkpoints and
+        // the solver's own interpolant differ by about 2e-5 here, for y as well as for s
+        problem.sens_rtol = Some(1e-8);
+        problem.sens_atol = Some(Vector::from_element(1, 1e-8, *problem.context()));
+        let t_final = 3.0;
+
+        // the reference: the sensitivities at the end and the middle of each step
+        let mut reference = Vec::new();
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        solver.set_stop_time(t_final).unwrap();
+        loop {
+            let t0 = solver.state().t;
+            let reason = solver.step().unwrap();
+            let t1 = solver.state().t;
+            let t_mid = 0.5 * (t0 + t1);
+            reference.push((t_mid, solver.interpolate_sens(t_mid).unwrap()));
+            reference.push((t1, solver.state().s.clone()));
+            if reason == crate::OdeSolverStopReason::TstopReached {
+                break;
+            }
+        }
+
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        let (path, _, _, _) = solver
+            .solve_with_sens_checkpointing(t_final, Some(5))
+            .unwrap();
+        assert_eq!(path.len(), 1);
+        let checkpointer = &path[0];
+        assert!(checkpointer.records_sens());
+        let mut s = reference[0].1.clone();
+        // backwards, as the adjoint pass, so the solver rebuilds the segments
+        for (t, s_ref) in reference.iter().rev() {
+            checkpointer
+                .interpolate_sens(Some(&mut solver), *t, &mut s)
+                .unwrap();
+            let (got, want) = (s.clone_as_vec(), s_ref.clone_as_vec());
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!(
+                    (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                    "t = {t}: {g} != {w}"
+                );
+            }
+        }
+
+        // checkpoints without the sensitivities do not interpolate them
+        let mut solver = problem.bdf::<LS>().unwrap();
+        let (path, _, _, _) = solver.solve_with_checkpointing(t_final, Some(5)).unwrap();
+        assert!(!path[0].records_sens());
+        assert!(path[0]
+            .interpolate_sens(Some(&mut solver), 1.0, &mut s)
+            .is_err());
     }
 
     #[test]

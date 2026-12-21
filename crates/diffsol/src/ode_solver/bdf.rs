@@ -93,11 +93,12 @@ where
 {
 }
 
-impl<'a, M, Eqn, LS, Solver> AdjointOdeSolverMethod<'a, Eqn, Solver>
-    for Bdf<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>>
+impl<'a, M, Eqn, LS, Solver, Aug2Eqn> AdjointOdeSolverMethod<'a, Eqn, Solver>
+    for Bdf<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
     Solver: OdeSolverMethod<'a, Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
     for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
@@ -105,8 +106,11 @@ where
     Eqn::V: DefaultDenseMatrix<T = Eqn::T>,
 {
     fn set_adjoint_atol(&mut self, atol: Eqn::V) {
-        // without a main equation, the nonlinear solves for the adjoint use `convergence`
+        // without a main equation, the nonlinear solves for the adjoint use `convergence`, and
+        // those of the second augmented equations (if any) use `s2_convergence`, with the same
+        // tolerance broadcast over their extra channels
         self.convergence.set_atol(atol.clone());
+        self.s2_convergence.set_atol(atol.clone());
         self.augmented_eqn_mut().unwrap().set_atol(atol);
     }
 }
@@ -174,6 +178,8 @@ pub struct Bdf<
     s2_predict: Eqn::V,
     /// step deltas of the state of the second augmented equations
     s2_deltas: Eqn::V,
+    /// step deltas of the output of the second augmented equations
+    sg2_deltas: Eqn::V,
     /// The U matrix of section 3.2 of [1], `(order+1) x (order+1)` on the host.
     /// Rebuilt only when the order changes.
     u: BdfMat<Eqn::T>,
@@ -235,6 +241,7 @@ where
             s2_op,
             s2_predict: self.s2_predict.clone(),
             s2_deltas: self.s2_deltas.clone(),
+            sg2_deltas: self.sg2_deltas.clone(),
             nonlinear_solver,
             ode_problem: problem,
             convergence,
@@ -423,7 +430,13 @@ where
         derivative_convergence.set_tolerance(options.derivative_solve_tolerance);
         derivative_convergence.set_max_iter(options.derivative_solve_max_iter);
         let s_convergence = derivative_convergence.clone();
-        let s2_convergence = derivative_convergence.clone();
+        // in an adjoint solve, the second augmented equations (μ) are adjoint equations as the
+        // first (λ), so they use the settings of the nonlinear solver, as λ does
+        let s2_convergence = if integrate_main_eqn {
+            derivative_convergence.clone()
+        } else {
+            convergence.clone()
+        };
 
         // The first update of a transposed solve in StepVjp::step_vjp often
         // has an initial transient, so mark this
@@ -482,6 +495,7 @@ where
             s2_op: None,
             s2_predict: Eqn::V::zeros(0, ctx.clone()),
             s2_deltas: Eqn::V::zeros(0, ctx.clone()),
+            sg2_deltas: Eqn::V::zeros(0, ctx.clone()),
             op,
             ode_problem: problem,
             nonlinear_solver,
@@ -566,6 +580,12 @@ where
                 ret.state.initialise_s2diff_to_first_order();
             }
             let aug2_ctx = aug2.aug_context().clone();
+            if let Some(out) = aug2.out() {
+                if !ret.state.sg2diff_initialised {
+                    ret.state.initialise_sg2diff_to_first_order();
+                }
+                ret.sg2_deltas = <Eqn::V as Vector>::zeros(out.nout(), aug2_ctx.clone());
+            }
             let mut bdf_callable = BdfCallable::new_no_jacobian(aug2, aug2_ctx.clone());
             bdf_callable.set_c(ret.state.h, ret.alpha[ret.state.order]);
             ret.s2_op = Some(bdf_callable);
@@ -724,6 +744,9 @@ where
             }
             if self.s2_op.is_some() {
                 Self::_update_diff_for_step_size(&ru, &mut self.state.s2diff, order);
+                if self.state.sg2diff.nrows() > 0 {
+                    Self::_update_diff_for_step_size(&ru, &mut self.state.sg2diff, order);
+                }
             }
         }
 
@@ -769,6 +792,22 @@ where
             self.alpha.as_slice(),
             state.order,
             &mut self.g_delta,
+        );
+    }
+
+    /// As [Self::calculate_sens_output_delta], for the output of the second augmented equations.
+    fn calculate_sens2_output_delta(&mut self) {
+        let state = &mut self.state;
+        let s2_op = self.s2_op.as_ref().unwrap();
+        let out = s2_op.eqn().out().unwrap();
+        out.call_inplace(&state.s2, self.t_predict, &mut state.dsg2);
+        s2_op.integrate_out(
+            &state.dsg2,
+            &state.sg2diff,
+            &self.gamma.as_slice()[1..],
+            self.alpha.as_slice(),
+            state.order,
+            &mut self.sg2_deltas,
         );
     }
 
@@ -820,8 +859,15 @@ where
                 Self::_update_diff(order, &self.sg_deltas, &mut state.sgdiff);
             }
         }
-        if self.s2_op.is_some() {
+        if let Some(s2_op) = self.s2_op.as_ref() {
             Self::_update_diff(order, &self.s2_deltas, &mut state.s2diff);
+            if s2_op.eqn().out().is_some() {
+                Self::_predict_using_diff(&mut state.sg2, &state.sg2diff, order);
+                state
+                    .sg2
+                    .axpy(Eqn::T::one(), &self.sg2_deltas, Eqn::T::one());
+                Self::_update_diff(order, &self.sg2_deltas, &mut state.sg2diff);
+            }
         }
     }
 
@@ -960,8 +1006,11 @@ where
                 self.state.initialise_sgdiff_to_first_order();
             }
         }
-        if self.s2_op.is_some() {
+        if let Some(s2_op) = self.s2_op.as_ref() {
             self.state.initialise_s2diff_to_first_order();
+            if s2_op.eqn().out().is_some() {
+                self.state.initialise_sg2diff_to_first_order();
+            }
         }
 
         self.u = Self::_compute_r(1, Eqn::T::one());
@@ -1258,9 +1307,13 @@ where
         let order = self.state.order;
         let s2_op = self.s2_op.as_mut().unwrap();
         {
-            let dy_new = self.op.as_ref().unwrap().tmp();
             let eqn = s2_op.eqn_mut();
-            eqn.update_rhs_out_state(&self.y_new, &dy_new, t_new);
+            // without the main equations (an adjoint solve) the second augmented equations get
+            // the forward state from elsewhere, as the first do
+            if let Some(op) = self.op.as_ref() {
+                let dy_new = op.tmp();
+                eqn.update_rhs_out_state(&self.y_new, &dy_new, t_new);
+            }
             eqn.update_aug_state(&self.state.s, None);
         }
         Self::_predict_aug(
@@ -1292,6 +1345,9 @@ where
             |s, state| s._jacobian_updates_at(c, state, None),
         )?;
         Self::_aug_deltas(&mut self.s2_deltas, &self.state.s2, &self.s2_predict);
+        if self.s2_op.as_ref().unwrap().eqn().out().is_some() {
+            self.calculate_sens2_output_delta();
+        }
         Ok(())
     }
 
