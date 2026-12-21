@@ -30,7 +30,7 @@ mod tests {
         y.assert_eq_eps(&ctx.vector_from_element::<FaerVec<f64>>(n, 0.5), 100.0);
     }
 
-    /// `gemv_cols` is a second macro with its own `Par` argument, and dense only.
+    /// Exercise the dense-only column sum under each parallelism setting.
     fn exercise_dense(ctx: FaerContext) {
         let n = 64;
         let a = FaerMat::<f64>::from_diagonal(&ctx.vector_from_element::<FaerVec<f64>>(n, 2.0));

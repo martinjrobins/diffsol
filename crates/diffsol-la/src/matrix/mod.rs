@@ -421,7 +421,7 @@ pub trait DenseMatrix:
     /// Use [`Matrix::gemv`] instead when `x` is a genuine operand of length `ncols` — a
     /// Jacobian- or mass-times-vector product.
     ///
-    /// Only the leading `end - start` columns take part; the rest of the matrix is not read.
+    /// Only columns `start..end` take part. The rest of the matrix is not read.
     /// `x.len()` must be at least `end - start`; only its leading `end - start` entries are
     /// read, as with a BLAS `gemv` given a longer vector and `incx = 1`. `beta == 0` means `y`
     /// is not read, so it may hold uninitialised values. An empty range contributes nothing,
@@ -510,6 +510,97 @@ pub trait DenseMatrix:
     ///
     /// The values are assumed to be stored in column-major order (first column, then second column, etc.).
     fn from_vec(nrows: IndexType, ncols: IndexType, data: Vec<Self::T>, ctx: Self::C) -> Self;
+}
+
+/// Validate the host operands, handling empty products before walking the batches.
+#[inline]
+fn prepare_gemv_cols<'a, M: DenseMatrix>(
+    matrix: &M,
+    cols: std::ops::Range<usize>,
+    x: &'a [M::T],
+    beta: M::T,
+    y: &mut M::V,
+) -> Option<&'a [M::T]> {
+    assert!(
+        cols.start <= cols.end,
+        "gemv_cols: column range start > end"
+    );
+    assert!(
+        cols.end <= matrix.ncols(),
+        "gemv_cols: column range out of bounds"
+    );
+    assert_eq!(matrix.nrows(), y.len(), "gemv_cols: row count mismatch");
+    let nc = cols.len();
+    assert!(
+        nc <= MAX_SMALL_COLS,
+        "gemv_cols: column range exceeds MAX_SMALL_COLS"
+    );
+    assert!(
+        x.len() >= nc,
+        "gemv_cols: x must hold at least end - start values"
+    );
+    y.context()
+        .assert_broadcastable_into(matrix.context().nbatch(), "gemv_cols");
+    if nc == 0 {
+        if beta.is_zero() {
+            y.fill(M::T::zero());
+        } else if !beta.is_one() {
+            *y *= Scale(beta);
+        }
+        return None;
+    }
+    if matrix.nrows() == 0 {
+        return None;
+    }
+    Some(&x[..nc])
+}
+
+/// Dispatch once per call, before visiting the destination lanes. Each backend
+/// supplies its column slices and the product in its native scaling order.
+#[inline]
+fn gemv_cols_lanes<'a, T: Scalar>(
+    lanes: impl Iterator<Item = (impl Fn(usize) -> &'a [T], &'a mut [T])>,
+    x: &[T],
+    beta: T,
+    product: impl Fn(T, T) -> T,
+) {
+    const { assert!(MAX_SMALL_COLS == 8, "update the gemv_cols width dispatch") };
+    match x.len() {
+        1 => sum_cols::<_, 1>(lanes, x, beta, product),
+        2 => sum_cols::<_, 2>(lanes, x, beta, product),
+        3 => sum_cols::<_, 3>(lanes, x, beta, product),
+        4 => sum_cols::<_, 4>(lanes, x, beta, product),
+        5 => sum_cols::<_, 5>(lanes, x, beta, product),
+        6 => sum_cols::<_, 6>(lanes, x, beta, product),
+        7 => sum_cols::<_, 7>(lanes, x, beta, product),
+        8 => sum_cols::<_, 8>(lanes, x, beta, product),
+        _ => unreachable!(),
+    }
+}
+
+/// Fix the width so the compiler can unroll the column sum and vectorise over rows.
+#[inline]
+fn sum_cols<'a, T: Scalar, const K: usize>(
+    lanes: impl Iterator<Item = (impl Fn(usize) -> &'a [T], &'a mut [T])>,
+    x: &[T],
+    beta: T,
+    product: impl Fn(T, T) -> T,
+) {
+    let x: [T; K] = x.try_into().unwrap();
+    for (col, y) in lanes {
+        // Check each column length once, outside the row loop.
+        let cols: [_; K] = std::array::from_fn(|j| &col(j)[..y.len()]);
+        for (i, yi) in y.iter_mut().enumerate() {
+            let mut acc = product(cols[0][i], x[0]);
+            if !beta.is_zero() {
+                acc += beta * *yi;
+            }
+            for j in 1..K {
+                acc = product(cols[j][i], x[j]) + acc;
+            }
+            *yi = acc;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -954,6 +1045,62 @@ pub(crate) mod tests {
         let mut ax = M::V::zeros(nrows, Default::default());
         a.gemv_cols(start, end, alpha, &x, f::<M>(0.0), &mut ax);
         assert_close::<M>(mat_dot(&update, &a, 0..ncols), y.dot(&ax));
+    }
+
+    #[test]
+    fn test_gemv_cols_cpu_accumulation_order() {
+        fn check<M: DenseMatrix<T = f64>>() {
+            // Scaling after addition overflows in row 0. Adding y last loses the
+            // second column in row 1, where the first term cancels y exactly.
+            let big = f64::MAX;
+            let a = M::from_vec(2, 2, vec![big, big, big, 4.0], Default::default());
+            let mut y = M::V::from_vec(vec![0.0, -big / 4.0], Default::default());
+            a.gemv_cols(0, 2, 0.25, &[1.0, 1.0], 1.0, &mut y);
+            assert_eq!(y.clone_as_vec(), vec![big / 2.0, 1.0]);
+        }
+        check::<crate::FaerMat<f64>>();
+        check::<crate::NalgebraMat<f64>>();
+    }
+
+    #[test]
+    fn test_gemv_cols_cpu_empty_dimensions() {
+        fn check<M: DenseMatrix<T = f64>>() {
+            let ctx = M::C::default().clone_with_nbatch(2).unwrap();
+            let a = M::zeros(0, 2, ctx.clone());
+            let mut y = M::V::zeros(0, ctx.clone());
+            a.gemv_cols(1, 2, 1.0, &[2.0], 0.0, &mut y);
+            assert!(y.clone_as_vec().is_empty());
+
+            let a = M::zeros(2, 0, ctx.clone());
+            let mut y = M::V::from_element(2, 3.0, ctx);
+            a.gemv_cols(0, 0, 1.0, &[], 2.0, &mut y);
+            assert_eq!(y.clone_as_vec(), vec![6.0; 4]);
+        }
+        check::<crate::FaerMat<f64>>();
+        check::<crate::NalgebraMat<f64>>();
+    }
+
+    #[test]
+    fn test_gemv_cols_cpu_scaling_order() {
+        // Faer scales the weights first. Scaling the matrix instead overflows
+        // both entries, even the one multiplied by a zero weight.
+        let big = f64::MAX;
+        let a = crate::FaerMat::from_vec(2, 2, vec![big, 0.0, 0.0, big], Default::default());
+        let mut y = crate::FaerVec::zeros(2, Default::default());
+        a.gemv_cols(0, 2, 2.0, &[0.25, 0.0], 0.0, &mut y);
+        assert_eq!(y.clone_as_vec(), vec![big / 2.0, 0.0]);
+
+        // The opposite extreme would underflow if the two small factors met first.
+        let small = f64::MIN_POSITIVE;
+        let a = crate::FaerMat::from_vec(2, 1, vec![small, -small], Default::default());
+        a.gemv_cols(0, 1, small, &[1.0 / small], 0.0, &mut y);
+        assert_eq!(y.clone_as_vec(), vec![small, -small]);
+
+        // Nalgebra scales the matrix first. Scaling the weight would overflow here.
+        let a = crate::NalgebraMat::from_vec(2, 1, vec![0.25, 0.0], Default::default());
+        let mut y = crate::NalgebraVec::zeros(2, Default::default());
+        a.gemv_cols(0, 1, 2.0, &[big], 0.0, &mut y);
+        assert_eq!(y.clone_as_vec(), vec![big / 2.0, 0.0]);
     }
 
     pub fn test_gemv_cols<M: DenseMatrix>() {
@@ -2818,20 +2965,23 @@ pub(crate) mod tests {
         M::V::from_vec(data, ctx)
     }
 
-    /// Batched `gemv_cols` against a host reference: short and tall lanes, every kind of `beta`,
-    /// an empty column range, and a matrix broadcast over twice as many lanes of `y`.
+    /// Check every width with an offset, short and tall lanes, and grouped broadcasts.
     pub fn test_batched_gemv_cols_reference<M: DenseMatrix>(ctx2: M::C) {
         assert_eq!(ctx2.nbatch(), 2);
-        let ncols = 6;
-        let w = [1.0, -1.0, 2.0, 0.5];
+        let w = [1.0, -1.0, 2.0, 0.5, -0.5, 3.0, -2.0, 4.0];
         for nrows in LANE_ROWS {
-            for (start, end) in [(0, 4), (2, 5), (3, 3)] {
+            let a = lane_matrix::<M>(nrows, MAX_SMALL_COLS + 1, ctx2.clone());
+            for width in 0..=MAX_SMALL_COLS {
+                let (start, end) = (1, 1 + width);
+                let mut x: Vec<_> = w[..width].iter().copied().map(f::<M>).collect();
+                x.push(f::<M>(f64::NAN)); // excess coefficients must be ignored
                 for (alpha, beta) in [(1.0, 0.0), (1.0, 1.0), (2.0, -0.5)] {
                     for y_ctx in [ctx2.clone(), ctx4::<M>(&ctx2)] {
                         let y_lanes = y_ctx.nbatch();
-                        let a = lane_matrix::<M>(nrows, ncols, ctx2.clone());
                         let mut y = lane_vector::<M>(nrows, 1.0, y_ctx);
-                        let x: Vec<M::T> = w[..end - start].iter().map(|v| f::<M>(*v)).collect();
+                        if beta == 0.0 {
+                            y.fill(f::<M>(f64::NAN));
+                        }
                         a.gemv_cols(start, end, f::<M>(alpha), &x, f::<M>(beta), &mut y);
 
                         let mut expect = Vec::new();
