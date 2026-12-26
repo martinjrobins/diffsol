@@ -41,7 +41,7 @@ You must also enable the `autodiff` feature of diffsol in your `Cargo.toml`, bec
 
 ```toml
 [dependencies]
-diffsol = { version = "0.20", features = ["autodiff"] }
+diffsol = { version = "0.21", features = ["autodiff"] }
 ```
 
 You can then enable autodiff for a single crate with `RUSTFLAGS`:
