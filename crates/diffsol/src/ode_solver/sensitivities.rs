@@ -302,8 +302,11 @@ where
 ///
 /// At a root, the columns up to the root time are written and the solver is moved back to the
 /// root time. With `reset`, the reset is then applied and the solve continues (or stops with
-/// [OdeSolverStopReason::TstopReached] if the root is at the last time); without `reset`, the
-/// solve stops with [OdeSolverStopReason::RootFound].
+/// [OdeSolverStopReason::TstopReached] if the root is at the last time); a column at the root
+/// time holds the state before the reset. Without `reset`, the solve stops with
+/// [OdeSolverStopReason::RootFound]. If the problem has no reset operator, the stop is the end of
+/// the solve: the columns before the root time are written, and the first column at or after it
+/// is the stop column, which the caller writes with the state at the root.
 ///
 /// Returns the stop reason and the first column that was not written.
 pub(crate) fn dense_loop<'a, Eqn, S>(
@@ -326,7 +329,12 @@ where
             OdeSolverStopReason::RootFound(t, _) => t,
             _ => s.state().t,
         };
-        while col < t_eval.len() && t_eval[col] <= t_current {
+        // at a stop (a root of a problem with no reset) a time at the root is the stop column,
+        // which the caller writes with the stop-time correction
+        let stop = matches!(stop_reason, OdeSolverStopReason::RootFound(_, _))
+            && s.problem().eqn.reset().is_none();
+        while col < t_eval.len() && (t_eval[col] < t_current || (!stop && t_eval[col] == t_current))
+        {
             write(s, t_eval[col], col)?;
             col += 1;
         }

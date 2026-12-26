@@ -636,15 +636,7 @@ where
             0,
         )?;
 
-        // if we stopped on a root before exhausting t_eval, we need to write_out the solution at the root time to the last column of ret
-        if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
-            if col < t_eval.len() {
-                write_state_out(self.problem(), &self.state(), &mut ret, col, &mut tmp_nout);
-                if col + 1 < ret.ncols() {
-                    ret.resize_cols(col + 1);
-                }
-            }
-        }
+        write_stop_column(self, stop_reason, col, &mut ret, &mut tmp_nout);
         Ok((ret, stop_reason))
     }
 
@@ -721,8 +713,15 @@ where
     /// - `solution_matrix` is a dense matrix with one column per evaluation time and one row per state variable
     /// - `stop_reason` is the reason the solve terminated
     ///
+    /// If the solve stops at a root (a problem with a root function and no reset operator), the
+    /// solution matrix holds the columns before the root time and then one stop column, as with
+    /// [Self::solve_dense]: the stop column has the solution at the root time, and the matrix is
+    /// truncated after it. The stop column is the first time of `t_eval` at or after the root time
+    /// (see [crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass]).
+    ///
     /// # Post-condition
-    /// After the solver finishes, the internal state of the solver is at time `t_eval[t_eval.len()-1]`.
+    /// After the solver finishes, the internal state of the solver is at time `t_eval[t_eval.len()-1]`,
+    /// or at the root time if the solve stopped at a root.
     ///
     /// # See also
     /// - [Self::solve_dense] for a similar method without checkpointing
@@ -748,7 +747,7 @@ where
         let (mut ret, mut tmp_nout, mut tmp_nstates) = dense_allocate_return(self, t_eval)?;
         let max_steps_between_checkpoints =
             max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS);
-        let (stop_reason, _, checkpointers) = solve_dense(
+        let (stop_reason, col, checkpointers) = solve_dense(
             &mut ret,
             t_eval,
             &mut tmp_nout,
@@ -760,8 +759,32 @@ where
             CheckpointMode::States,
             max_steps_between_checkpoints,
         )?;
+        write_stop_column(self, stop_reason, col, &mut ret, &mut tmp_nout);
 
         Ok((checkpointers.unwrap(), ret, stop_reason))
+    }
+}
+
+/// If the dense solve stopped at a root before all of `t_eval` was written, write the solution at
+/// the root time into the stop column `col`, and remove the columns after it.
+fn write_stop_column<'a, Eqn, S>(
+    s: &S,
+    stop_reason: OdeSolverStopReason<Eqn::T>,
+    col: usize,
+    ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
+    tmp_nout: &mut Eqn::V,
+) where
+    Eqn: OdeEquations + 'a,
+    Eqn::V: DefaultDenseMatrix,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
+        if col < ret.ncols() {
+            write_state_out(s.problem(), &s.state(), ret, col, tmp_nout);
+            if col + 1 < ret.ncols() {
+                ret.resize_cols(col + 1);
+            }
+        }
     }
 }
 
@@ -935,7 +958,12 @@ where
                 break;
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
-                while col < t_eval.len() && t_eval[col] <= t_root {
+                // at a stop (a root of a problem with no reset) a time at the root is the stop
+                // column, which the caller writes
+                let stop = s.problem().eqn.reset().is_none();
+                while col < t_eval.len()
+                    && (t_eval[col] < t_root || (!stop && t_eval[col] == t_root))
+                {
                     dense_write_out(s, ret, t_eval[col], col, tmp_nout, tmp_nstates)?;
                     col += 1;
                 }

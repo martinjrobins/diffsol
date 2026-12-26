@@ -132,8 +132,6 @@ where
                 segment_t0,
                 segment_t1,
                 segment_index > 0,
-                // the second-order pass refuses a path that ends at a stop, so the end is exact
-                Eqn::T::zero(),
                 t_eval,
                 |solver, i| match jumps.as_mut() {
                     Some(jumps) => {

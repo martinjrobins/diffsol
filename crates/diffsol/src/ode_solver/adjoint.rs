@@ -8,7 +8,7 @@ use crate::{
 };
 
 use diffsol_la::{LinearSolver as LaLinearSolver, MatrixLinearOp};
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Zero};
 use std::ops::{AddAssign, SubAssign};
 
 pub trait AdjointOdeSolverMethod<'a, Eqn, Solver>:
@@ -91,14 +91,32 @@ where
     /// reset, [crate::SegmentEnd::Stop]), the stop time `τ` changes with the parameters. This pass
     /// then adds that change to the gradient before the backward solve (see
     /// [crate::StateRefMut::state_mut_adjoint_terminal_root]): for the integral of the output if
-    /// `dgdu_eval` is empty, or for the data at `τ` if the last time of `t_eval` is `τ`. Data with
-    /// no time at `τ` does not change with `τ`. This correction does not support a mass matrix.
+    /// `dgdu_eval` is empty, or else for the data of the stop column. This correction does not
+    /// support a mass matrix.
     ///
-    /// A time of `t_eval` is at the stop time `τ` if it is within the rounding tolerance
-    /// [crate::Checkpointing::roundoff] of the last segment at `τ`. Give the stop time that the forward solve
-    /// returns (for example the time of [crate::OdeSolverStopReason::RootFound]): a time with a
-    /// larger error is not at the stop time, and the stop-time correction is then not applied.
-    /// Data at times after the stop time is not used.
+    /// The stop column is the column that the forward dense solve writes with the state at `τ`
+    /// ([crate::OdeSolverMethod::solve_dense_with_checkpointing]): the first time of `t_eval` at
+    /// or after `τ`. You do not need data at `τ`. The stop column holds your data at the first
+    /// measured time after the stop, and the forward solution holds `u(τ)` there, because the
+    /// output does not change after the stop. Match the data to the columns by index, not by
+    /// time. The pass applies the data of the stop column at `τ`, and does not use the times
+    /// after it. Give `t_eval` as far as the stop column (or the times of
+    /// [crate::Solution::ts], which end at `τ`), and calculate `dgdu_eval` from the forward
+    /// solution. If no time is at or after `τ`, the last time is the stop column if it is `τ`
+    /// within the rounding tolerance of the last segment ([crate::Checkpointing::roundoff]);
+    /// otherwise all the data is before the stop and does not change with `τ`.
+    ///
+    /// For data after the stop, you can choose the loss. For example, with the sum of squares
+    /// `g_k = (u_k - d_k)²` and the stop column `c`:
+    /// - Hold the output: compare each data point at or after `t_c` with `u(τ)`, and add their
+    ///   gradients in the stop column, `dgdu_c = Σ_{k ≥ c} 2 (u(τ) - d_k)`. The loss uses all the
+    ///   data, and it is continuous when `τ` passes a data time. This is the usual choice in an
+    ///   optimisation.
+    /// - Use only the first data point after the stop: `dgdu_c = 2 (u(τ) - d_c)`.
+    /// - Do not use the data after the stop: `dgdu_c = 0`. Then the loss has fewer terms when the
+    ///   solve stops earlier, and an optimisation can make the loss smaller only by an earlier
+    ///   stop. If you use this choice, normalise the loss by the number of terms, or add a
+    ///   penalty.
     ///
     #[allow(clippy::type_complexity)]
     fn solve_adjoint_backwards_pass(
@@ -163,10 +181,23 @@ where
             }
             _ => None,
         };
-        if let Some((root_idx, tol)) = stop {
-            apply_stop_time_correction(&mut self, root_idx, tol, t_eval, dgdu_eval)?;
+        let stop_col = stop.and_then(|(_, tol)| stop_column(t_eval, last_checkpoint_t, tol));
+        if let Some((root_idx, _)) = stop {
+            apply_stop_time_correction(&mut self, root_idx, stop_col, dgdu_eval)?;
         }
-        let stop_tol = stop.map_or(Eqn::T::zero(), |(_, tol)| tol);
+        // the data of the stop column is at the stop time, and the times after it are not used
+        let t_eval_to_stop: Vec<Eqn::T>;
+        let t_eval = match stop_col {
+            Some(col) => {
+                t_eval_to_stop = t_eval[..col]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(last_checkpoint_t))
+                    .collect();
+                t_eval_to_stop.as_slice()
+            }
+            None => t_eval,
+        };
 
         for segment_index in (0..checkpointing_len).rev() {
             let (segment_first_t, segment_end_t) = self
@@ -179,11 +210,6 @@ where
                 segment_first_t,
                 segment_end_t,
                 segment_index > 0,
-                if segment_index + 1 == checkpointing_len {
-                    stop_tol
-                } else {
-                    Eqn::T::zero()
-                },
                 t_eval,
                 |solver, i| match integrate_delta_g.as_mut() {
                     Some(integrate_delta_g) => {
@@ -252,12 +278,11 @@ where
 /// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state (see
 /// [crate::StateRefMut::state_mut_adjoint_terminal_root]), then make `ds` and `dsg` consistent.
 /// With an empty `dgdu_eval` the loss is the integral of the output. Otherwise the loss changes
-/// with the stop time only if the last time of `t_eval` is the stop time, within `stop_tol`.
+/// with the stop time only if there is a stop column (see [stop_column]).
 fn apply_stop_time_correction<'a, Eqn, Solver, S>(
     solver: &mut S,
     root_idx: usize,
-    stop_tol: Eqn::T,
-    t_eval: &[Eqn::T],
+    stop_col: Option<usize>,
     dgdu_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
 ) -> Result<(), DiffsolError>
 where
@@ -269,17 +294,13 @@ where
     let aug_eqn = solver.augmented_eqn().unwrap();
     let fwd_state = aug_eqn.checkpointing_last_state(aug_eqn.checkpointing_len() - 1);
     let fwd_state = fwd_state.as_ref();
-    // the data term at the stop time (the last column of each dgdu matrix), or the integral of
-    // the output if there is no data
+    // the data term of the stop column, or the integral of the output if there is no data
     let dgdu_at_root = if dgdu_eval.is_empty() {
         None
-    } else if t_eval
-        .last()
-        .is_some_and(|&t| (t - fwd_state.t).abs() <= stop_tol)
-    {
-        Some(dgdu_eval.iter().map(|dgdu| dgdu.column(dgdu.ncols() - 1)))
+    } else if let Some(col) = stop_col {
+        Some(dgdu_eval.iter().map(move |dgdu| dgdu.column(col)))
     } else {
-        // no data at the stop time: the loss does not change with it
+        // all the data is before the stop time: the loss does not change with it
         return Ok(());
     };
     let integrate_out = solver.problem().integrate_out;
@@ -297,6 +318,22 @@ where
     // the adjoint rhs at the new s
     state.set_consistent_augmented_without_mass(adj_eqn);
     Ok(())
+}
+
+/// The stop column of `t_eval` for a forward solve that stopped at `t_stop`: the first time at or
+/// after `t_stop` (the column that the forward dense solve writes with the state at the stop), or
+/// the last time if it is before `t_stop` by no more than the rounding tolerance `tol`. `None` if
+/// all the times are before the stop.
+fn stop_column<T: Scalar>(t_eval: &[T], t_stop: T, tol: T) -> Option<usize> {
+    let col = t_eval.partition_point(|&t| t < t_stop);
+    if col < t_eval.len() {
+        Some(col)
+    } else {
+        t_eval
+            .last()
+            .filter(|&&t| t_stop - t <= tol)
+            .map(|_| col - 1)
+    }
 }
 
 /// The largest magnitude of each lane's cost gradients in `dgdus` (one matrix per channel), as a
@@ -424,11 +461,6 @@ where
 /// in that interval (except `solve_t0` if `exclude_t0`) to call `jump(solver, i)` with the index
 /// `i` of the time.
 ///
-/// A time within `end_tol` of `solve_t1` is at `solve_t1`: its jump is applied there, before
-/// the solve. For a segment that ends at a stop, `end_tol` is the rounding tolerance of the stop
-/// time ([crate::Checkpointing::roundoff]), so that a data time at the stop is used also if it is
-/// a little after the end of the segment. Give zero for an exact end.
-///
 /// A segment that starts at a reset uses `exclude_t0`: the dense forward solve writes the output
 /// at a reset time before it applies the reset, so the data at that time is applied in the
 /// earlier segment, after the adjoint reset.
@@ -437,7 +469,6 @@ pub(crate) fn solve_adjoint_backwards_segment<'a, Eqn, Solver, AdjointSolver>(
     solve_t0: Eqn::T,
     solve_t1: Eqn::T,
     exclude_t0: bool,
-    end_tol: Eqn::T,
     t_eval: &[Eqn::T],
     mut jump: impl FnMut(&mut AdjointSolver, usize) -> Result<(), DiffsolError>,
 ) -> Result<(), DiffsolError>
@@ -450,16 +481,13 @@ where
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, t)| **t <= solve_t1 + end_tol && **t >= solve_t0)
+        .filter(|(_, t)| **t <= solve_t1 && **t >= solve_t0)
         .filter(|(_, t)| !(exclude_t0 && **t == solve_t0))
     {
-        // a time at the end of the segment (within end_tol) is where the solver starts
-        if (*t - solve_t1).abs() > end_tol {
-            match solver.set_stop_time(*t) {
-                Ok(_) => while solver.step()? != OdeSolverStopReason::TstopReached {},
-                Err(DiffsolError::OdeSolverError(OdeSolverError::StopTimeAtCurrentTime)) => {}
-                e => e?,
-            }
+        match solver.set_stop_time(*t) {
+            Ok(_) => while solver.step()? != OdeSolverStopReason::TstopReached {},
+            Err(DiffsolError::OdeSolverError(OdeSolverError::StopTimeAtCurrentTime)) => {}
+            e => e?,
         }
         jump(solver, i)?;
     }
@@ -1044,10 +1072,10 @@ mod terminal_root_tests {
     /// The adjoint gradient of the loss `L` (with data) or of the integral (with no data).
     macro_rules! adjoint_grad {
         ($fwd:ident, $adj:ident, $with_data:expr) => {
-            adjoint_grad!($fwd, $adj, $with_data, |tau: f64| tau, &W)
+            adjoint_grad!($fwd, $adj, $with_data, |_| T_EVAL.to_vec(), &W)
         };
-        // the data has the weights `$w` and its last time is `$t_last(τ)`
-        ($fwd:ident, $adj:ident, $with_data:expr, $t_last:expr, $w:expr) => {{
+        // the data has the times `$t_eval(τ)` and the weights `$w`
+        ($fwd:ident, $adj:ident, $with_data:expr, $t_eval:expr, $w:expr) => {{
             let with_data: bool = $with_data;
             let mut problem = problem(&P);
             problem.integrate_out = !with_data;
@@ -1060,7 +1088,7 @@ mod terminal_root_tests {
             assert_eq!(segment.end(), SegmentEnd::Stop(root_idx));
             let tau = segment.last_checkpoint().as_ref().t;
             let dgdu = dgdu($w);
-            let t_eval = [T_EVAL[0], T_EVAL[1], ($t_last)(tau)];
+            let t_eval: Vec<f64> = ($t_eval)(tau);
             let nout = with_data.then_some(1);
             let adjoint = problem.$adj::<Ls, _>(path, Some(solver), nout).unwrap();
             // the pass adds the change of the stop time
@@ -1072,6 +1100,16 @@ mod terminal_root_tests {
                 adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap()
             };
             state.as_ref().sg.clone_as_vec()
+        }};
+    }
+
+    /// The stop time of the forward solve.
+    macro_rules! adjoint_tau {
+        ($fwd:ident) => {{
+            let problem = problem(&P);
+            let mut solver = problem.$fwd::<Ls>().unwrap();
+            let (path, _, _, _) = solver.solve_with_checkpointing(2.0, None).unwrap();
+            path.last().unwrap().last_checkpoint().as_ref().t
         }};
     }
 
@@ -1143,34 +1181,88 @@ mod terminal_root_tests {
                 }
 
                 #[test]
-                fn stop_time_within_rounding() {
-                    // a stop time with a rounding error gives the same gradient
-                    let exact = adjoint_grad!($fwd, $adj, true);
-                    for k in [-8.0, 8.0] {
-                        let grad = adjoint_grad!(
+                fn stop_column_by_position() {
+                    // the last time of T_EVAL is after the stop: it is the stop column, the
+                    // same as with the stop time itself, also with a rounding error
+                    let grad = adjoint_grad!($fwd, $adj, true);
+                    for t_last in [
+                        |tau: f64| tau,
+                        |tau: f64| tau * (1.0 - 8.0 * f64::EPSILON),
+                        |tau: f64| tau * (1.0 + 8.0 * f64::EPSILON),
+                    ] {
+                        let expected = adjoint_grad!(
                             $fwd,
                             $adj,
                             true,
-                            |tau: f64| tau * (1.0 + k * f64::EPSILON),
+                            |tau| vec![T_EVAL[0], T_EVAL[1], t_last(tau)],
                             &W
                         );
-                        assert_close("stop time with rounding", &grad, &exact, 1e-10);
+                        assert_close("stop column", &grad, &expected, 1e-12);
                     }
                 }
 
                 #[test]
-                fn data_after_stop_is_not_used() {
-                    // data after the stop gives no error, and neither its jump nor the
-                    // stop-time correction. The weights are not the same, so the adjoint atol
-                    // (scaled by the largest weight) is not the same: compare to the solver
-                    // tolerance
-                    let grad = adjoint_grad!($fwd, $adj, true, |_| T_EVAL[2], &W);
-                    let w_no_last = [W[0], W[1], 0.0];
-                    let expected = adjoint_grad!($fwd, $adj, true, |tau: f64| tau, &w_no_last);
-                    assert_close("data after the stop", &grad, &expected, 1e-7);
-                    // a time after the stop by more than the rounding tolerance is not used too
-                    let grad = adjoint_grad!($fwd, $adj, true, |tau: f64| tau * (1.0 + 1e-8), &W);
-                    assert_close("data just after the stop", &grad, &expected, 1e-7);
+                fn data_after_stop_column_is_not_used() {
+                    // the times after the stop column are not used. The weights are not the
+                    // same, so the adjoint atol (scaled by the largest weight) is not the same:
+                    // compare to the solver tolerance
+                    let grad = adjoint_grad!($fwd, $adj, true);
+                    let w = [W[0], W[1], W[2], 5.0];
+                    let expected = adjoint_grad!(
+                        $fwd,
+                        $adj,
+                        true,
+                        |_| vec![T_EVAL[0], T_EVAL[1], T_EVAL[2], 3.0],
+                        &w
+                    );
+                    assert_close("data after the stop column", &grad, &expected, 1e-7);
+                }
+
+                #[test]
+                fn data_before_stop_has_no_correction() {
+                    // all the data is before the stop: there is no stop column, and the
+                    // gradient is that of the data at fixed times; a wrong stop-time correction
+                    // would be much larger than the solver tolerance
+                    let w = [W[0], W[1]];
+                    let grad = adjoint_grad!($fwd, $adj, true, |_| vec![T_EVAL[0], T_EVAL[1]], &w);
+                    let sens = forward_sens!($sens, None);
+                    let expected: Vec<f64> = sens
+                        .iter()
+                        .map(|s| s.iter().zip(&w).map(|(s, w)| s * w).sum())
+                        .collect();
+                    assert_close("data before the stop", &grad, &expected, 1e-5);
+                }
+
+                #[test]
+                fn dense_with_checkpointing_writes_stop_column() {
+                    let problem = problem(&P);
+                    let mut solver = problem.$fwd::<Ls>().unwrap();
+                    let (ys, _) = solver.solve_dense(&T_EVAL).unwrap();
+                    let mut solver = problem.$fwd::<Ls>().unwrap();
+                    let (_, ys_cp, _) = solver
+                        .solve_dense_with_checkpointing(&T_EVAL, None)
+                        .unwrap();
+                    assert_eq!(ys_cp.ncols(), T_EVAL.len());
+                    assert_eq!(ys_cp.ncols(), ys.ncols());
+                    for col in 0..ys.ncols() {
+                        for row in 0..ys.nrows() {
+                            assert_eq!(ys_cp.get_index(row, col), ys.get_index(row, col));
+                        }
+                    }
+                }
+
+                #[test]
+                fn forward_time_at_stop_is_stop_column() {
+                    // a time at the stop time is the stop column of the forward solve
+                    let tau = adjoint_tau!($fwd);
+                    let problem = problem(&P);
+                    let mut solver = problem.$sens::<Ls>().unwrap();
+                    let t_eval = [T_EVAL[0], T_EVAL[1], tau, T_EVAL[2]];
+                    let (ys, sens, _) = solver.solve_dense_sensitivities(&t_eval).unwrap();
+                    assert_eq!(ys.ncols(), 3);
+                    let at_tau: Vec<f64> = sens.iter().map(|s| s.get_index(0, 2)).collect();
+                    let expected = at_stop(&forward_sens!($sens, None));
+                    assert_close("forward time at the stop", &at_tau, &expected, 1e-6);
                 }
 
                 #[test]

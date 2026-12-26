@@ -76,6 +76,48 @@ The adjoint equations and the parameter gradient have their own tolerances. See 
 
 If the forward pass stops at roots and applies resets, the checkpoints are split at each reset. The backwards pass applies the related correction to the adjoint state at each reset automatically.
 
+### Fitting a model that stops at a root
+
+If the problem has a root function and no reset operator, the forward pass stops at the first root, at the time \\(\\tau\\). This time changes with the parameters, and the backwards pass adds this change to the gradient automatically.
+
+In this example, the logistic model \\(dx/dt = r x (1 - x/k)\\) stops at an unknown time \\(t_s\\). The parameters are \\(p = [r, k, t_s]\\). The root function is \\(t - t_s\\), with no reset, so the solve stops at \\(t = t_s\\). Because the root function does not depend on the state, its Jacobian is zero, and only the derivative with respect to \\(t_s\\) is not zero:
+
+```rust,ignore
+{{#include ../../../examples/intro-logistic-closures/src/problem_adjoint_sens_stop.rs}}
+```
+
+The measured data comes from the same model with \\(r = 1.2\\), \\(k = 10\\) and \\(t_s = 3.5\\). After the stop, the data stays at the final value of the system:
+
+```rust,ignore
+{{#include ../../../examples/intro-logistic-closures/src/solve_adjoint_sens_stop.rs:data}}
+```
+
+The forward pass with `solve_dense_with_checkpointing` gives the solution at the data times before \\(\\tau\\), then one more column, the **stop column**. The stop column is the first data time at or after \\(\\tau\\), and it holds the solution at \\(\\tau\\), because the output does not change after the stop. The solution matrix has no columns after the stop column. Here the initial parameters give \\(\\tau = t_s = 4.5\\), so the stop column is the data time \\(t = 5\\), which is the last column:
+
+```rust,ignore
+{{#include ../../../examples/intro-logistic-closures/src/solve_adjoint_sens_stop.rs:forward}}
+```
+
+You do not need data at \\(\\tau\\). Match your data to the columns by index: column \\(c\\) of the solution is compared with your data \\(d_c\\), measured at \\(t_c\\). For the data after the stop, you choose the cost function. With the sum of squares, there are three possible choices for the stop column \\(c\\):
+
+- **Hold the output** (recommended). Each data point at or after \\(t_c\\) is compared with \\(u(\\tau)\\), and the gradients of these terms are added in the stop column: \\(dg_c/du = \\sum_{k \\ge c} 2(u(\\tau) - d_k)\\). The cost function uses all the data, and it is continuous when \\(\\tau\\) passes a data time.
+- **Use only the first data point after the stop**: \\(dg_c/du = 2(u(\\tau) - d_c)\\).
+- **Do not use the data after the stop**: \\(dg_c/du = 0\\). Then the cost function has fewer terms when the solve stops earlier, so an optimiser can make it smaller only by an earlier stop. If you use this choice, divide the cost function by the number of terms, or add a penalty.
+
+This example holds the output:
+
+```rust,ignore
+{{#include ../../../examples/intro-logistic-closures/src/solve_adjoint_sens_stop.rs:dgdu}}
+```
+
+Give the backwards pass the data times as far as the stop column, and the gradients from the forward solution. The pass applies the data of the stop column at \\(\\tau\\), and adds the change of \\(\\tau\\) with the parameters. It does not use the times after the stop column:
+
+```rust,ignore
+{{#include ../../../examples/intro-logistic-closures/src/solve_adjoint_sens_stop.rs:backward}}
+```
+
+If you use the staged solve `solve_soln_with_checkpointing` with a [`Solution`](https://docs.rs/diffsol/latest/diffsol/ode_solver/solution/struct.Solution.html), the times `ts` of the solution end at \\(\\tau\\), and you can give them to the backwards pass. A cost function that is the integral of the output (no data) also changes with \\(\\tau\\), and the backwards pass corrects it in the same way. The stop-time correction does not support a mass matrix.
+
 ## The discrete adjoint
 
 The [`StepVjp`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad/trait.StepVjp.html) trait gives the discrete adjoint. The BDF, SDIRK and explicit Runge-Kutta solvers implement it.
