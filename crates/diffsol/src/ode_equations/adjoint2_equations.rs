@@ -38,6 +38,8 @@ pub(crate) struct Adjoint2Lanes<V: Vector> {
     lanes_lambda: V::Index,
     /// for each lane of `μ`, the lane of its `s_k` (and its direction `v_k`)
     lanes_dir: V::Index,
+    /// the sensitivity directions, one lane per (batch, direction `k`)
+    seed: V,
     /// the direction `v_k` of each lane of `μ`
     v: V,
     /// the unit vector `e_i` (of the outputs) of each lane of `μ`, if the problem integrates its
@@ -89,6 +91,7 @@ impl<V: Vector> Adjoint2Lanes<V> {
             ndirections,
             lanes_lambda,
             lanes_dir,
+            seed,
             v,
             e,
             ctx: mu_ctx,
@@ -108,6 +111,11 @@ impl<V: Vector> Adjoint2Lanes<V> {
     /// The context of a vector with one lane per (batch, output, direction).
     pub(crate) fn context(&self) -> &V::C {
         &self.ctx
+    }
+
+    /// The sensitivity directions, one lane per (batch, direction `k`).
+    pub(crate) fn sens_directions(&self) -> &V {
+        &self.seed
     }
 
     /// The direction `v_k` of each lane.

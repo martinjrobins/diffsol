@@ -15,7 +15,10 @@ use crate::{
         cost_gradient_scale, scale_atol, scatter_channels, solve_adjoint_backwards_segment,
         validate_adjoint_backwards_inputs, IntegrateDeltaG,
     },
-    ode_solver::state::{adjoint_reset_root_basis, reset_correction, root_flow_denominator},
+    ode_solver::state::{
+        adjoint_reset_root_basis, dot, flow_time_derivative, reset_correction,
+        root_flow_denominator,
+    },
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
     AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, ExplicitRk, LinearSolver, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
@@ -178,11 +181,8 @@ where
         let problem_t0 = self.problem().t0;
         let path_starts_at_problem_t0 = problem_t0 == first_checkpoint_t;
         if path_starts_at_problem_t0 {
-            let state = self.state();
-            let (lambda, mu, mut sg2) = (state.s.clone(), state.s2.clone(), state.sg2.clone());
-            self.adjoint2_eqn()
-                .correct_sg2_for_init(problem_t0, &lambda, &mu, &mut sg2);
-            self.state_mut().sg2.copy_from(&sg2);
+            let (state, _, adjoint2_eqn) = self.state_and_adjoint_eqns_mut();
+            adjoint2_eqn.correct_sg2_for_init(problem_t0, state.s, state.s2, state.sg2);
         }
         let (mut state, aug_eqn) = self.into_state_and_eqn();
         let aug_eqn = aug_eqn.unwrap();
@@ -245,10 +245,7 @@ where
         ));
     }
     if checkpointing_len > 1 && eqn.mass().is_some() {
-        return Err(ode_solver_error!(
-            Other,
-            "The second-order adjoint does not support resets with a mass matrix"
-        ));
+        return Err(ode_solver_error!(MassMatrixNotSupported));
     }
     if eqn.mass().is_some() {
         let mass = solver.mass().unwrap();
@@ -278,8 +275,6 @@ where
 /// not change.
 struct IntegrateDeltaG2<M: Matrix, LS: LinearSolver<M>> {
     first: IntegrateDeltaG<M, LS>,
-    /// the sensitivity directions, one lane per (batch, direction)
-    v_dir: M::V,
     /// the forward sensitivities, one lane per (batch, direction)
     s_dir: M::V,
     /// `dg`, and a temporary, one lane per (batch, direction)
@@ -321,16 +316,14 @@ where
         let eqn = &problem.eqn;
         let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
         let nout = eqn.nout();
-        let v_dir = sens_directions(problem)?;
-        let dir_ctx = v_dir.context().clone();
         let lanes = solver.adjoint2_eqn().lanes();
+        let dir_ctx = lanes.sens_directions().context().clone();
         let mu = |n| lanes.zeros(n);
         Ok(Self {
             first,
             s_dir: M::V::zeros(nstates, dir_ctx.clone()),
             dg_dir: M::V::zeros(nout, dir_ctx.clone()),
             tmp_dir: M::V::zeros(nout, dir_ctx),
-            v_dir,
             chan: M::V::zeros(nout, aug_ctx),
             s_mu: mu(nstates),
             dg_mu: mu(nout),
@@ -379,7 +372,7 @@ where
             match out.as_ref() {
                 Some(out) => {
                     out.jac_mul_inplace(x, t, &self.s_dir, &mut self.dg_dir);
-                    out.sens_mul_inplace(x, t, &self.v_dir, &mut self.tmp_dir);
+                    out.sens_mul_inplace(x, t, lanes.sens_directions(), &mut self.tmp_dir);
                     self.dg_dir.add_assign(&self.tmp_dir);
                 }
                 None => self.dg_dir.copy_from(&self.s_dir),
@@ -498,9 +491,6 @@ where
     let root = eqn
         .root()
         .ok_or_else(|| ode_solver_error!(Other, "No root operator configured for this problem"))?;
-    if eqn.mass().is_some() {
-        return Err(ode_solver_error!(MassMatrixNotSupported));
-    }
     let rhs = eqn.rhs();
     let (nstates, nparams, nroots) = (rhs.nstates(), rhs.nparams(), root.nout());
     let one = Eqn::T::one();
@@ -539,8 +529,8 @@ where
         sdot
     };
     let ydd = |y: &Eqn::V, f: &Eqn::V| {
-        let mut ydd = rhs.jac_mul(y, t, f);
-        ydd += &rhs.time_partial(y, t);
+        let mut ydd = Eqn::V::zeros(nstates, f.context().clone());
+        flow_time_derivative(eqn, y, t, f, &mut ydd);
         ydd
     };
     let (sdot_m, sdot_p) = (sdot(y_m, s_m), sdot(y_p, s_p));
@@ -690,11 +680,6 @@ where
         });
     }
     // D_k α, in the entry `root_idx` of a root basis vector
-    let dot = |a: &[Eqn::T], b: &[Eqn::T]| {
-        a.iter()
-            .zip(b)
-            .fold(Eqn::T::zero(), |acc, (a, b)| acc + *a * *b)
-    };
     let mut dalpha = lanes.zeros(nroots);
     dalpha.for_each_batch(
         [&w, &c, &lambda_p, &dc, &dl, &alpha, &dd, &d],

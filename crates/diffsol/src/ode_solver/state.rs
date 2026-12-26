@@ -238,12 +238,6 @@ where
     let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
     let nroots = eqn.root().map_or(0, |root| root.nout());
     let mut root_basis = Eqn::V::zeros(nroots, aug_ctx);
-    let dot = |lambda: &[Eqn::T], c: &[Eqn::T]| {
-        lambda
-            .iter()
-            .zip(c.iter())
-            .fold(Eqn::T::zero(), |acc, (l, c)| acc + *l * *c)
-    };
     if integrate_out {
         let (l_minus, l_plus) = match eqn.out() {
             Some(out_op) => (out_op.call(y_minus, t), out_op.call(y_plus, t)),
@@ -432,10 +426,20 @@ pub(crate) fn consistent_derivative_matrix<M: Matrix>(
     M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices)
 }
 
+/// The dot product of two lanes.
+pub(crate) fn dot<T: Scalar>(a: &[T], b: &[T]) -> T {
+    a.iter().zip(b).fold(T::zero(), |acc, (a, b)| acc + *a * *b)
+}
+
 /// Set `ydd = f_y dy + f_t - Ṁ dy`, the time derivative of the flow `f(y, t) - M(t) dy` along
 /// `(dy, 1)` at constant `dy` (with no mass matrix, `Ṁ dy` is not there).
-fn flow_time_derivative<Eqn>(eqn: &Eqn, y: &Eqn::V, t: Eqn::T, dy: &Eqn::V, ydd: &mut Eqn::V)
-where
+pub(crate) fn flow_time_derivative<Eqn>(
+    eqn: &Eqn,
+    y: &Eqn::V,
+    t: Eqn::T,
+    dy: &Eqn::V,
+    ydd: &mut Eqn::V,
+) where
     Eqn: OdeEquationsImplicitHessian,
 {
     let rhs = eqn.rhs();
@@ -885,12 +889,20 @@ impl<V: Vector> StateRefMut<'_, V> {
         let one = V::T::one();
         let rhs = eqn.rhs();
         let jac = rhs.jacobian(self.y, t);
+        // both solves below use the same matrix A, so factorise it once
+        let mut ls = LS::default();
+        ls.set_matrix(&consistent_derivative_matrix(
+            &mass,
+            &jac,
+            &algebraic_indices,
+        ))?;
 
         // the consistent ẏ: A ẏ = (f_u; -g_t)
         let mut dy = rhs.call(self.y, t);
         let mut neg_g_t = rhs.time_partial(self.y, t);
         neg_g_t *= scale(-one);
-        solve_consistent_derivative::<LS, _>(&mass, &jac, &algebraic_indices, &neg_g_t, &mut dy)?;
+        dy.copy_from_indices(&neg_g_t, &algebraic_indices);
+        ls.solve_in_place(&mut dy)?;
 
         flow_time_derivative(eqn, self.y, t, &dy, ydd);
         // -(f_yy[ẏ, ẏ] + 2 f_yt ẏ + f_tt): the second derivative with time along (ẏ, 0, 1)
@@ -906,7 +918,8 @@ impl<V: Vector> StateRefMut<'_, V> {
             &mut neg_alg,
         );
         neg_alg *= scale(-one);
-        solve_consistent_derivative::<LS, _>(&mass, &jac, &algebraic_indices, &neg_alg, ydd)?;
+        ydd.copy_from_indices(&neg_alg, &algebraic_indices);
+        ls.solve_in_place(ydd)?;
         Ok(())
     }
 
@@ -2203,33 +2216,29 @@ mod test {
         LS: LinearSolver<M>,
     >() {
         let (problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
-        {
-            let (dz, ds_z) = (-0.1, -1.0);
+        let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
+        s.as_ref().y.assert_eq_st(
+            &M::V::from_vec(vec![1.0, 1.0, 1.0], s.as_ref().y.context().clone()),
+            1e-6,
+        );
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.1, -0.1, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
 
-            let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-            s.as_ref().y.assert_eq_st(
-                &M::V::from_vec(vec![1.0, 1.0, 1.0], s.as_ref().y.context().clone()),
-                1e-6,
-            );
-            s.as_ref().dy.assert_eq_st(
-                &M::V::from_vec(vec![-0.1, -0.1, dz], s.as_ref().dy.context().clone()),
-                1e-6,
-            );
-
-            let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
-            s.as_ref().dy.assert_eq_st(
-                &M::V::from_vec(vec![-0.1, -0.1, dz], s.as_ref().dy.context().clone()),
-                1e-6,
-            );
-            s.as_ref().s.assert_eq_st(
-                &M::V::from_vec(vec![0.0, 0.0, 0.0], s.as_ref().s.context().clone()),
-                1e-6,
-            );
-            s.as_ref().ds.assert_eq_st(
-                &M::V::from_vec(vec![-1.0, -1.0, ds_z], s.as_ref().ds.context().clone()),
-                1e-6,
-            );
-        }
+        let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.1, -0.1, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
+        s.as_ref().s.assert_eq_st(
+            &M::V::from_vec(vec![0.0, 0.0, 0.0], s.as_ref().s.context().clone()),
+            1e-6,
+        );
+        s.as_ref().ds.assert_eq_st(
+            &M::V::from_vec(vec![-1.0, -1.0, -1.0], s.as_ref().ds.context().clone()),
+            1e-6,
+        );
     }
 
     /// M(t) = diag(t, 0), du/dt = -u + v - 1, 0 = u - v - v^3 at t = 2: u = 2, v = 1, du = -1 and
@@ -2240,20 +2249,17 @@ mod test {
         LS: LinearSolver<M>,
     >() {
         let problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
-        {
-            let dv = -0.25;
-            let mut s = S::new_without_initialise(&problem).unwrap();
-            *s.as_mut().t = M::T::from_f64(2.0).unwrap();
-            s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
-            s.as_ref().y.assert_eq_st(
-                &M::V::from_vec(vec![2.0, 1.0], s.as_ref().y.context().clone()),
-                1e-6,
-            );
-            s.as_ref().dy.assert_eq_st(
-                &M::V::from_vec(vec![-1.0, dv], s.as_ref().dy.context().clone()),
-                1e-6,
-            );
-        }
+        let mut s = S::new_without_initialise(&problem).unwrap();
+        *s.as_mut().t = M::T::from_f64(2.0).unwrap();
+        s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
+        s.as_ref().y.assert_eq_st(
+            &M::V::from_vec(vec![2.0, 1.0], s.as_ref().y.context().clone()),
+            1e-6,
+        );
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-1.0, -0.25], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
     }
 
     /// new_without_initialise_augmented assumes M = I: ds = f_y s + f_p.

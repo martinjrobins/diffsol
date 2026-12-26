@@ -1735,7 +1735,6 @@ where
             &mut adjoint2_eqn,
             tableau.order(),
         )?;
-        let state = RkState::new_from_common(state.into_common());
         Sdirk::new_augmented2(
             self,
             state,
@@ -1780,7 +1779,6 @@ where
         )?;
         // an explicit solver needs no mass matrix, so the state is consistent
         let state = self.set_step_size_adjoint2(state, h, tableau.order())?;
-        let state = RkState::new_from_common(state.into_common());
         ExplicitRk::new_augmented2(self, state, tableau, adjoint_eqn, adjoint2_eqn)
     }
 

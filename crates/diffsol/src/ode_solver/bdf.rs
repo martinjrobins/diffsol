@@ -26,7 +26,7 @@ use super::config::BdfConfig;
 use super::jacobian_update::solve_with_jacobian_updates;
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time,
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
     AugmentedOdeSolverMethod,
 };
 use super::pi_controller::pi_controller_raw;
@@ -937,12 +937,9 @@ where
         &mut self,
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
-        // check if the we are at tstop. The roundoff tolerance uses tstop and not t, so it is the
-        // same before and after a step
+        // check if the we are at tstop
         let state = &self.state;
-        let troundoff = <Eqn::T as FromPrimitive>::from_f64(100.0).unwrap()
-            * Eqn::T::EPSILON
-            * (abs(tstop) + abs(state.h));
+        let troundoff = tstop_roundoff(tstop, state.h);
         if abs(state.t - tstop) <= troundoff {
             self.state.t = tstop;
             self.tstop = None;

@@ -1,5 +1,7 @@
 use std::{cell::Ref, marker::PhantomData};
 
+use num_traits::abs;
+
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_equations::OdeEquationsImplicitSens,
@@ -15,6 +17,13 @@ pub enum OdeSolverStopReason<T: Scalar> {
     InternalTimestep,
     RootFound(T, usize),
     TstopReached,
+}
+
+/// The roundoff tolerance to find if the time of a solver is at `tstop`, for a step size `h`.
+/// The tolerance uses `tstop` and not the time of the solver, so it is the same before and after
+/// a step.
+pub(crate) fn tstop_roundoff<T: Scalar>(tstop: T, h: T) -> T {
+    T::from_f64(100.0).unwrap() * T::EPSILON * (abs(tstop) + abs(h))
 }
 
 /// Check that a vector handed to one of the `interpolate_*_inplace` methods has the same shape
@@ -832,8 +841,8 @@ where
 
     fn start_segment_from_current(&mut self, solver: &mut Method) {
         self.checkpoints.clear();
-        // (not `state_clone`: after a reset, a checkpoint starts the replay from the state that
-        // the next step starts from, see [OdeSolverMethod::checkpoint])
+        // (not `state_clone`: as for the other checkpoints, the replay from a checkpoint starts
+        // with a new Jacobian, see [OdeSolverMethod::checkpoint])
         self.checkpoints.push(solver.checkpoint());
         self.reset_samples_from_current(solver);
     }

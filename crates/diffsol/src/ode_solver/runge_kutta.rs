@@ -22,7 +22,9 @@ use log::trace;
 use num_traits::{abs, FromPrimitive, One, ToPrimitive, Zero};
 
 use super::jacobian_update::SolverState;
-use super::method::{check_interpolate_bounds, check_interpolate_shape, check_interpolate_time};
+use super::method::{
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
+};
 use super::pi_controller::pi_controller_raw;
 use super::OdeSolverStatistics;
 use std::collections::HashMap;
@@ -920,10 +922,8 @@ where
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         let state = &mut self.state;
-        // check if the we are at tstop. The roundoff tolerance uses tstop so it is the
-        // same before and after a step
-        let troundoff =
-            Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(tstop) + abs(state.h));
+        // check if the we are at tstop
+        let troundoff = tstop_roundoff(tstop, state.h);
         if abs(state.t - tstop) <= troundoff {
             state.t = tstop;
             return Ok(Some(OdeSolverStopReason::TstopReached));

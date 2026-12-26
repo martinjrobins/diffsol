@@ -71,32 +71,6 @@ where
         }
     }
 
-    /// As [Self::new], with the forward sensitivities `ss` and their time derivatives `sdots` at
-    /// each time point as well. A [Self::reset] of this interpolator records the sensitivities of
-    /// the solver too, so the solver must solve the forward sensitivities.
-    pub fn new_with_sens(
-        ys: Vec<V>,
-        ydots: Vec<V>,
-        ss: Vec<V>,
-        sdots: Vec<V>,
-        ts: Vec<V::T>,
-    ) -> Self {
-        assert_eq!(ss.len(), ts.len(), "one sensitivity per time point");
-        assert_eq!(
-            sdots.len(),
-            ts.len(),
-            "one sensitivity derivative per time point"
-        );
-        HermiteInterpolator {
-            ys,
-            ydots,
-            ss,
-            sdots,
-            record_sens: true,
-            ts,
-        }
-    }
-
     /// An empty interpolator that records the forward sensitivities on [Self::reset] if
     /// `record_sens`.
     pub(crate) fn empty(record_sens: bool) -> Self {
