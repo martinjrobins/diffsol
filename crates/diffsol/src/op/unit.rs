@@ -201,6 +201,15 @@ macro_rules! impl_unit_hessian {
             ) {
                 y.fill(Self::T::zero());
             }
+            fn hess_time_transpose_mul_inplace(
+                &self,
+                _x: &Self::V,
+                _t: Self::T,
+                _lambda: &Self::V,
+                y: &mut Self::V,
+            ) {
+                y.fill(Self::T::zero());
+            }
         }
 
         impl<M: Matrix> NonLinearOpSensHessianAdjoint for $ty {
@@ -211,6 +220,15 @@ macro_rules! impl_unit_hessian {
                 _lambda: &Self::V,
                 _u: &Self::V,
                 _v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                y.fill(Self::T::zero());
+            }
+            fn sens_hess_time_transpose_mul_inplace(
+                &self,
+                _x: &Self::V,
+                _t: Self::T,
+                _lambda: &Self::V,
                 y: &mut Self::V,
             ) {
                 y.fill(Self::T::zero());

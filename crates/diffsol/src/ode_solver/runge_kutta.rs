@@ -22,7 +22,9 @@ use log::trace;
 use num_traits::{abs, FromPrimitive, One, ToPrimitive, Zero};
 
 use super::jacobian_update::SolverState;
-use super::method::{check_interpolate_bounds, check_interpolate_shape, check_interpolate_time};
+use super::method::{
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
+};
 use super::pi_controller::pi_controller_raw;
 use super::OdeSolverStatistics;
 use std::collections::HashMap;
@@ -67,6 +69,8 @@ where
     sgdiff: M,
     /// The stage increments of the state of the second augmented equations, if any
     s2diff: M,
+    /// the stage derivatives of the output of the second augmented equations, if any
+    sg2diff: M,
     gdiff: M,
     /// The state at the start of the last step, and the scratch state the next step attempt is
     /// built in, stage increments included, until it is accepted and swapped with `state`.
@@ -120,6 +124,7 @@ where
             sdiff: self.sdiff.clone(),
             sgdiff: self.sgdiff.clone(),
             s2diff: self.s2diff.clone(),
+            sg2diff: self.sg2diff.clone(),
             gdiff: self.gdiff.clone(),
             error: self.error.clone(),
             out_error: self.out_error.clone(),
@@ -210,6 +215,7 @@ where
             sdiff: M::zeros(0, 0, ctx.clone()),
             sgdiff: M::zeros(0, 0, ctx.clone()),
             s2diff: M::zeros(0, tableau.s(), ctx.clone()),
+            sg2diff: M::zeros(0, 0, ctx.clone()),
             error,
             out_error,
             sens_error: None,
@@ -270,6 +276,8 @@ where
             .check_sens2_consistent_with_problem(self.problem, augmented_eqn, aug2)?;
         let nstates = aug2.rhs().nstates();
         self.s2diff = M::zeros(nstates, self.tableau.s(), aug2.aug_context().clone());
+        let nout2 = aug2.out().map_or(0, |out| out.nout());
+        self.sg2diff = M::zeros(nout2, self.tableau.s(), aug2.aug_context().clone());
         Ok(())
     }
 
@@ -621,6 +629,11 @@ where
                     self.s2diff
                         .column_mut(0)
                         .axpy(h, &self.state.ds2, Eqn::T::zero());
+                    if self.sg2diff.nrows() > 0 {
+                        self.sg2diff
+                            .column_mut(0)
+                            .axpy(h, &self.state.dsg2, Eqn::T::zero());
+                    }
                 }
             }
 
@@ -725,6 +738,14 @@ where
             self.s2diff
                 .column_mut(i)
                 .axpy(h, &self.old_state.ds2, Eqn::T::zero());
+
+            // calculate dsg2 and store in sg2diff
+            if let Some(out) = aug2.out() {
+                out.call_inplace(&self.old_state.s2, t, &mut self.old_state.dsg2);
+                self.sg2diff
+                    .column_mut(i)
+                    .axpy(h, &self.old_state.dsg2, Eqn::T::zero());
+            }
         }
     }
 
@@ -882,12 +903,16 @@ where
         op.get_f_eval(ds, s);
         diff.column_mut(i).copy_from(ds);
 
-        // calculate sdg and store in sgdiff (the second augmented equations have no output)
+        // calculate the derivative of the output and store it in its stage derivatives
         if let Some(out) = op.eqn().out() {
-            out.call_inplace(&self.old_state.s, t, &mut self.old_state.dsg);
-            self.sgdiff
-                .column_mut(i)
-                .axpy(h, &self.old_state.dsg, Eqn::T::zero());
+            let new = &mut *self.old_state;
+            let (s, dsg, sgdiff) = if second {
+                (&new.s2, &mut new.dsg2, &mut self.sg2diff)
+            } else {
+                (&new.s, &mut new.dsg, &mut self.sgdiff)
+            };
+            out.call_inplace(s, t, dsg);
+            sgdiff.column_mut(i).axpy(h, dsg, Eqn::T::zero());
         }
         Ok(())
     }
@@ -898,8 +923,7 @@ where
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         let state = &mut self.state;
         // check if the we are at tstop
-        let troundoff =
-            Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(state.t) + abs(state.h));
+        let troundoff = tstop_roundoff(tstop, state.h);
         if abs(state.t - tstop) <= troundoff {
             state.t = tstop;
             return Ok(Some(OdeSolverStopReason::TstopReached));
@@ -1089,6 +1113,17 @@ where
                 self.tableau.b().as_slice(),
                 Eqn::T::one(),
                 &mut self.old_state.sg,
+            );
+        }
+        if self.sg2diff.nrows() > 0 {
+            self.old_state.sg2.copy_from(&self.state.sg2);
+            self.sg2diff.gemv_cols(
+                0,
+                s,
+                Eqn::T::one(),
+                self.tableau.b().as_slice(),
+                Eqn::T::one(),
+                &mut self.old_state.sg2,
             );
         }
 

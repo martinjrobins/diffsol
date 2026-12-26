@@ -6,7 +6,7 @@ A consistent state has these values:
 
 - With no mass matrix, `dy = f(y, t)`.
 - With a mass matrix `M` that has no zeros on its diagonal, `dy` is the solution of `M dy = f(y, t)`.
-- With algebraic variables (zeros on the diagonal of `M`), a Newton solve gives the algebraic variables and the time derivative of the differential variables. The time derivative of the algebraic variables is zero, unless you set `ic_options.set_alg_dv` (see [Options](./options.md)). Then the solver also calculates it from the time derivative of the algebraic constraints.
+- With algebraic variables (zeros on the diagonal of `M`), a Newton solve gives the algebraic variables. Then a linear solve gives the time derivatives of the differential variables and of the algebraic variables. The time derivative of the algebraic variables is from the time derivative of the algebraic constraints.
 
 If you also calculate sensitivities, the sensitivities and their time derivatives obey the same rules.
 

@@ -69,11 +69,12 @@ where
 {
 }
 
-impl<'a, M, Eqn, LS, Solver> AdjointOdeSolverMethod<'a, Eqn, Solver>
-    for Sdirk<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>>
+impl<'a, M, Eqn, LS, Solver, Aug2Eqn> AdjointOdeSolverMethod<'a, Eqn, Solver>
+    for Sdirk<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>, Aug2Eqn>
 where
     Eqn: crate::OdeEquationsImplicitAdjoint + 'a,
     Solver: OdeSolverMethod<'a, Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     LS: LinearSolver<Eqn::M>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
@@ -81,8 +82,11 @@ where
     for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
 {
     fn set_adjoint_atol(&mut self, atol: Eqn::V) {
-        // without a main equation, the nonlinear solves for the adjoint use `convergence`
+        // without a main equation, the nonlinear solves for the adjoint use `convergence`, and
+        // those of the second augmented equations (if any) use `s2_convergence`, with the same
+        // tolerance broadcast over their extra channels
         self.convergence.set_atol(atol.clone());
+        self.s2_convergence.set_atol(atol.clone());
         self.augmented_eqn_mut().unwrap().set_atol(atol);
     }
 }
@@ -237,6 +241,17 @@ where
         self.s2_op.as_ref().map(|op| op.eqn())
     }
 
+    /// The state, the augmented equations and the second augmented equations, to change the
+    /// state with the equations (for example to make it consistent after a change), if the
+    /// solver has both augmented equations.
+    pub(crate) fn state_and_augmented_eqns_mut(
+        &mut self,
+    ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn, &mut Aug2Eqn)> {
+        let augmented_eqn = self.s_op.as_mut().map(|op| &mut op.eqn)?;
+        let aug2 = self.s2_op.as_mut().map(|op| &mut op.eqn)?;
+        Some((self.rk.state_mut().as_mut(), augmented_eqn, aug2))
+    }
+
     /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
     /// augmented equations `aug2` (see [AugmentedOdeEquations2]), which the solver solves after
     /// `augmented_eqn` at each stage.
@@ -297,7 +312,13 @@ where
         derivative_convergence.set_tolerance(problem.ode_options.derivative_solve_tolerance);
         derivative_convergence.set_max_iter(problem.ode_options.derivative_solve_max_iter);
         let s_convergence = derivative_convergence.clone();
-        let s2_convergence = derivative_convergence.clone();
+        // in an adjoint solve, the second augmented equations (μ) are adjoint equations as the
+        // first (λ), so they use the settings of the nonlinear solver, as λ does
+        let s2_convergence = if integrate_main_eqn {
+            derivative_convergence.clone()
+        } else {
+            convergence.clone()
+        };
         // The first update of a transposed solve in StepVjp::step_vjp, w1 = P^-T b, can be
         // dominated by error components the preconditioner removes almost at once, so a rate
         // measured from it can be far faster than the one the rest of the error contracts at.
@@ -1209,9 +1230,9 @@ mod test {
         test_ode_solver(&mut s, soln, None, false, false);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
         number_of_linear_solver_setups: 6
-        number_of_steps: 6
+        number_of_steps: 7
         number_of_error_test_failures: 0
-        number_of_nonlinear_solver_iterations: 24
+        number_of_nonlinear_solver_iterations: 27
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
@@ -1220,9 +1241,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 5
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 28
-        number_of_jac_muls: 6
-        number_of_matrix_evals: 2
+        number_of_calls: 34
+        number_of_jac_muls: 9
+        number_of_matrix_evals: 3
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -1265,7 +1286,7 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 430
+        number_of_calls: 428
         number_of_jac_muls: 10
         number_of_matrix_evals: 5
         number_of_jac_adj_muls: 137
@@ -1287,10 +1308,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 510
-        number_of_jac_muls: 9
-        number_of_matrix_evals: 3
-        number_of_jac_adj_muls: 625
+        number_of_calls: 161
+        number_of_jac_muls: 15
+        number_of_matrix_evals: 5
+        number_of_jac_adj_muls: 198
         "###);
     }
 
@@ -1307,10 +1328,10 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 300
-        number_of_jac_muls: 21
-        number_of_matrix_evals: 7
-        number_of_jac_adj_muls: 121
+        number_of_calls: 301
+        number_of_jac_muls: 33
+        number_of_matrix_evals: 11
+        number_of_jac_adj_muls: 106
         "###);
     }
 
@@ -1332,9 +1353,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 48
         ");
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 1609
-        number_of_jac_muls: 33
-        number_of_matrix_evals: 11
+        number_of_calls: 1612
+        number_of_jac_muls: 36
+        number_of_matrix_evals: 12
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -1358,9 +1379,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 49
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 1548
-        number_of_jac_muls: 1509
-        number_of_matrix_evals: 13
+        number_of_calls: 1551
+        number_of_jac_muls: 1518
+        number_of_matrix_evals: 15
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -1383,9 +1404,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 51
         ");
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 2016
-        number_of_jac_muls: 45
-        number_of_matrix_evals: 15
+        number_of_calls: 2019
+        number_of_jac_muls: 48
+        number_of_matrix_evals: 16
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -1408,9 +1429,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 48
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 1939
-        number_of_jac_muls: 1970
-        number_of_matrix_evals: 18
+        number_of_calls: 1942
+        number_of_jac_muls: 1979
+        number_of_matrix_evals: 20
         number_of_jac_adj_muls: 0
         "###);
     }

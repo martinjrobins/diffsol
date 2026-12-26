@@ -292,6 +292,15 @@ impl<C: NonLinearOpHessianAdjoint> NonLinearOpHessianAdjoint for &C {
     ) {
         C::hess_transpose_mul_inplace(*self, x, t, lambda, u, v, y)
     }
+    fn hess_time_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::hess_time_transpose_mul_inplace(*self, x, t, lambda, y)
+    }
 }
 
 impl<C: NonLinearOpSensHessianAdjoint> NonLinearOpSensHessianAdjoint for &C {
@@ -305,6 +314,15 @@ impl<C: NonLinearOpSensHessianAdjoint> NonLinearOpSensHessianAdjoint for &C {
         y: &mut Self::V,
     ) {
         C::sens_hess_transpose_mul_inplace(*self, x, t, lambda, u, v, y)
+    }
+    fn sens_hess_time_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        y: &mut Self::V,
+    ) {
+        C::sens_hess_time_transpose_mul_inplace(*self, x, t, lambda, y)
     }
 }
 

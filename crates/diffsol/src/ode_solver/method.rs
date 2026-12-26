@@ -1,5 +1,7 @@
 use std::{cell::Ref, marker::PhantomData};
 
+use num_traits::abs;
+
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_equations::OdeEquationsImplicitSens,
@@ -17,10 +19,17 @@ pub enum OdeSolverStopReason<T: Scalar> {
     TstopReached,
 }
 
+/// The roundoff tolerance to find if the time of a solver is at `tstop`, for a step size `h`.
+/// The tolerance uses `tstop` and not the time of the solver, so it is the same before and after
+/// a step.
+pub(crate) fn tstop_roundoff<T: Scalar>(tstop: T, h: T) -> T {
+    T::from_f64(100.0).unwrap() * T::EPSILON * (abs(tstop) + abs(h))
+}
+
 /// Check that a vector handed to one of the `interpolate_*_inplace` methods has the same shape
 /// (batch count and length) as the state vector it is interpolating.
 /// Default for `max_steps_between_checkpoints` when the caller gives `None`.
-const DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS: usize = 500;
+pub(crate) const DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS: usize = 500;
 
 pub(crate) fn check_interpolate_shape<V: Vector>(
     ret: &V,
@@ -368,7 +377,8 @@ where
             self,
             final_time,
             true,
-            false,
+            reset_state,
+            CheckpointMode::Off,
             0,
         )?;
         let ntimes = ret_t.len();
@@ -458,7 +468,8 @@ where
                     &mut self,
                     t_final,
                     false,
-                    false,
+                    reset_state,
+                    CheckpointMode::Off,
                     0,
                 )?;
                 // if we've finished then need to set ys to the right length
@@ -476,7 +487,8 @@ where
                     &mut self,
                     start_col,
                     false,
-                    false,
+                    reset_state,
+                    CheckpointMode::Off,
                     0,
                 )?;
                 soln.stop_reason = Some(stop_reason);
@@ -526,7 +538,8 @@ where
                     &mut self,
                     t_final,
                     false,
-                    true,
+                    reset_state,
+                    CheckpointMode::States,
                     max_steps_between_checkpoints,
                 )?;
                 // if we've finished then need to set ys to the right length
@@ -545,7 +558,8 @@ where
                     &mut self,
                     start_col,
                     false,
-                    true,
+                    reset_state,
+                    CheckpointMode::States,
                     max_steps_between_checkpoints,
                 )?;
                 soln.stop_reason = Some(stop_reason);
@@ -611,7 +625,8 @@ where
             self,
             0,
             true,
-            false,
+            reset_state,
+            CheckpointMode::Off,
             0,
         )?;
 
@@ -672,7 +687,8 @@ where
             self,
             final_time,
             true,
-            true,
+            reset_state,
+            CheckpointMode::States,
             max_steps_between_checkpoints,
         )?;
         let ntimes = ret_t.len();
@@ -734,12 +750,32 @@ where
             self,
             0,
             true,
-            true,
+            reset_state,
+            CheckpointMode::States,
             max_steps_between_checkpoints,
         )?;
 
         Ok((checkpointers.unwrap(), ret, stop_reason))
     }
+}
+
+/// The reset of the solvers with no sensitivities: [OdeSolverMethod::apply_reset].
+pub(crate) fn reset_state<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+    s: &mut S,
+    _root_idx: usize,
+) -> Result<(), DiffsolError> {
+    s.apply_reset()
+}
+
+/// What a solve records for the adjoint pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointMode {
+    /// no checkpoints
+    Off,
+    /// checkpoints and the forward solution
+    States,
+    /// checkpoints, the forward solution and the forward sensitivities
+    StatesAndSens,
 }
 
 struct CheckpointingRecorder<Eqn, State, Method>
@@ -749,9 +785,8 @@ where
 {
     checkpointers: CheckpointingPath<Eqn, State>,
     checkpoints: Vec<State>,
-    ts: Vec<Eqn::T>,
-    ys: Vec<Eqn::V>,
-    ydots: Vec<Eqn::V>,
+    /// the samples of the current segment
+    samples: HermiteInterpolator<Eqn::V>,
     phantom: PhantomData<Method>,
 }
 
@@ -761,44 +796,39 @@ where
     Eqn::V: DefaultDenseMatrix,
     Method: OdeSolverMethod<'a, Eqn>,
 {
-    fn new(solver: &Method) -> Self {
-        Self {
+    /// A recorder for `mode`, or `None` if `mode` is [CheckpointMode::Off].
+    fn new(solver: &Method, mode: CheckpointMode) -> Option<Self> {
+        if mode == CheckpointMode::Off {
+            return None;
+        }
+        let mut samples = HermiteInterpolator::empty(mode == CheckpointMode::StatesAndSens);
+        samples.push(&solver.state());
+        Some(Self {
             checkpointers: Vec::new(),
             checkpoints: vec![solver.state_clone()],
-            ts: vec![solver.state().t],
-            ys: vec![solver.state().y.clone()],
-            ydots: vec![solver.state().dy.clone()],
+            samples,
             phantom: PhantomData,
-        }
+        })
     }
 
     fn into_checkpointers(self) -> CheckpointingPath<Eqn, Method::State> {
         self.checkpointers
     }
 
-    /// only the first `ts.len()` entries of `ys` and `ydots` are in use, and the
-    /// rest are kept so that later samples can overwrite them without an allocation.
     fn record_sample(&mut self, solver: &Method) {
-        let i = self.ts.len();
-        let state = solver.state();
-        self.ts.push(state.t);
-        if i < self.ys.len() {
-            self.ys[i].copy_from(state.y);
-            self.ydots[i].copy_from(state.dy);
-        } else {
-            self.ys.push(state.y.clone());
-            self.ydots.push(state.dy.clone());
-        }
+        self.samples.push(&solver.state());
     }
 
     fn reset_samples_from_current(&mut self, solver: &Method) {
-        self.ts.clear();
+        self.samples.clear();
         self.record_sample(solver);
     }
 
-    fn start_segment_from_current(&mut self, solver: &Method) {
+    fn start_segment_from_current(&mut self, solver: &mut Method) {
         self.checkpoints.clear();
-        self.checkpoints.push(solver.state_clone());
+        // (not `state_clone`: as for the other checkpoints, the replay from a checkpoint starts
+        // with a new Jacobian, see [OdeSolverMethod::checkpoint])
+        self.checkpoints.push(solver.checkpoint());
         self.reset_samples_from_current(solver);
     }
 
@@ -813,13 +843,7 @@ where
     }
 
     fn finish_segment(&mut self, terminal_reset_root_idx: Option<usize>) {
-        self.ys.truncate(self.ts.len());
-        self.ydots.truncate(self.ts.len());
-        let last_segment = HermiteInterpolator::new(
-            self.ys.split_off(0),
-            self.ydots.split_off(0),
-            self.ts.split_off(0),
-        );
+        let last_segment = self.samples.take();
         let mut checkpointer = Checkpointing::new::<Method>(
             None,
             self.checkpoints.len() - 2,
@@ -852,7 +876,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn solve_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+pub(crate) fn solve_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
     t_eval: &[Eqn::T],
     tmp_nout: &mut Eqn::V,
@@ -860,7 +884,8 @@ fn solve_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     s: &mut S,
     start_col: usize,
     continue_after_reset: bool,
-    checkpointing: bool,
+    mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
+    checkpointing: CheckpointMode,
     max_steps_between_checkpoints: usize,
 ) -> Result<
     (
@@ -876,7 +901,7 @@ where
     let final_time = t_eval[t_eval.len() - 1];
     s.set_stop_time(final_time)?;
     let has_reset = continue_after_reset && s.problem().eqn.reset().is_some();
-    let mut checkpointing = checkpointing.then(|| CheckpointingRecorder::new(&*s));
+    let mut checkpointing = CheckpointingRecorder::new(&*s, checkpointing);
     let mut nsteps = 0;
     let mut stop_reason: OdeSolverStopReason<Eqn::T>;
     let mut col = start_col;
@@ -918,9 +943,9 @@ where
                     if let Some(checkpointing) = checkpointing.as_mut() {
                         checkpointing.finish_segment(Some(root_idx));
                     }
-                    s.apply_reset()?;
+                    reset(s, root_idx)?;
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.start_segment_from_current(&*s);
+                        checkpointing.start_segment_from_current(s);
                         nsteps = 0;
                     }
                     if s.state().t < final_time {
@@ -1012,14 +1037,15 @@ pub(crate) fn write_state_out<Eqn>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn solve<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+pub(crate) fn solve<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     ret_y: &mut <Eqn::V as DefaultDenseMatrix>::M,
     ret_t: &mut Vec<Eqn::T>,
     tmp_nout: &mut Eqn::V,
     s: &mut S,
     final_time: Eqn::T,
     continue_after_reset: bool,
-    checkpointing: bool,
+    mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
+    checkpointing: CheckpointMode,
     max_steps_between_checkpoints: usize,
 ) -> Result<
     (
@@ -1034,7 +1060,7 @@ where
     write_out(s, ret_y, ret_t, tmp_nout);
     s.set_stop_time(final_time)?;
     let has_reset = continue_after_reset && s.problem().eqn.reset().is_some();
-    let mut checkpointing = checkpointing.then(|| CheckpointingRecorder::new(&*s));
+    let mut checkpointing = CheckpointingRecorder::new(&*s, checkpointing);
     let mut nsteps = 0;
     let stop_reason = loop {
         match s.step()? {
@@ -1062,10 +1088,10 @@ where
                     if let Some(checkpointing) = checkpointing.as_mut() {
                         checkpointing.finish_segment(Some(root_idx));
                     }
-                    s.apply_reset()?;
+                    reset(s, root_idx)?;
                     write_out(s, ret_y, ret_t, tmp_nout);
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.start_segment_from_current(&*s);
+                        checkpointing.start_segment_from_current(s);
                         nsteps = 0;
                     }
                     if s.state().t < final_time {
@@ -1134,7 +1160,7 @@ fn write_out<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
 
 /// Utility function to allocate the return matrix for the `solve`
 /// method
-fn allocate_return<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+pub(crate) fn allocate_return<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     s: &S,
 ) -> Result<(<Eqn::V as DefaultDenseMatrix>::M, Eqn::V), DiffsolError>
 where
@@ -1153,7 +1179,7 @@ where
 /// Utility function to allocate the return matrix for the `solve_dense`
 /// and `solve_dense_sensitivities` methods.
 #[allow(clippy::type_complexity)]
-fn dense_allocate_return<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+pub(crate) fn dense_allocate_return<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     s: &S,
     t_eval: &[Eqn::T],
 ) -> Result<(<Eqn::V as DefaultDenseMatrix>::M, Eqn::V, Eqn::V), DiffsolError>

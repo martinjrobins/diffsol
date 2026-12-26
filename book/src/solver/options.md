@@ -43,7 +43,6 @@ If the problem has a singular mass matrix, the implicit solvers solve for the al
 | `max_linear_solver_setups` | 4 | The maximum number of setups of the linear solver. |
 | `step_reduction_factor` | 0.5 | The factor that decreases the step in the line search. |
 | `armijo_constant` | 1e-4 | The Armijo constant of the line search. |
-| `set_alg_dv` | `false` | Also calculate the time derivative of the algebraic variables (`dy` and `ds`). If `false`, they are set to zero. |
 
 If this solve does not converge, the solver constructor returns an `InitialConditionDidNotConverge` error.
 

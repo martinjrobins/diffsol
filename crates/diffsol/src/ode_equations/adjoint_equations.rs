@@ -1,4 +1,4 @@
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Zero};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -7,11 +7,13 @@ use std::{
 };
 
 use crate::{
-    error::DiffsolError, op::nonlinear_op::NonLinearOpJacobian, AugmentedOdeEquations,
-    CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp, LinearOpTranspose,
-    Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
-    OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod, OdeSolverProblem,
-    OdeSolverState, Op, Scalar, Vector,
+    error::DiffsolError,
+    ode_equations::{one_sided_time_derivative, one_sided_time_step},
+    op::nonlinear_op::NonLinearOpJacobian,
+    AugmentedOdeEquations, CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp,
+    LinearOpTranspose, Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
+    OdeEquations, OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod,
+    OdeSolverProblem, OdeSolverState, Op, Vector,
 };
 
 pub struct AdjointContext<'a, Eqn, State, Method>
@@ -21,11 +23,16 @@ where
     Method: OdeSolverMethod<'a, Eqn, State = State>,
 {
     eqn: &'a Eqn,
-    t0: Eqn::T,
     checkpointers: CheckpointingPath<Eqn, State>,
     active_checkpointer: usize,
     solver: Option<RefCell<Method>>,
     x: Eqn::V,
+    /// the forward sensitivities at `s_t` (one lane per (batch, direction)), if the
+    /// checkpoints hold them, else empty
+    s: Eqn::V,
+    /// the time of `s`: [Self::sens_at_state] interpolates `s` only when it is read, so a solve
+    /// that does not use the sensitivities does not interpolate them
+    s_t: Option<Eqn::T>,
     /// scratch output for the rhs call in `set_state`
     rhs_tmp: Eqn::V,
     max_index: usize,
@@ -43,7 +50,6 @@ where
     /// [`AugmentedOdeEquations`].
     pub fn new(
         eqn: &'a Eqn,
-        t0: Eqn::T,
         checkpointers: CheckpointingPath<Eqn, State>,
         solver: Option<Method>,
         max_index: usize,
@@ -56,9 +62,17 @@ where
         let ctx = eqn.context();
         let x = <Eqn::V as Vector>::zeros(eqn.rhs().nstates(), ctx.clone());
         let rhs_tmp = <Eqn::V as Vector>::zeros(eqn.rhs().nout(), ctx.clone());
+        let s = {
+            let last = checkpointers.last().unwrap();
+            let s = last.last_checkpoint().as_ref().s;
+            if last.records_sens() {
+                <Eqn::V as Vector>::zeros(s.len(), s.context().clone())
+            } else {
+                <Eqn::V as Vector>::zeros(0, ctx.clone())
+            }
+        };
         Self {
             eqn,
-            t0,
             checkpointers,
             active_checkpointer,
             solver: solver.map(|mut solver| {
@@ -69,6 +83,8 @@ where
                 RefCell::new(solver)
             }),
             x,
+            s,
+            s_t: None,
             rhs_tmp,
             max_index,
             aug_ctx,
@@ -80,64 +96,105 @@ where
         &self.checkpointers[self.active_checkpointer]
     }
 
+    /// The direction for the one-sided finite difference in time at `t` (see
+    /// [crate::AugmentedOdeEquations::rhs_total_time_derivative]): the direction of `h`, unless
+    /// the difference then leaves the active segment of the checkpoints, where the forward
+    /// solution is not known. For example, at the start of a segment the backward pass (with
+    /// `h < 0`) must take the difference forwards.
+    pub(crate) fn time_derivative_direction(&self, t: Eqn::T, h: Eqn::T) -> Eqn::T {
+        let c = self.active_checkpointer();
+        let span = (Eqn::T::one() + Eqn::T::one()) * one_sided_time_step(t) + c.roundoff(t);
+        if h < Eqn::T::zero() && t - span < c.first_t() {
+            Eqn::T::one()
+        } else if h > Eqn::T::zero() && t + span > c.end_t() {
+            -Eqn::T::one()
+        } else {
+            h
+        }
+    }
+
     pub(crate) fn pop_last_checkpointing(&mut self) -> Option<crate::Checkpointing<Eqn, State>> {
         if self.active_checkpointer == self.checkpointers.len() - 1 {
             self.active_checkpointer = self.active_checkpointer.saturating_sub(1);
         }
+        // at a reset the earlier segment ends at the same time as the popped one starts, but
+        // with a different state: the cached state is not correct for the earlier segment
+        self.last_t = None;
+        self.s_t = None;
         self.checkpointers.pop()
     }
 
     pub fn set_state(&mut self, t: Eqn::T) {
-        if let Some(last_t) = self.last_t {
-            if last_t == t {
-                return;
-            }
+        if self.last_t == Some(t) {
+            return;
         }
-        // clamp tiny boundary overshoots to the boundary values to avoid interpolation errors
-        let t0 = self.t0;
-        let t1 = self.checkpointers[self.checkpointers.len() - 1].end_t();
-        let boundary_tol = Eqn::T::EPSILON.sqrt() * (t.abs() + t1.abs() + Eqn::T::one());
-        let t_interp = if t > t1 && t - t1 <= boundary_tol {
-            t1
-        } else if t < t0 && t0 - t <= boundary_tol {
-            t0
-        } else {
-            t
-        };
-        self.last_t = Some(t_interp);
-        while self.active_checkpointer > 0
-            && t_interp + boundary_tol < self.active_checkpointer().first_t()
-        {
+        // select the segment that holds `t`. At a reset two segments hold the same time: keep
+        // the active one. The checkpointer moves a `t` that is a rounding error outside the
+        // segment to its end (see [crate::Checkpointing::roundoff]).
+        while self.active_checkpointer > 0 && {
+            let c = self.active_checkpointer();
+            t < c.first_t() - c.roundoff(t)
+        } {
             self.active_checkpointer -= 1;
         }
-        while self.active_checkpointer + 1 < self.checkpointers.len()
-            && t_interp > self.active_checkpointer().end_t() + boundary_tol
-        {
+        while self.active_checkpointer + 1 < self.checkpointers.len() && {
+            let c = self.active_checkpointer();
+            t > c.end_t() + c.roundoff(t)
+        } {
             self.active_checkpointer += 1;
         }
-        let active_checkpointer = self.active_checkpointer;
-        let x = &mut self.x;
-        match self.solver.as_ref() {
-            Some(solver) => {
-                let mut solver = solver.borrow_mut();
-                self.checkpointers[active_checkpointer]
-                    .interpolate(Some(&mut *solver), t_interp, x)
-                    .unwrap();
-            }
-            None => self.checkpointers[active_checkpointer]
-                .interpolate::<Method>(None, t_interp, x)
-                .unwrap(),
-        }
+        let checkpointer = &self.checkpointers[self.active_checkpointer];
+        self.last_t = Some(t);
+        let mut solver = self.solver.as_ref().map(|solver| solver.borrow_mut());
+        checkpointer
+            .interpolate(solver.as_deref_mut(), t, &mut self.x)
+            .unwrap();
         // for diffsl, we need to set data for the adjoint state!
         // basically just involves calling the normal rhs function with the new self.x
         // todo: this seems a bit hacky, perhaps a dedicated function on the trait for this?
-        self.eqn
-            .rhs()
-            .call_inplace(&self.x, t_interp, &mut self.rhs_tmp);
+        self.eqn.rhs().call_inplace(&self.x, t, &mut self.rhs_tmp);
     }
 
     pub fn state(&self) -> &Eqn::V {
         &self.x
+    }
+
+    /// True if the checkpoints hold the forward sensitivities.
+    pub fn has_sens(&self) -> bool {
+        self.s.len() > 0
+    }
+
+    /// The forward sensitivities at the time of the last [Self::set_state], one lane per
+    /// (batch, direction). Empty if the checkpoints do not hold them.
+    pub fn sens_at_state(&mut self) -> &Eqn::V {
+        if self.has_sens() && self.s_t != self.last_t {
+            let t = self
+                .last_t
+                .expect("set_state must come before sens_at_state");
+            let checkpointer = &self.checkpointers[self.active_checkpointer];
+            let mut solver = self.solver.as_ref().map(|solver| solver.borrow_mut());
+            checkpointer
+                .interpolate_sens(solver.as_deref_mut(), t, &mut self.s)
+                .unwrap();
+            self.s_t = self.last_t;
+        }
+        &self.s
+    }
+
+    /// The number of adjoint channels (the outputs of the loss) for each batch.
+    pub(crate) fn max_index(&self) -> usize {
+        self.max_index
+    }
+
+    /// A new context with clones of the checkpoints and the replay solver, and no cached state.
+    pub(crate) fn clone_fresh(&self) -> Self {
+        Self::new(
+            self.eqn,
+            self.checkpointers.clone(),
+            self.solver.as_ref().map(|solver| solver.borrow().clone()),
+            self.max_index,
+            self.aug_ctx.clone(),
+        )
     }
 
     /// The context of the augmented state, holding `nbatch * max_index` batches.
@@ -563,18 +620,7 @@ where
     Method: OdeSolverMethod<'a, Eqn>,
 {
     fn clone(&self) -> Self {
-        let context_ref = self.context.borrow();
-        let context = Rc::new(RefCell::new(AdjointContext::new(
-            context_ref.eqn,
-            context_ref.t0,
-            context_ref.checkpointers.clone(),
-            context_ref
-                .solver
-                .as_ref()
-                .map(|solver| solver.borrow().clone()),
-            context_ref.max_index,
-            context_ref.aug_ctx.clone(),
-        )));
+        let context = Rc::new(RefCell::new(self.context.borrow().clone_fresh()));
         let rhs = AdjointRhs::new(self.eqn, context.clone(), self.rhs.with_out);
         let init = AdjointInit::new(self.eqn, context.clone(), self.rhs.with_out);
         let out = AdjointOut::new(self.eqn, context.clone(), self.out.with_out);
@@ -705,6 +751,33 @@ where
         Ok(())
     }
 
+    /// Interpolate the forward sensitivities at `t` into `s` (one lane per (batch, direction)).
+    ///
+    /// # Errors
+    /// Returns an error if the checkpoints do not hold the forward sensitivities.
+    pub fn interpolate_forward_sens(&self, t: Eqn::T, s: &mut Eqn::V) -> Result<(), DiffsolError> {
+        let mut context = self.context.borrow_mut();
+        if !context.has_sens() {
+            return Err(DiffsolError::Other(
+                "the checkpoints do not hold the forward sensitivities".to_string(),
+            ));
+        }
+        context.set_state(t);
+        s.copy_from(context.sens_at_state());
+        Ok(())
+    }
+
+    /// The shared context of the forward solution (see [AdjointContext]).
+    pub(crate) fn context(&self) -> &Rc<RefCell<AdjointContext<'a, Eqn, Method::State, Method>>> {
+        &self.context
+    }
+
+    /// True if the checkpoints hold the forward sensitivities (see
+    /// [crate::SensitivitiesOdeSolverMethod::solve_with_sens_checkpointing]).
+    pub fn has_forward_sens(&self) -> bool {
+        self.context.borrow().has_sens()
+    }
+
     pub fn checkpointing_last_state(&self, index: usize) -> Method::State {
         self.context.borrow().checkpointers[index]
             .last_checkpoint()
@@ -720,6 +793,10 @@ where
     pub fn pop_last_checkpointing(
         &mut self,
     ) -> Result<crate::Checkpointing<Eqn, Method::State>, DiffsolError> {
+        // the cached output adjoints are for the state of the popped segment (see
+        // [AdjointContext::pop_last_checkpointing])
+        self.rhs.cached_t.set(None);
+        self.out.cached_t.set(None);
         let mut context = self.context.borrow_mut();
         context
             .pop_last_checkpointing()
@@ -871,6 +948,25 @@ where
     fn integrate_main_eqn(&self) -> bool {
         false
     }
+
+    /// The rhs interpolates the forward solution at each `t`, so the finite difference must stay
+    /// in the active segment of the checkpoints: it goes in the direction of `h`, unless that
+    /// leaves the segment (for example at the start of a segment in the backward pass).
+    fn rhs_total_time_derivative(
+        &mut self,
+        _y: &Eqn::V,
+        _dy: &Eqn::V,
+        s: &Eqn::V,
+        t: Eqn::T,
+        h: Eqn::T,
+        w: &mut Eqn::V,
+        r: &mut Eqn::V,
+    ) {
+        let h = self.context.borrow().time_derivative_direction(t, h);
+        one_sided_time_derivative(t, h, w, r, |c, out| {
+            self.rhs().call_inplace(s, t + c, out);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -915,6 +1011,8 @@ mod tests {
             dsg: Vcpu::zeros(0, *ctx),
             s2: Vcpu::zeros(0, *ctx),
             ds2: Vcpu::zeros(0, *ctx),
+            sg2: Vcpu::zeros(0, *ctx),
+            dsg2: Vcpu::zeros(0, *ctx),
             s: Vcpu::zeros(0, *ctx),
             ds: Vcpu::zeros(0, *ctx),
             h: 0.0,
@@ -931,7 +1029,6 @@ mod tests {
         let aug_ctx = ctx.clone_with_nbatch(nout).unwrap();
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &problem.eqn,
-            problem.t0,
             vec![checkpointer],
             Some(solver.clone()),
             nout,
@@ -966,6 +1063,8 @@ mod tests {
             dsg: Vcpu::zeros(0, *ctx),
             s2: Vcpu::zeros(0, *ctx),
             ds2: Vcpu::zeros(0, *ctx),
+            sg2: Vcpu::zeros(0, *ctx),
+            dsg2: Vcpu::zeros(0, *ctx),
             s: Vcpu::zeros(0, *ctx),
             ds: Vcpu::zeros(0, *ctx),
             h: 0.0,
@@ -982,7 +1081,6 @@ mod tests {
         let aug_ctx = ctx.clone_with_nbatch(nout).unwrap();
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &problem.eqn,
-            problem.t0,
             vec![checkpointer],
             Some(solver.clone()),
             nout,
@@ -1063,6 +1161,8 @@ mod tests {
             dsg: FaerVec::zeros(0, *ctx),
             s2: FaerVec::zeros(0, *ctx),
             ds2: FaerVec::zeros(0, *ctx),
+            sg2: FaerVec::zeros(0, *ctx),
+            dsg2: FaerVec::zeros(0, *ctx),
             s: FaerVec::zeros(0, *ctx),
             ds: FaerVec::zeros(0, *ctx),
             h: 0.0,
@@ -1081,7 +1181,6 @@ mod tests {
         let aug_ctx = ctx.clone_with_nbatch(nout).unwrap();
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &problem.eqn,
-            problem.t0,
             vec![checkpointer],
             Some(solver.clone()),
             nout,

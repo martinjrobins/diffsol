@@ -57,11 +57,12 @@ where
 {
 }
 
-impl<'a, Eqn, M, Solver> AdjointOdeSolverMethod<'a, Eqn, Solver>
-    for ExplicitRk<'a, Eqn, M, crate::AdjointEquations<'a, Eqn, Solver>>
+impl<'a, Eqn, M, Solver, Aug2Eqn> AdjointOdeSolverMethod<'a, Eqn, Solver>
+    for ExplicitRk<'a, Eqn, M, crate::AdjointEquations<'a, Eqn, Solver>, Aug2Eqn>
 where
     Eqn: crate::OdeEquationsImplicitAdjoint + 'a,
     Solver: OdeSolverMethod<'a, Eqn>,
+    Aug2Eqn: AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
@@ -157,6 +158,17 @@ where
     /// The second augmented equations (see [AugmentedOdeEquations2]), if any.
     pub fn augmented2_eqn(&self) -> Option<&Aug2Eqn> {
         self.aug2.as_ref()
+    }
+
+    /// The state, the augmented equations and the second augmented equations, to change the
+    /// state with the equations (for example to make it consistent after a change), if the
+    /// solver has both augmented equations.
+    pub(crate) fn state_and_augmented_eqns_mut(
+        &mut self,
+    ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn, &mut Aug2Eqn)> {
+        let augmented_eqn = self.augmented_eqn.as_mut()?;
+        let aug2 = self.aug2.as_mut()?;
+        Some((self.rk.state_mut().as_mut(), augmented_eqn, aug2))
     }
 
     /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
@@ -669,10 +681,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 1094
+        number_of_calls: 189
         number_of_jac_muls: 0
         number_of_matrix_evals: 0
-        number_of_jac_adj_muls: 1243
+        number_of_jac_adj_muls: 167
         "###);
     }
 

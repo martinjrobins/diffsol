@@ -26,7 +26,7 @@ use super::config::BdfConfig;
 use super::jacobian_update::solve_with_jacobian_updates;
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time,
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
     AugmentedOdeSolverMethod,
 };
 use super::pi_controller::pi_controller_raw;
@@ -74,7 +74,6 @@ where
         self.s_op.as_mut().map(|op| &mut op.eqn)
     }
     fn state_and_augmented_eqn_mut(&mut self) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugEqn)> {
-        self.is_state_modified = true;
         let state = self.state.as_mut();
         let augmented_eqn = self.s_op.as_mut().map(|op| &mut op.eqn)?;
         Some((state, augmented_eqn))
@@ -93,11 +92,12 @@ where
 {
 }
 
-impl<'a, M, Eqn, LS, Solver> AdjointOdeSolverMethod<'a, Eqn, Solver>
-    for Bdf<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>>
+impl<'a, M, Eqn, LS, Solver, Aug2Eqn> AdjointOdeSolverMethod<'a, Eqn, Solver>
+    for Bdf<'a, Eqn, LS, M, crate::AdjointEquations<'a, Eqn, Solver>, Aug2Eqn>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
     Solver: OdeSolverMethod<'a, Eqn>,
+    Aug2Eqn: AugmentedOdeEquationsImplicit<Eqn> + AugmentedOdeEquations2<Eqn>,
     M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
     for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
@@ -105,8 +105,11 @@ where
     Eqn::V: DefaultDenseMatrix<T = Eqn::T>,
 {
     fn set_adjoint_atol(&mut self, atol: Eqn::V) {
-        // without a main equation, the nonlinear solves for the adjoint use `convergence`
+        // without a main equation, the nonlinear solves for the adjoint use `convergence`, and
+        // those of the second augmented equations (if any) use `s2_convergence`, with the same
+        // tolerance broadcast over their extra channels
         self.convergence.set_atol(atol.clone());
+        self.s2_convergence.set_atol(atol.clone());
         self.augmented_eqn_mut().unwrap().set_atol(atol);
     }
 }
@@ -174,6 +177,8 @@ pub struct Bdf<
     s2_predict: Eqn::V,
     /// step deltas of the state of the second augmented equations
     s2_deltas: Eqn::V,
+    /// step deltas of the output of the second augmented equations
+    sg2_deltas: Eqn::V,
     /// The U matrix of section 3.2 of [1], `(order+1) x (order+1)` on the host.
     /// Rebuilt only when the order changes.
     u: BdfMat<Eqn::T>,
@@ -185,7 +190,6 @@ pub struct Bdf<
     state: BdfState<Eqn::V, M>,
     tstop: Option<Eqn::T>,
     root_finder: Option<RootFinder<Eqn::V>>,
-    is_state_modified: bool,
     jacobian_update: JacobianUpdate<Eqn::T>,
     /// the step ended at a root or tstop, so the caller may still change h before the next step
     jacobian_check_pending: bool,
@@ -235,6 +239,7 @@ where
             s2_op,
             s2_predict: self.s2_predict.clone(),
             s2_deltas: self.s2_deltas.clone(),
+            sg2_deltas: self.sg2_deltas.clone(),
             nonlinear_solver,
             ode_problem: problem,
             convergence,
@@ -257,7 +262,6 @@ where
             state: self.state.clone(),
             tstop: self.tstop,
             root_finder: self.root_finder.clone(),
-            is_state_modified: self.is_state_modified,
             jacobian_update: self.jacobian_update.clone(),
             jacobian_check_pending: self.jacobian_check_pending,
             config: self.config.clone(),
@@ -346,6 +350,23 @@ where
         self.s2_op.as_ref().map(|op| op.eqn())
     }
 
+    /// The state was changed after its differences were made (see [BdfState::as_mut]), so the
+    /// next step makes the differences first order again.
+    fn is_state_modified(&self) -> bool {
+        !self.state.diff_initialised
+    }
+
+    /// The state, the augmented equations and the second augmented equations, to change the
+    /// state with the equations (for example to make it consistent after a change), if the
+    /// solver has both augmented equations.
+    pub(crate) fn state_and_augmented_eqns_mut(
+        &mut self,
+    ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn, &mut Aug2Eqn)> {
+        let augmented_eqn = self.s_op.as_mut().map(|op| &mut op.eqn)?;
+        let aug2 = self.s2_op.as_mut().map(|op| &mut op.eqn)?;
+        Some((self.state.as_mut(), augmented_eqn, aug2))
+    }
+
     /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
     /// augmented equations `aug2` (see [AugmentedOdeEquations2]), which the solver solves after
     /// `augmented_eqn` at each step.
@@ -423,7 +444,13 @@ where
         derivative_convergence.set_tolerance(options.derivative_solve_tolerance);
         derivative_convergence.set_max_iter(options.derivative_solve_max_iter);
         let s_convergence = derivative_convergence.clone();
-        let s2_convergence = derivative_convergence.clone();
+        // in an adjoint solve, the second augmented equations (μ) are adjoint equations as the
+        // first (λ), so they use the settings of the nonlinear solver, as λ does
+        let s2_convergence = if integrate_main_eqn {
+            derivative_convergence.clone()
+        } else {
+            convergence.clone()
+        };
 
         // The first update of a transposed solve in StepVjp::step_vjp often
         // has an initial transient, so mark this
@@ -471,7 +498,6 @@ where
 
         // init U matrix (deps only on order so need to update whenever order changes)
         let u = Self::_compute_r(state.order, Eqn::T::one());
-        let is_state_modified = false;
 
         Ok(Self {
             convergence,
@@ -482,6 +508,7 @@ where
             s2_op: None,
             s2_predict: Eqn::V::zeros(0, ctx.clone()),
             s2_deltas: Eqn::V::zeros(0, ctx.clone()),
+            sg2_deltas: Eqn::V::zeros(0, ctx.clone()),
             op,
             ode_problem: problem,
             nonlinear_solver,
@@ -510,7 +537,6 @@ where
             state,
             tstop: None,
             root_finder,
-            is_state_modified,
             jacobian_update: JacobianUpdate::new(&problem.ode_options),
             jacobian_check_pending: false,
             config,
@@ -566,6 +592,12 @@ where
                 ret.state.initialise_s2diff_to_first_order();
             }
             let aug2_ctx = aug2.aug_context().clone();
+            if let Some(out) = aug2.out() {
+                if !ret.state.sg2diff_initialised {
+                    ret.state.initialise_sg2diff_to_first_order();
+                }
+                ret.sg2_deltas = <Eqn::V as Vector>::zeros(out.nout(), aug2_ctx.clone());
+            }
             let mut bdf_callable = BdfCallable::new_no_jacobian(aug2, aug2_ctx.clone());
             bdf_callable.set_c(ret.state.h, ret.alpha[ret.state.order]);
             ret.s2_op = Some(bdf_callable);
@@ -724,6 +756,9 @@ where
             }
             if self.s2_op.is_some() {
                 Self::_update_diff_for_step_size(&ru, &mut self.state.s2diff, order);
+                if self.state.sg2diff.nrows() > 0 {
+                    Self::_update_diff_for_step_size(&ru, &mut self.state.sg2diff, order);
+                }
             }
         }
 
@@ -769,6 +804,22 @@ where
             self.alpha.as_slice(),
             state.order,
             &mut self.g_delta,
+        );
+    }
+
+    /// As [Self::calculate_sens_output_delta], for the output of the second augmented equations.
+    fn calculate_sens2_output_delta(&mut self) {
+        let state = &mut self.state;
+        let s2_op = self.s2_op.as_ref().unwrap();
+        let out = s2_op.eqn().out().unwrap();
+        out.call_inplace(&state.s2, self.t_predict, &mut state.dsg2);
+        s2_op.integrate_out(
+            &state.dsg2,
+            &state.sg2diff,
+            &self.gamma.as_slice()[1..],
+            self.alpha.as_slice(),
+            state.order,
+            &mut self.sg2_deltas,
         );
     }
 
@@ -820,8 +871,15 @@ where
                 Self::_update_diff(order, &self.sg_deltas, &mut state.sgdiff);
             }
         }
-        if self.s2_op.is_some() {
+        if let Some(s2_op) = self.s2_op.as_ref() {
             Self::_update_diff(order, &self.s2_deltas, &mut state.s2diff);
+            if s2_op.eqn().out().is_some() {
+                Self::_predict_using_diff(&mut state.sg2, &state.sg2diff, order);
+                state
+                    .sg2
+                    .axpy(Eqn::T::one(), &self.sg2_deltas, Eqn::T::one());
+                Self::_update_diff(order, &self.sg2_deltas, &mut state.sg2diff);
+            }
         }
     }
 
@@ -881,9 +939,7 @@ where
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         // check if the we are at tstop
         let state = &self.state;
-        let troundoff = <Eqn::T as FromPrimitive>::from_f64(100.0).unwrap()
-            * Eqn::T::EPSILON
-            * (abs(state.t) + abs(state.h));
+        let troundoff = tstop_roundoff(tstop, state.h);
         if abs(state.t - tstop) <= troundoff {
             self.state.t = tstop;
             self.tstop = None;
@@ -960,13 +1016,14 @@ where
                 self.state.initialise_sgdiff_to_first_order();
             }
         }
-        if self.s2_op.is_some() {
+        if let Some(s2_op) = self.s2_op.as_ref() {
             self.state.initialise_s2diff_to_first_order();
+            if s2_op.eqn().out().is_some() {
+                self.state.initialise_sg2diff_to_first_order();
+            }
         }
 
         self.u = Self::_compute_r(1, Eqn::T::one());
-
-        self.is_state_modified = false;
     }
 
     //interpolate solution at time values t* where t-h < t* < t
@@ -985,7 +1042,7 @@ where
         if s.len() == 0 {
             return Ok(());
         }
-        if !check_interpolate_time(t, ret, s, state.t, state.h, None, self.is_state_modified)? {
+        if !check_interpolate_time(t, ret, s, state.t, state.h, None, self.is_state_modified())? {
             return Ok(());
         }
         Self::interpolate_from_diff(t, diff, state.t, state.h, state.order, ret);
@@ -1258,9 +1315,13 @@ where
         let order = self.state.order;
         let s2_op = self.s2_op.as_mut().unwrap();
         {
-            let dy_new = self.op.as_ref().unwrap().tmp();
             let eqn = s2_op.eqn_mut();
-            eqn.update_rhs_out_state(&self.y_new, &dy_new, t_new);
+            // without the main equations (an adjoint solve) the second augmented equations get
+            // the forward state from elsewhere, as the first do
+            if let Some(op) = self.op.as_ref() {
+                let dy_new = op.tmp();
+                eqn.update_rhs_out_state(&self.y_new, &dy_new, t_new);
+            }
             eqn.update_aug_state(&self.state.s, None);
         }
         Self::_predict_aug(
@@ -1292,6 +1353,9 @@ where
             |s, state| s._jacobian_updates_at(c, state, None),
         )?;
         Self::_aug_deltas(&mut self.s2_deltas, &self.state.s2, &self.s2_predict);
+        if self.s2_op.as_ref().unwrap().eqn().out().is_some() {
+            self.calculate_sens2_output_delta();
+        }
         Ok(())
     }
 
@@ -1350,7 +1414,7 @@ where
 
     fn apply_reset(&mut self) -> Result<(), DiffsolError> {
         let problem = self.problem();
-        self.state.as_mut().apply_reset_with_mass::<LS, _>(problem)
+        self.state_mut().apply_reset_with_mass::<LS, _>(problem)
     }
 
     fn apply_reset_with_sens(&mut self, root_idx: usize) -> Result<(), DiffsolError>
@@ -1364,8 +1428,7 @@ where
             ));
         }
         let problem = self.problem();
-        self.state
-            .as_mut()
+        self.state_mut()
             .apply_reset_with_sens_mass::<LS, _>(problem, root_idx)
     }
 
@@ -1374,8 +1437,7 @@ where
         Eqn: crate::OdeEquationsImplicitHessian,
     {
         let problem = self.problem();
-        self.state
-            .as_mut()
+        self.state_mut()
             .apply_reset_with_sens2_mass::<LS, _>(problem, root_idx)
     }
 
@@ -1405,6 +1467,9 @@ where
             state.h, state.order, state.t
         );
         let old_order = self.state.order;
+        // a state that was changed (for example by a reset) after its differences were made
+        // has differences that do not agree with it (see [BdfState::as_mut]): the next step
+        // makes them first order, as after a change through [OdeSolverMethod::state_mut]
         self.state = state;
 
         if let Some(op) = self.op.as_mut() {
@@ -1420,6 +1485,14 @@ where
         // order might have changed
         if self.state.order != old_order {
             self.u = Self::_compute_r(self.state.order, Eqn::T::one());
+        }
+
+        // the root finder must start from the new state, not from the last step of the solver
+        // (for example when a replay solver moves to a checkpoint)
+        if let (Some(root_fn), Some(root_finder)) =
+            (self.ode_problem.eqn.root(), self.root_finder.as_ref())
+        {
+            root_finder.init(&root_fn, &self.state.y, self.state.t);
         }
 
         // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
@@ -1441,7 +1514,7 @@ where
             state.t,
             state.h,
             None,
-            self.is_state_modified,
+            self.is_state_modified(),
         )? {
             return Ok(());
         }
@@ -1459,7 +1532,7 @@ where
             state.t,
             state.h,
             None,
-            self.is_state_modified,
+            self.is_state_modified(),
         )? {
             return Ok(());
         }
@@ -1477,7 +1550,7 @@ where
             state.t,
             state.h,
             None,
-            self.is_state_modified,
+            self.is_state_modified(),
         )? {
             return Ok(());
         }
@@ -1515,19 +1588,18 @@ where
     }
 
     fn state_mut(&mut self) -> StateRefMut<'_, Eqn::V> {
-        self.is_state_modified = true;
         self.state.as_mut()
     }
 
     fn state_mut_back(&mut self, t: Eqn::T) -> Result<(), DiffsolError> {
-        let state = &mut self.state;
-        if self.is_state_modified {
-            if t != state.t {
+        if self.is_state_modified() {
+            if t != self.state.t {
                 return Err(ode_solver_error!(InterpolationTimeOutsideCurrentStep));
             }
             // already at the requested time, nothing to do
             return Ok(());
         }
+        let state = &mut self.state;
         let is_forward = state.h > Eqn::T::zero();
         if (is_forward && t > state.t) || (!is_forward && t < state.t) {
             return Err(ode_solver_error!(InterpolationTimeAfterCurrentTime));
@@ -1577,9 +1649,9 @@ where
             );
         }
         state.t = t;
-        // the state is no longer the end of the recorded step
-        state.last_step = None;
-        self.is_state_modified = true;
+        // the differences are for the old step, and the state is no longer the end of the
+        // recorded step
+        state.invalidate_diffs();
         Ok(())
     }
 
@@ -1628,7 +1700,7 @@ where
             }
         }
 
-        if self.is_state_modified {
+        if self.is_state_modified() {
             // reinitalise root finder if needed
             if let (Some(root_fn), Some(root_finder)) =
                 (problem.eqn.root(), self.root_finder.as_ref())
@@ -2479,6 +2551,48 @@ mod test {
         assert_eq!(solver.get_statistics().number_of_nonlinear_solver_fails, 0);
     }
 
+    /// A copy of the state that is changed and then given to another solver with
+    /// [OdeSolverMethod::set_state] gives the same solution as a change of the solver's own state
+    /// with [OdeSolverMethod::state_mut]: the differences of the copy are made first order
+    /// again, and the old differences are not used.
+    #[test]
+    fn bdf_set_state_after_change_of_state() {
+        let (problem, _) = exponential_decay_problem::<M>(false);
+        macro_rules! step_to {
+            ($solver:expr, $t:expr) => {{
+                $solver.set_stop_time($t).unwrap();
+                while !matches!($solver.step().unwrap(), OdeSolverStopReason::TstopReached) {}
+                $solver.state().y.clone_as_vec()
+            }};
+        }
+        // the decay is linear, so the doubled state and derivative are consistent
+        macro_rules! double {
+            ($state:expr) => {{
+                let state = $state;
+                *state.y *= scale(2.0);
+                *state.dy *= scale(2.0);
+            }};
+        }
+
+        let mut solver = problem.bdf::<LS>().unwrap();
+        step_to!(solver, 1.0);
+        let mut copy = solver.state_clone();
+        double!(solver.state_mut());
+        let expected = step_to!(solver, 2.0);
+
+        double!(copy.as_mut());
+        let mut other = problem.bdf::<LS>().unwrap();
+        step_to!(other, 0.5);
+        other.set_state(copy);
+        let y = step_to!(other, 2.0);
+        for (y, expected) in y.iter().zip(&expected) {
+            assert!(
+                (y - expected).abs() < 1e-6 * expected.abs(),
+                "{y} != {expected}"
+            );
+        }
+    }
+
     #[test]
     fn bdf_test_nalgebra_negative_exponential_decay() {
         let (problem, soln) = negative_exponential_decay_problem::<M>(false);
@@ -2702,10 +2816,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 531
+        number_of_calls: 208
         number_of_jac_muls: 2
         number_of_matrix_evals: 1
-        number_of_jac_adj_muls: 638
+        number_of_jac_adj_muls: 236
         "###);
     }
 
@@ -2918,10 +3032,10 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 146
-        number_of_jac_muls: 9
-        number_of_matrix_evals: 3
-        number_of_jac_adj_muls: 101
+        number_of_calls: 158
+        number_of_jac_muls: 15
+        number_of_matrix_evals: 5
+        number_of_jac_adj_muls: 119
         "###);
     }
 
@@ -2959,11 +3073,36 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 294
-        number_of_jac_muls: 9
-        number_of_matrix_evals: 3
-        number_of_jac_adj_muls: 396
+        number_of_calls: 163
+        number_of_jac_muls: 15
+        number_of_matrix_evals: 5
+        number_of_jac_adj_muls: 236
         "###);
+    }
+
+    /// With 600 data points of spacing 0.015, the backward pass sets its step size near t = 9,
+    /// where `tstop - t` has a rounding error of about `9 eps`, and keeps that step size to
+    /// t = 0. The last step then lands at about -6e-16. The roundoff tolerance of the stop time
+    /// must accept this step after it is taken, as it accepted it before.
+    #[test]
+    fn bdf_test_nalgebra_exponential_decay_algebraic_adjoint_dense_data_reaches_t0() {
+        let (problem, soln) = exponential_decay_with_algebraic_adjoint_problem::<M>(false);
+        let t1 = soln.solution_points.last().unwrap().t;
+        let n = 600;
+        let times = (1..=n)
+            .map(|i| t1 * i as f64 / n as f64)
+            .collect::<Vec<_>>();
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, y, _stop_reason) = s
+            .solve_dense_with_checkpointing(times.as_slice(), None)
+            .unwrap();
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
+            .unwrap();
+        let (state, _) = adjoint_solver
+            .solve_adjoint_backwards_pass(times.as_slice(), &[&y])
+            .unwrap();
+        assert_eq!(state.t, problem.t0);
     }
 
     #[cfg(feature = "diffsl-llvm")]
@@ -2989,21 +3128,21 @@ mod test {
         let mut s = problem.bdf::<LS>().unwrap();
         test_ode_solver(&mut s, soln, None, false, false);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
-        number_of_linear_solver_setups: 15
-        number_of_steps: 32
-        number_of_error_test_failures: 3
-        number_of_nonlinear_solver_iterations: 40
+        number_of_linear_solver_setups: 12
+        number_of_steps: 30
+        number_of_error_test_failures: 0
+        number_of_nonlinear_solver_iterations: 31
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
         number_of_linear_solver_setups_from_second_convergence_fail: 0
-        number_of_linear_solver_setups_from_error_test_fail: 3
+        number_of_linear_solver_setups_from_error_test_fail: 0
         number_of_linear_solver_setups_from_step_success: 11
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 44
-        number_of_jac_muls: 6
-        number_of_matrix_evals: 2
+        number_of_calls: 38
+        number_of_jac_muls: 9
+        number_of_matrix_evals: 3
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3021,21 +3160,21 @@ mod test {
         let mut s = problem.bdf_sens::<LS>().unwrap();
         test_ode_solver(&mut s, soln, None, false, true);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
-        number_of_linear_solver_setups: 24
-        number_of_steps: 46
-        number_of_error_test_failures: 8
-        number_of_nonlinear_solver_iterations: 126
+        number_of_linear_solver_setups: 12
+        number_of_steps: 36
+        number_of_error_test_failures: 0
+        number_of_nonlinear_solver_iterations: 73
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
         number_of_linear_solver_setups_from_second_convergence_fail: 0
-        number_of_linear_solver_setups_from_error_test_fail: 8
-        number_of_linear_solver_setups_from_step_success: 15
+        number_of_linear_solver_setups_from_error_test_fail: 0
+        number_of_linear_solver_setups_from_step_success: 11
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 67
-        number_of_jac_muls: 75
-        number_of_matrix_evals: 3
+        number_of_calls: 43
+        number_of_jac_muls: 58
+        number_of_matrix_evals: 5
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3059,16 +3198,16 @@ mod test {
         let mut s = problem.bdf_sens::<LS>().unwrap();
         test_ode_solver(&mut s, soln, None, false, true);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
-        number_of_linear_solver_setups: 24
-        number_of_steps: 46
-        number_of_error_test_failures: 8
-        number_of_nonlinear_solver_iterations: 126
+        number_of_linear_solver_setups: 12
+        number_of_steps: 36
+        number_of_error_test_failures: 0
+        number_of_nonlinear_solver_iterations: 73
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
         number_of_linear_solver_setups_from_second_convergence_fail: 0
-        number_of_linear_solver_setups_from_error_test_fail: 8
-        number_of_linear_solver_setups_from_step_success: 15
+        number_of_linear_solver_setups_from_error_test_fail: 0
+        number_of_linear_solver_setups_from_step_success: 11
         "###);
     }
 
@@ -3090,9 +3229,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 61
         ");
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 641
-        number_of_jac_muls: 39
-        number_of_matrix_evals: 13
+        number_of_calls: 644
+        number_of_jac_muls: 42
+        number_of_matrix_evals: 14
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3162,9 +3301,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 59
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 527
-        number_of_jac_muls: 681
-        number_of_matrix_evals: 21
+        number_of_calls: 530
+        number_of_jac_muls: 690
+        number_of_matrix_evals: 23
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3187,9 +3326,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 61
         ");
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 641
-        number_of_jac_muls: 40
-        number_of_matrix_evals: 13
+        number_of_calls: 644
+        number_of_jac_muls: 43
+        number_of_matrix_evals: 14
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3343,14 +3482,14 @@ mod test {
         let mut s = problem.bdf::<FaerSparseLU<f64>>().unwrap();
         test_ode_solver(&mut s, soln, None, false, false);
         insta::assert_yaml_snapshot!(s.get_statistics(), @"
-        number_of_linear_solver_setups: 42
-        number_of_steps: 161
+        number_of_linear_solver_setups: 41
+        number_of_steps: 146
         number_of_error_test_failures: 0
-        number_of_nonlinear_solver_iterations: 348
-        number_of_nonlinear_solver_fails: 14
+        number_of_nonlinear_solver_iterations: 298
+        number_of_nonlinear_solver_fails: 13
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 13
-        number_of_linear_solver_setups_from_second_convergence_fail: 1
+        number_of_linear_solver_setups_from_second_convergence_fail: 0
         number_of_linear_solver_setups_from_error_test_fail: 0
         number_of_linear_solver_setups_from_step_success: 27
         ");
@@ -3711,6 +3850,35 @@ mod test {
         test_solve_with_reset(solver, &soln, 100.0);
     }
 
+    /// A reset applied directly after `step()` returns a root, with no `state_mut_back`, changes
+    /// the state at the end of the step. The next step must start from the state after the reset,
+    /// and not from the differences of the step before it.
+    #[test]
+    fn test_apply_reset_after_step_bdf() {
+        use crate::ode_equations::test_models::exponential_decay::exponential_decay_with_reset_problem;
+        let (problem, _soln) = exponential_decay_with_reset_problem::<M>();
+        let mut solver = problem.bdf::<LS>().unwrap();
+        loop {
+            if let OdeSolverStopReason::RootFound(_, _) = solver.step().unwrap() {
+                break;
+            }
+        }
+        solver.apply_reset().unwrap();
+        let t_reset = solver.state().t;
+        assert_eq!(solver.state().y[0], 0.4);
+        let t_stop = t_reset + 1.0;
+        solver.set_stop_time(t_stop).unwrap();
+        while solver.step().unwrap() != OdeSolverStopReason::TstopReached {}
+        let y_expect = 0.4 * (-0.1f64).exp();
+        for i in 0..2 {
+            let y = solver.state().y[i];
+            assert!(
+                (y - y_expect).abs() < 1e-4 * y_expect,
+                "y[{i}] = {y}, expected {y_expect}"
+            );
+        }
+    }
+
     /// Test that `solve_dense()` applies resets and continues to the final evaluation time.
     #[test]
     fn test_solve_dense_with_reset_bdf() {
@@ -3729,6 +3897,86 @@ mod test {
         let (problem, soln) = exponential_decay_with_reset_problem_sens::<M>();
         let solver = problem.bdf_sens::<LS>().unwrap();
         test_solve_dense_sensitivities_with_reset(solver, &soln);
+    }
+
+    /// The adjoint reset does not support a mass matrix: the backward pass must fail before it
+    /// solves the adjoint equations, and not at the first reset.
+    #[test]
+    fn test_solve_adjoint_with_reset_and_mass_fails_early_bdf() {
+        use crate::ode_equations::test_models::exponential_decay::exponential_decay_with_single_reset_root_problem_adjoint_with_mass;
+        let problem = exponential_decay_with_single_reset_root_problem_adjoint_with_mass::<M>();
+        let t_eval = [5.0, 10.0];
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, y, _stop_reason) =
+            s.solve_dense_with_checkpointing(&t_eval, None).unwrap();
+        assert!(
+            checkpointer.len() > 1,
+            "the forward solve must apply a reset"
+        );
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
+            .unwrap();
+        let before = problem.eqn.rhs().statistics();
+        let Err(err) = adjoint_solver.solve_adjoint_backwards_pass(&t_eval, &[&y]) else {
+            panic!("the backward pass must fail");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::DiffsolError::OdeSolverError(
+                    crate::error::OdeSolverError::MassMatrixNotSupported
+                )
+            ),
+            "{err:?}"
+        );
+        let after = problem.eqn.rhs().statistics();
+        assert_eq!(after.number_of_jac_adj_muls, before.number_of_jac_adj_muls);
+    }
+
+    /// The dense forward solve writes the output at a root time before it applies the reset, so
+    /// the adjoint must apply the data at that time on the same side of the reset. Here
+    /// `y' = -k y`, `y(0) = 1`, the root is at `y = 0.5` and the reset adds `2r`. The cost is the
+    /// output `y_0` at the root time `t_r`, before the reset: at fixed `t_r` its gradient is
+    /// `(-t_r exp(-k t_r), 0) = (-t_r / 2, 0)`.
+    #[test]
+    fn test_solve_adjoint_data_at_reset_time_bdf() {
+        let (problem, _soln) = exponential_decay_with_single_reset_root_problem_adjoint::<M>(false);
+        let t_final = 1.5 * f64::ln(2.0) / 0.1;
+        // the forward solve takes the same steps for the same final time: find the root time
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, _y, _stop_reason) =
+            s.solve_dense_with_checkpointing(&[t_final], None).unwrap();
+        let t_root = checkpointer[0].last_checkpoint().as_ref().t;
+        assert!((t_root - f64::ln(2.0) / 0.1).abs() < 1e-3);
+
+        let t_eval = [t_root, t_final];
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, y, _stop_reason) =
+            s.solve_dense_with_checkpointing(&t_eval, None).unwrap();
+        assert_eq!(checkpointer.len(), 2);
+        assert_eq!(checkpointer[0].last_checkpoint().as_ref().t, t_root);
+        // the output at the root time is the value before the reset
+        assert!((y[(0, 0)] - 0.5).abs() < 1e-4, "{}", y[(0, 0)]);
+
+        let mut dgdu = y.clone();
+        dgdu[(0, 0)] = 1.0;
+        dgdu[(0, 1)] = 0.0;
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
+            .unwrap();
+        let (state, _) = adjoint_solver
+            .solve_adjoint_backwards_pass(&t_eval, &[&dgdu])
+            .unwrap();
+        let sg = state.as_ref().sg;
+        let expect = [-t_root / 2.0, 0.0];
+        for i in 0..2 {
+            assert!(
+                (sg[i] - expect[i]).abs() < 1e-3 * (1.0 + expect[i].abs()),
+                "gradient {i}: {} != {}",
+                sg[i],
+                expect[i]
+            );
+        }
     }
 
     #[test]

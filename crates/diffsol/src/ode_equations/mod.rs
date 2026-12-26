@@ -5,9 +5,10 @@ use crate::{
     NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
     Op, Scalar, StochOp, UnitCallable, Vector, VectorIndex,
 };
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Zero};
 use serde::Serialize;
 
+pub mod adjoint2_equations;
 pub mod adjoint_equations;
 #[cfg(feature = "diffsl")]
 pub mod diffsl;
@@ -118,6 +119,12 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
     }
 }
 
+/// The step `e = (1 + |t|) * EPSILON^(1/3)` of [one_sided_time_derivative] at `t`. The finite
+/// difference evaluates at `t + e` and `t + 2 e` (or `t - e` and `t - 2 e`).
+pub(crate) fn one_sided_time_step<T: Scalar>(t: T) -> T {
+    (T::one() + t.abs()) * T::EPSILON.cbrt()
+}
+
 /// The second-order one-sided finite difference of [AugmentedOdeEquations::rhs_total_time_derivative]:
 /// `w = (-3 r(t) + 4 r(t + e) - r(t + 2e)) / 2e`, with the step `e = (1 + |t|) * EPSILON^(1/3)` in
 /// the direction of the sign of `h`. `eval(c, out)` writes `r(t + c)` into `out`. The last call
@@ -130,7 +137,7 @@ pub(crate) fn one_sided_time_derivative<V: Vector>(
     mut eval: impl FnMut(V::T, &mut V),
 ) {
     let one = V::T::one();
-    let mut eps = (one + t.abs()) * V::T::EPSILON.cbrt();
+    let mut eps = one_sided_time_step(t);
     if h < V::T::zero() {
         eps = -eps;
     }
@@ -168,9 +175,12 @@ pub(crate) fn augmented_channel<V: Vector>(src: &V, nchannels: usize, i: usize, 
 /// rhs, the solver calls [AugmentedOdeEquations::update_rhs_out_state] with the state of the
 /// main equations, and [Self::update_aug_state] with the state of the first augmented equations.
 ///
-/// The solvers do not support an output ([OdeEquations::out]) or error control
-/// ([AugmentedOdeEquations::include_in_error_control]) for these equations, and the main
-/// equations must be integrated ([AugmentedOdeEquations::integrate_main_eqn]).
+/// The solvers do not support error control ([AugmentedOdeEquations::include_in_error_control])
+/// for these equations. An output ([OdeEquations::out]) is integrated into `sg2` of the state.
+/// These equations must integrate the main equations
+/// ([AugmentedOdeEquations::integrate_main_eqn]) if and only if the first augmented equations
+/// do: the forward second-order sensitivities do, and the second-order adjoint (see
+/// [crate::Adjoint2Equations]) does not.
 pub trait AugmentedOdeEquations2<Eqn: OdeEquations>: AugmentedOdeEquations<Eqn> {
     /// Update the equations for a new state `s` of the first augmented equations. `ds` is the
     /// time derivative of `s`, if it is known. It is necessary only for
@@ -576,25 +586,33 @@ impl<T> OdeEquationsImplicitHessian for T where
 /// [ConstantOpSensHessianAdjoint]. The forward sensitivities are also necessary, because the
 /// second-order adjoint uses the sensitivities of the forward solution. The mass matrix must not
 /// depend on the parameters. The root and reset functions get no second-order bounds.
-pub trait OdeEquationsImplicitSecondOrderAdjoint: OdeEquationsImplicitSens
+pub trait OdeEquationsImplicitSecondOrderAdjoint: OdeEquationsImplicitHessian
     + OdeEquationsImplicitAdjoint<
         Rhs: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
                  + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
         Out: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
                  + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
         Init: ConstantOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+        Root: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
+                  + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+        Reset: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
+                   + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     >
 {
 }
 
 impl<T> OdeEquationsImplicitSecondOrderAdjoint for T where
-    T: OdeEquationsImplicitSens
+    T: OdeEquationsImplicitHessian
         + OdeEquationsImplicitAdjoint<
             Rhs: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
                      + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
             Out: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
                      + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
             Init: ConstantOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+            Root: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
+                      + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+            Reset: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
+                       + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         >
 {
 }

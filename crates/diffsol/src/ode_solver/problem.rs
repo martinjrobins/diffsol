@@ -2,12 +2,13 @@ use num_traits::FromPrimitive;
 use std::{cell::RefCell, rc::Rc};
 
 use crate::{
-    error::DiffsolError, vector::Vector, AdjointContext, AdjointEquations, AugmentedOdeEquations,
-    AugmentedOdeEquationsImplicit, BacktrackingLineSearch, Bdf, BdfState, CheckpointingPath,
-    Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixRef, OdeEquations,
-    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
-    OdeEquationsImplicitHessian, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverState, Op,
-    RkState, Scalar, Sdirk, Sens2Equations, SensEquations, Tableau, VectorRef,
+    error::DiffsolError, vector::Vector, Adjoint2Equations, AdjointContext, AdjointEquations,
+    AugmentedOdeEquations, AugmentedOdeEquationsImplicit, BacktrackingLineSearch, Bdf, BdfState,
+    CheckpointingPath, Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver,
+    MatrixRef, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeSolverMethod,
+    OdeSolverState, Op, RkState, Scalar, Sdirk, Sens2Equations, SensEquations, Tableau, VectorRef,
 };
 
 /// Options for the initial condition solver used to find consistent initial conditions
@@ -27,9 +28,6 @@ pub struct InitialConditionSolverOptions<T: Scalar> {
     pub step_reduction_factor: T,
     /// Armijo constant for the linesearch (default: 1e-4)
     pub armijo_constant: T,
-    /// also calculate the consistent time derivative of the algebraic states (and of the
-    /// algebraic part of the sensitivities). If false, it is set to zero (default: false)
-    pub set_alg_dv: bool,
 }
 
 impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
@@ -41,7 +39,6 @@ impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
             max_newton_iterations: 10,
             step_reduction_factor: T::from_f64(0.5).unwrap(),
             armijo_constant: T::from_f64(1e-4).unwrap(),
-            set_alg_dv: false,
         }
     }
 }
@@ -694,7 +691,6 @@ where
             .clone_with_nbatch(self.context().nbatch() * nout)?;
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &self.eqn,
-            self.t0,
             checkpointer,
             solver,
             nout,
@@ -1514,6 +1510,302 @@ where
         let tableau = Tableau::<Eqn::T>::tsit45();
         let state = self.rk_state_sens2(&tableau)?;
         self.explicit_rk_solver_sens2(state, tableau)
+    }
+}
+
+macro_rules! sdirk_solver_adjoint2_from_tableau {
+    ($method_solver_adjoint2:ident, $tableau:ident) => {
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
+            "first- and second-order adjoint equations (see [`Self::bdf_solver_adjoint2`]).")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_solver_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+            &'a self,
+            checkpointer: CheckpointingPath<Eqn, S::State>,
+            solver: Option<S>,
+            nout_override: Option<usize>,
+        ) -> Result<
+            Sdirk<
+                'a,
+                Eqn,
+                LS,
+                <Eqn::V as DefaultDenseMatrix>::M,
+                AdjointEquations<'a, Eqn, S>,
+                Adjoint2Equations<'a, Eqn, S>,
+            >,
+            DiffsolError,
+        > {
+            self.sdirk_solver_adjoint2::<LS, _>(
+                Tableau::<Eqn::T>::$tableau(),
+                checkpointer,
+                solver,
+                nout_override,
+            )
+        }
+    };
+}
+
+/// Solvers of the second-order adjoint (Hessian-vector products), see [`Adjoint2Equations`].
+impl<Eqn> OdeSolverProblem<Eqn>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
+    /// Create the first-order ([`AdjointEquations`]) and second-order ([`Adjoint2Equations`])
+    /// adjoint equations, which share one context of the forward solution. The arguments are as
+    /// for [`Self::adjoint_equations`]; make the checkpoints with
+    /// [`crate::SensitivitiesOdeSolverMethod::solve_with_sens_checkpointing`].
+    #[allow(clippy::type_complexity)]
+    pub fn adjoint2_equations<'a, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        checkpointer: CheckpointingPath<Eqn, S::State>,
+        solver: Option<S>,
+        nout_override: Option<usize>,
+    ) -> Result<(AdjointEquations<'a, Eqn, S>, Adjoint2Equations<'a, Eqn, S>), DiffsolError> {
+        // a replay solver rebuilds the interpolation of a segment with its own steps, so it must
+        // solve the forward sensitivities too, or the sensitivities stay at their checkpoint values
+        if solver
+            .as_ref()
+            .is_some_and(|solver| solver.state().s.len() == 0)
+        {
+            return Err(DiffsolError::Other(
+                "The replay solver does not solve the forward sensitivities (use a solver from bdf_sens or a similar constructor)".to_string(),
+            ));
+        }
+        let adjoint_eqn = self.adjoint_equations(checkpointer, solver, nout_override)?;
+        if !adjoint_eqn.has_forward_sens() {
+            return Err(DiffsolError::Other(
+                "The checkpoints do not hold the forward sensitivities (use solve_with_sens_checkpointing for the forward solve)".to_string(),
+            ));
+        }
+        let adjoint2_eqn =
+            Adjoint2Equations::new(self, adjoint_eqn.context().clone(), self.integrate_out)?;
+        Ok((adjoint_eqn, adjoint2_eqn))
+    }
+
+    /// Set the initial step size of a new adjoint state: from the last forward step `h` (or the
+    /// problem's initial step size), negative, and capped by the options.
+    fn set_step_size_adjoint2<State: OdeSolverState<Eqn::V>>(
+        &self,
+        mut state: State,
+        h: Option<Eqn::T>,
+        order: usize,
+    ) -> Result<State, DiffsolError> {
+        let h = -h.unwrap_or(self.h0);
+        state
+            .as_mut()
+            // see the comment in `bdf_state_adjoint`
+            .set_step_size(h, &self.atol, self.rtol, &self.eqn, order);
+        state.as_mut().cap_initial_step_size(&self.ode_options)?;
+        Ok(state)
+    }
+
+    /// Make a new adjoint state consistent if there is a mass matrix (with no mass matrix it
+    /// already is), then set its step size (see [Self::set_step_size_adjoint2]).
+    fn initialise_state_adjoint2<'a, LS, S, State>(
+        &'a self,
+        mut state: State,
+        h: Option<Eqn::T>,
+        adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
+        adjoint2_eqn: &mut Adjoint2Equations<'a, Eqn, S>,
+        order: usize,
+    ) -> Result<State, DiffsolError>
+    where
+        LS: LinearSolver<Eqn::M>,
+        S: OdeSolverMethod<'a, Eqn>,
+        State: OdeSolverState<Eqn::V>,
+    {
+        if self.eqn.mass().is_some() {
+            state.as_mut().set_consistent::<LS, _>(self)?;
+            state
+                .as_mut()
+                .set_consistent_augmented::<LS, _, _>(self, adjoint_eqn)?;
+            state
+                .as_mut()
+                .set_consistent_augmented2::<LS, _, _>(self, adjoint2_eqn)?;
+        }
+        self.set_step_size_adjoint2(state, h, order)
+    }
+
+    /// Create a new BDF state for the backwards solve of the first- and second-order adjoint
+    /// equations (see [`Self::bdf_state_adjoint`]).
+    pub fn bdf_state_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
+        adjoint2_eqn: &mut Adjoint2Equations<'a, Eqn, S>,
+    ) -> Result<BdfState<Eqn::V>, DiffsolError> {
+        let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
+        let state =
+            BdfState::new_without_initialise_augmented2_at(self, adjoint_eqn, adjoint2_eqn, t)?;
+        self.initialise_state_adjoint2::<LS, _, _>(state, h, adjoint_eqn, adjoint2_eqn, 1)
+    }
+
+    /// Create a new BDF solver instance for the backwards solve of the first- and second-order
+    /// adjoint equations, with a caller-supplied state (see [`Self::bdf_solver_adjoint_from_state`]).
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_adjoint2_from_state<
+        'a,
+        LS: LinearSolver<Eqn::M>,
+        S: OdeSolverMethod<'a, Eqn>,
+    >(
+        &'a self,
+        state: BdfState<Eqn::V>,
+        adjoint_eqn: AdjointEquations<'a, Eqn, S>,
+        adjoint2_eqn: Adjoint2Equations<'a, Eqn, S>,
+    ) -> Result<
+        Bdf<
+            'a,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            AdjointEquations<'a, Eqn, S>,
+            Adjoint2Equations<'a, Eqn, S>,
+        >,
+        DiffsolError,
+    > {
+        Bdf::new_augmented2(state, self, adjoint_eqn, adjoint2_eqn, LS::default())
+    }
+
+    /// Create a new BDF solver instance for the backwards solve of the first- and second-order
+    /// adjoint equations, for the gradient and the Hessian-vector products of a loss (see
+    /// [`crate::Adjoint2OdeSolverMethod::solve_adjoint2_backwards_pass`]).
+    ///
+    /// The arguments are as for [`Self::bdf_solver_adjoint`]. The checkpoints must hold the
+    /// forward sensitivities: make them with
+    /// [`crate::SensitivitiesOdeSolverMethod::solve_with_sens_checkpointing`] (or the dense
+    /// form), with the same sensitivity directions as this problem. The replay solver must also
+    /// solve the forward sensitivities: use the solver of the forward solve.
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        checkpointer: CheckpointingPath<Eqn, S::State>,
+        solver: Option<S>,
+        nout_override: Option<usize>,
+    ) -> Result<
+        Bdf<
+            'a,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            AdjointEquations<'a, Eqn, S>,
+            Adjoint2Equations<'a, Eqn, S>,
+        >,
+        DiffsolError,
+    > {
+        let (mut adjoint_eqn, mut adjoint2_eqn) =
+            self.adjoint2_equations(checkpointer, solver, nout_override)?;
+        let state = self.bdf_state_adjoint2::<LS, _>(&mut adjoint_eqn, &mut adjoint2_eqn)?;
+        self.bdf_solver_adjoint2_from_state::<LS, _>(state, adjoint_eqn, adjoint2_eqn)
+    }
+
+    /// Create a new SDIRK solver instance with a custom tableau for the backwards solve of the
+    /// first- and second-order adjoint equations (see [`Self::bdf_solver_adjoint2`]).
+    #[allow(clippy::type_complexity)]
+    pub fn sdirk_solver_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        tableau: Tableau<Eqn::T>,
+        checkpointer: CheckpointingPath<Eqn, S::State>,
+        solver: Option<S>,
+        nout_override: Option<usize>,
+    ) -> Result<
+        Sdirk<
+            'a,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            AdjointEquations<'a, Eqn, S>,
+            Adjoint2Equations<'a, Eqn, S>,
+        >,
+        DiffsolError,
+    > {
+        let (mut adjoint_eqn, mut adjoint2_eqn) =
+            self.adjoint2_equations(checkpointer, solver, nout_override)?;
+        let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
+        let state = RkState::<Eqn::V>::new_without_initialise_augmented2_at(
+            self,
+            &mut adjoint_eqn,
+            &mut adjoint2_eqn,
+            t,
+        )?;
+        let state = self.initialise_state_adjoint2::<LS, _, _>(
+            state,
+            h,
+            &mut adjoint_eqn,
+            &mut adjoint2_eqn,
+            tableau.order(),
+        )?;
+        Sdirk::new_augmented2(
+            self,
+            state,
+            tableau,
+            LS::default(),
+            adjoint_eqn,
+            adjoint2_eqn,
+        )
+    }
+
+    sdirk_solver_adjoint2_from_tableau!(tr_bdf2_solver_adjoint2, tr_bdf2);
+    sdirk_solver_adjoint2_from_tableau!(esdirk34_solver_adjoint2, esdirk34);
+
+    /// Create a new explicit Runge-Kutta solver instance with a custom tableau for the backwards
+    /// solve of the first- and second-order adjoint equations (see
+    /// [`Self::bdf_solver_adjoint2`]). The problem must have no mass matrix.
+    #[allow(clippy::type_complexity)]
+    pub fn explicit_rk_solver_adjoint2<'a, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        tableau: Tableau<Eqn::T>,
+        checkpointer: CheckpointingPath<Eqn, S::State>,
+        solver: Option<S>,
+        nout_override: Option<usize>,
+    ) -> Result<
+        ExplicitRk<
+            'a,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            AdjointEquations<'a, Eqn, S>,
+            Adjoint2Equations<'a, Eqn, S>,
+        >,
+        DiffsolError,
+    > {
+        let (mut adjoint_eqn, mut adjoint2_eqn) =
+            self.adjoint2_equations(checkpointer, solver, nout_override)?;
+        let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
+        let state = RkState::<Eqn::V>::new_without_initialise_augmented2_at(
+            self,
+            &mut adjoint_eqn,
+            &mut adjoint2_eqn,
+            t,
+        )?;
+        // an explicit solver needs no mass matrix, so the state is consistent
+        let state = self.set_step_size_adjoint2(state, h, tableau.order())?;
+        ExplicitRk::new_augmented2(self, state, tableau, adjoint_eqn, adjoint2_eqn)
+    }
+
+    /// Create a new TSIT45 explicit Runge-Kutta solver instance for the backwards solve of the
+    /// first- and second-order adjoint equations (see [`Self::bdf_solver_adjoint2`]).
+    #[allow(clippy::type_complexity)]
+    pub fn tsit45_solver_adjoint2<'a, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        checkpointer: CheckpointingPath<Eqn, S::State>,
+        solver: Option<S>,
+        nout_override: Option<usize>,
+    ) -> Result<
+        ExplicitRk<
+            'a,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            AdjointEquations<'a, Eqn, S>,
+            Adjoint2Equations<'a, Eqn, S>,
+        >,
+        DiffsolError,
+    > {
+        self.explicit_rk_solver_adjoint2(
+            Tableau::<Eqn::T>::tsit45(),
+            checkpointer,
+            solver,
+            nout_override,
+        )
     }
 }
 
