@@ -7,11 +7,13 @@ use std::{
 };
 
 use crate::{
-    error::DiffsolError, op::nonlinear_op::NonLinearOpJacobian, AugmentedOdeEquations,
-    CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp, LinearOpTranspose,
-    Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
-    OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod, OdeSolverProblem,
-    OdeSolverState, Op, Vector,
+    error::DiffsolError,
+    ode_equations::{one_sided_time_derivative, one_sided_time_step},
+    op::nonlinear_op::NonLinearOpJacobian,
+    AugmentedOdeEquations, CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp,
+    LinearOpTranspose, Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
+    OdeEquations, OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod,
+    OdeSolverProblem, OdeSolverState, Op, Vector,
 };
 
 pub struct AdjointContext<'a, Eqn, State, Method>
@@ -92,6 +94,23 @@ where
 
     fn active_checkpointer(&self) -> &crate::Checkpointing<Eqn, State> {
         &self.checkpointers[self.active_checkpointer]
+    }
+
+    /// The direction for the one-sided finite difference in time at `t` (see
+    /// [crate::AugmentedOdeEquations::rhs_total_time_derivative]): the direction of `h`, unless
+    /// the difference then leaves the active segment of the checkpoints, where the forward
+    /// solution is not known. For example, at the start of a segment the backward pass (with
+    /// `h < 0`) must take the difference forwards.
+    pub(crate) fn time_derivative_direction(&self, t: Eqn::T, h: Eqn::T) -> Eqn::T {
+        let c = self.active_checkpointer();
+        let span = (Eqn::T::one() + Eqn::T::one()) * one_sided_time_step(t) + c.roundoff(t);
+        if h < Eqn::T::zero() && t - span < c.first_t() {
+            Eqn::T::one()
+        } else if h > Eqn::T::zero() && t + span > c.end_t() {
+            -Eqn::T::one()
+        } else {
+            h
+        }
     }
 
     pub(crate) fn pop_last_checkpointing(&mut self) -> Option<crate::Checkpointing<Eqn, State>> {
@@ -928,6 +947,25 @@ where
 
     fn integrate_main_eqn(&self) -> bool {
         false
+    }
+
+    /// The rhs interpolates the forward solution at each `t`, so the finite difference must stay
+    /// in the active segment of the checkpoints: it goes in the direction of `h`, unless that
+    /// leaves the segment (for example at the start of a segment in the backward pass).
+    fn rhs_total_time_derivative(
+        &mut self,
+        _y: &Eqn::V,
+        _dy: &Eqn::V,
+        s: &Eqn::V,
+        t: Eqn::T,
+        h: Eqn::T,
+        w: &mut Eqn::V,
+        r: &mut Eqn::V,
+    ) {
+        let h = self.context.borrow().time_derivative_direction(t, h);
+        one_sided_time_derivative(t, h, w, r, |c, out| {
+            self.rhs().call_inplace(s, t + c, out);
+        });
     }
 }
 

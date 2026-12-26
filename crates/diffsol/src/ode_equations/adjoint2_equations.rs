@@ -723,7 +723,8 @@ where
 
     /// The forward state and sensitivities are from the checkpoints at `t + c`, and `λ` moves
     /// along its time derivative (set with [AugmentedOdeEquations2::update_aug_state]), because
-    /// the rhs depends on it.
+    /// the rhs depends on it. As for [crate::AdjointEquations], the difference stays in the
+    /// active segment of the checkpoints.
     fn rhs_total_time_derivative(
         &mut self,
         _y: &Eqn::V,
@@ -734,6 +735,12 @@ where
         w: &mut Eqn::V,
         r: &mut Eqn::V,
     ) {
+        // the forward solution is only known in the active segment of the checkpoints
+        let h = self
+            .context
+            .forward
+            .borrow()
+            .time_derivative_direction(t, h);
         let lambda = self.context.lambda();
         one_sided_time_derivative(t, h, w, r, |c, out| {
             self.context.shift_lambda(&lambda, c);

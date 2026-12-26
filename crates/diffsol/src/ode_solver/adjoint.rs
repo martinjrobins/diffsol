@@ -146,13 +146,17 @@ where
                         integrate_delta_g.integrate_delta_g(solver, dgdu_i)?;
                         // the jump changes s, so calculate ds and dsg again: the first step
                         // after the jump uses them (BDF, and Runge-Kutta methods with an
-                        // explicit first stage)
+                        // explicit first stage). The consistent ds_v of a DAE costs a Jacobian
+                        // and a factorisation at each data point, which can double the cost of
+                        // the backward pass, and it is only the start of the next step: ds_v is
+                        // set to 0
                         let problem = solver.problem();
                         let (mut state, adjoint_eqn) =
                             solver.state_and_augmented_eqn_mut().unwrap();
-                        state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                        state.set_consistent_augmented_with::<<Eqn::M as DefaultSolver>::LS, _, _>(
                             problem,
                             adjoint_eqn,
+                            false,
                         )
                     }
                     None => Ok(()),

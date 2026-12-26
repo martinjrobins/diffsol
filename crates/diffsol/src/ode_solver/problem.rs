@@ -28,9 +28,6 @@ pub struct InitialConditionSolverOptions<T: Scalar> {
     pub step_reduction_factor: T,
     /// Armijo constant for the linesearch (default: 1e-4)
     pub armijo_constant: T,
-    /// also calculate the consistent time derivative of the algebraic states (and of the
-    /// algebraic part of the sensitivities). If false, it is set to zero (default: false)
-    pub set_alg_dv: bool,
 }
 
 impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
@@ -42,7 +39,6 @@ impl<T: Scalar> Default for InitialConditionSolverOptions<T> {
             max_newton_iterations: 10,
             step_reduction_factor: T::from_f64(0.5).unwrap(),
             armijo_constant: T::from_f64(1e-4).unwrap(),
-            set_alg_dv: false,
         }
     }
 }

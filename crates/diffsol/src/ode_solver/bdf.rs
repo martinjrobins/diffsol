@@ -3040,10 +3040,10 @@ mod test {
             .unwrap();
         test_adjoint(adjoint_solver, dgdu, 40.0);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 146
-        number_of_jac_muls: 9
-        number_of_matrix_evals: 3
-        number_of_jac_adj_muls: 101
+        number_of_calls: 158
+        number_of_jac_muls: 15
+        number_of_matrix_evals: 5
+        number_of_jac_adj_muls: 119
         "###);
     }
 
@@ -3081,10 +3081,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 158
-        number_of_jac_muls: 9
-        number_of_matrix_evals: 3
-        number_of_jac_adj_muls: 231
+        number_of_calls: 163
+        number_of_jac_muls: 15
+        number_of_matrix_evals: 5
+        number_of_jac_adj_muls: 236
         "###);
     }
 
@@ -3111,21 +3111,21 @@ mod test {
         let mut s = problem.bdf::<LS>().unwrap();
         test_ode_solver(&mut s, soln, None, false, false);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
-        number_of_linear_solver_setups: 15
-        number_of_steps: 32
-        number_of_error_test_failures: 3
-        number_of_nonlinear_solver_iterations: 40
+        number_of_linear_solver_setups: 12
+        number_of_steps: 30
+        number_of_error_test_failures: 0
+        number_of_nonlinear_solver_iterations: 31
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
         number_of_linear_solver_setups_from_second_convergence_fail: 0
-        number_of_linear_solver_setups_from_error_test_fail: 3
+        number_of_linear_solver_setups_from_error_test_fail: 0
         number_of_linear_solver_setups_from_step_success: 11
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 44
-        number_of_jac_muls: 6
-        number_of_matrix_evals: 2
+        number_of_calls: 38
+        number_of_jac_muls: 9
+        number_of_matrix_evals: 3
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3143,21 +3143,21 @@ mod test {
         let mut s = problem.bdf_sens::<LS>().unwrap();
         test_ode_solver(&mut s, soln, None, false, true);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
-        number_of_linear_solver_setups: 24
-        number_of_steps: 46
-        number_of_error_test_failures: 8
-        number_of_nonlinear_solver_iterations: 126
+        number_of_linear_solver_setups: 12
+        number_of_steps: 36
+        number_of_error_test_failures: 0
+        number_of_nonlinear_solver_iterations: 73
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
         number_of_linear_solver_setups_from_second_convergence_fail: 0
-        number_of_linear_solver_setups_from_error_test_fail: 8
-        number_of_linear_solver_setups_from_step_success: 15
+        number_of_linear_solver_setups_from_error_test_fail: 0
+        number_of_linear_solver_setups_from_step_success: 11
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 67
-        number_of_jac_muls: 75
-        number_of_matrix_evals: 3
+        number_of_calls: 43
+        number_of_jac_muls: 58
+        number_of_matrix_evals: 5
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3181,16 +3181,16 @@ mod test {
         let mut s = problem.bdf_sens::<LS>().unwrap();
         test_ode_solver(&mut s, soln, None, false, true);
         insta::assert_yaml_snapshot!(s.get_statistics(), @r###"
-        number_of_linear_solver_setups: 24
-        number_of_steps: 46
-        number_of_error_test_failures: 8
-        number_of_nonlinear_solver_iterations: 126
+        number_of_linear_solver_setups: 12
+        number_of_steps: 36
+        number_of_error_test_failures: 0
+        number_of_nonlinear_solver_iterations: 73
         number_of_nonlinear_solver_fails: 0
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 0
         number_of_linear_solver_setups_from_second_convergence_fail: 0
-        number_of_linear_solver_setups_from_error_test_fail: 8
-        number_of_linear_solver_setups_from_step_success: 15
+        number_of_linear_solver_setups_from_error_test_fail: 0
+        number_of_linear_solver_setups_from_step_success: 11
         "###);
     }
 
@@ -3212,9 +3212,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 61
         ");
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 641
-        number_of_jac_muls: 39
-        number_of_matrix_evals: 13
+        number_of_calls: 644
+        number_of_jac_muls: 42
+        number_of_matrix_evals: 14
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3284,9 +3284,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 59
         "###);
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 527
-        number_of_jac_muls: 681
-        number_of_matrix_evals: 21
+        number_of_calls: 530
+        number_of_jac_muls: 690
+        number_of_matrix_evals: 23
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3309,9 +3309,9 @@ mod test {
         number_of_linear_solver_setups_from_step_success: 61
         ");
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 641
-        number_of_jac_muls: 40
-        number_of_matrix_evals: 13
+        number_of_calls: 644
+        number_of_jac_muls: 43
+        number_of_matrix_evals: 14
         number_of_jac_adj_muls: 0
         "###);
     }
@@ -3465,14 +3465,14 @@ mod test {
         let mut s = problem.bdf::<FaerSparseLU<f64>>().unwrap();
         test_ode_solver(&mut s, soln, None, false, false);
         insta::assert_yaml_snapshot!(s.get_statistics(), @"
-        number_of_linear_solver_setups: 42
-        number_of_steps: 161
+        number_of_linear_solver_setups: 41
+        number_of_steps: 146
         number_of_error_test_failures: 0
-        number_of_nonlinear_solver_iterations: 348
-        number_of_nonlinear_solver_fails: 14
+        number_of_nonlinear_solver_iterations: 298
+        number_of_nonlinear_solver_fails: 13
         number_of_linear_solver_setups_from_checkpoint: 1
         number_of_linear_solver_setups_from_first_convergence_fail: 13
-        number_of_linear_solver_setups_from_second_convergence_fail: 1
+        number_of_linear_solver_setups_from_second_convergence_fail: 0
         number_of_linear_solver_setups_from_error_test_fail: 0
         number_of_linear_solver_setups_from_step_success: 27
         ");

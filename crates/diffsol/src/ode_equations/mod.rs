@@ -5,7 +5,7 @@ use crate::{
     NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
     Op, Scalar, StochOp, UnitCallable, Vector, VectorIndex,
 };
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Zero};
 use serde::Serialize;
 
 pub mod adjoint2_equations;
@@ -119,6 +119,12 @@ pub trait AugmentedOdeEquations<Eqn: OdeEquations>:
     }
 }
 
+/// The step `e = (1 + |t|) * EPSILON^(1/3)` of [one_sided_time_derivative] at `t`. The finite
+/// difference evaluates at `t + e` and `t + 2 e` (or `t - e` and `t - 2 e`).
+pub(crate) fn one_sided_time_step<T: Scalar>(t: T) -> T {
+    (T::one() + t.abs()) * T::EPSILON.cbrt()
+}
+
 /// The second-order one-sided finite difference of [AugmentedOdeEquations::rhs_total_time_derivative]:
 /// `w = (-3 r(t) + 4 r(t + e) - r(t + 2e)) / 2e`, with the step `e = (1 + |t|) * EPSILON^(1/3)` in
 /// the direction of the sign of `h`. `eval(c, out)` writes `r(t + c)` into `out`. The last call
@@ -131,7 +137,7 @@ pub(crate) fn one_sided_time_derivative<V: Vector>(
     mut eval: impl FnMut(V::T, &mut V),
 ) {
     let one = V::T::one();
-    let mut eps = (one + t.abs()) * V::T::EPSILON.cbrt();
+    let mut eps = one_sided_time_step(t);
     if h < V::T::zero() {
         eps = -eps;
     }

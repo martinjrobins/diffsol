@@ -416,10 +416,37 @@ fn solve_consistent_derivative<LS: LinearSolver<M>, M: Matrix>(
     dx: &mut M::V,
 ) -> Result<(), DiffsolError> {
     dx.copy_from_indices(neg_alg_term, algebraic_indices);
+    let a = consistent_derivative_matrix(mass, jac, algebraic_indices);
+    Ok(solve_with_matrix::<LS, _>(&a, dx, false)?)
+}
+
+/// The matrix `A` of [solve_consistent_derivative]: the differential rows of the mass matrix
+/// and the algebraic rows of the rhs Jacobian `jac`.
+pub(crate) fn consistent_derivative_matrix<M: Matrix>(
+    mass: &M,
+    jac: &M,
+    algebraic_indices: &<M::V as Vector>::Index,
+) -> M {
     let [(m_ul, _), (m_ur, _), _, _] = mass.split(algebraic_indices);
     let [_, _, (j_ll, _), (j_lr, _)] = jac.split(algebraic_indices);
-    let a = M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices);
-    Ok(solve_with_matrix::<LS, _>(&a, dx, false)?)
+    M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices)
+}
+
+/// Set `ydd = f_y dy + f_t - Ṁ dy`, the time derivative of the flow `f(y, t) - M(t) dy` along
+/// `(dy, 1)` at constant `dy` (with no mass matrix, `Ṁ dy` is not there).
+fn flow_time_derivative<Eqn>(eqn: &Eqn, y: &Eqn::V, t: Eqn::T, dy: &Eqn::V, ydd: &mut Eqn::V)
+where
+    Eqn: OdeEquationsImplicitHessian,
+{
+    let rhs = eqn.rhs();
+    let mut tmp = Eqn::V::zeros(ydd.len(), ydd.context().clone());
+    rhs.jac_mul_inplace(y, t, dy, ydd);
+    rhs.time_partial_inplace(y, t, &mut tmp);
+    *ydd += &tmp;
+    if let Some(mass_op) = eqn.mass() {
+        mass_op.time_partial_inplace(dy, t, &mut tmp);
+        *ydd -= &tmp;
+    }
 }
 
 impl<V: Vector> StateRefMut<'_, V> {
@@ -430,12 +457,11 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// - With a mass matrix `M` that has no zero diagonal entries, `dy` is the solution of
     ///   `M dy = f(y, t)`.
     /// - With algebraic states `v` (the zero diagonal entries of `M`), a Newton solve makes `v`
-    ///   satisfy the algebraic constraints `g(t, u, v) = 0` and gives the
-    ///   derivative `du` of the differential states. The differential states `u` do not change.
-    ///   If [crate::InitialConditionSolverOptions::set_alg_dv] is set in the problem's
-    ///   `ic_options`, `dy` is then the solution of `A dy = (f_u; -g_t)`, where `A`
-    ///   has the differential rows of `M` and the algebraic rows of the rhs Jacobian. This gives
-    ///   the consistent `dv`. Otherwise `dv = 0`.
+    ///   satisfy the algebraic constraints `g(t, u, v) = 0`. The differential states `u` do not
+    ///   change. Then `dy` is the solution of `A dy = (f_u; -g_t)`, where `A` has the
+    ///   differential rows of `M` and the algebraic rows of the rhs Jacobian. This gives the
+    ///   derivative `du` of the differential states and the consistent derivative `dv` of the
+    ///   algebraic states (the time derivative of the algebraic constraints).
     ///
     /// If the problem integrates the output, `dg` is set to the output at the new `y`.
     ///
@@ -466,23 +492,18 @@ impl<V: Vector> StateRefMut<'_, V> {
                     self.y,
                     self.dy,
                 )?;
-                if ode_problem.ic_options.set_alg_dv {
-                    let jac = eqn.rhs().jacobian(self.y, t);
-                    let mut neg_g_t = V::zeros(self.y.len(), self.y.context().clone());
-                    eqn.rhs().time_partial_inplace(self.y, t, &mut neg_g_t);
-                    neg_g_t *= scale(-V::T::one());
-                    eqn.rhs().call_inplace(self.y, t, self.dy);
-                    solve_consistent_derivative::<LS, _>(
-                        &mass,
-                        &jac,
-                        &algebraic_indices,
-                        &neg_g_t,
-                        self.dy,
-                    )?;
-                } else {
-                    // dv is not solved for, so we set it to zero
-                    self.dy.assign_at_indices(&algebraic_indices, V::T::zero());
-                }
+                let jac = eqn.rhs().jacobian(self.y, t);
+                let mut neg_g_t = V::zeros(self.y.len(), self.y.context().clone());
+                eqn.rhs().time_partial_inplace(self.y, t, &mut neg_g_t);
+                neg_g_t *= scale(-V::T::one());
+                eqn.rhs().call_inplace(self.y, t, self.dy);
+                solve_consistent_derivative::<LS, _>(
+                    &mass,
+                    &jac,
+                    &algebraic_indices,
+                    &neg_g_t,
+                    self.dy,
+                )?;
             }
         } else {
             eqn.rhs().call_inplace(self.y, t, self.dy);
@@ -526,11 +547,11 @@ impl<V: Vector> StateRefMut<'_, V> {
     ///
     /// - With no mass matrix, `ds = r(s, t)`.
     /// - With a mass matrix that has no zero diagonal entries, `M ds = r(s, t)`.
-    /// - With algebraic states, a Newton solve gives the algebraic part `s_v` and the derivative
-    ///   `ds_u` of the differential part. If `ic_options.set_alg_dv` is set, `ds` is then the solution of
-    ///   `A ds = (r_u; -w)`, where `w` is the time derivative of the algebraic rows of the
-    ///   augmented rhs along the main trajectory (at constant `s`). This needs a consistent `dv`,
-    ///   so call [Self::set_consistent] with the same problem first. Otherwise `ds_v = 0`.
+    /// - With algebraic states, a Newton solve gives the algebraic part `s_v`. Then `ds` is the
+    ///   solution of `A ds = (r_u; -w)`, where `w` is the time derivative of the algebraic rows
+    ///   of the augmented rhs along the main trajectory (at constant `s`). This gives `ds_u` and
+    ///   the consistent `ds_v`. It needs a consistent `dv`, so call [Self::set_consistent] with
+    ///   the same problem first.
     ///
     /// All augmented channels are solved at once. If the augmented equations have an output,
     /// `dsg` is set to the output at the new `s`. The linear and Newton solvers are as for
@@ -539,6 +560,24 @@ impl<V: Vector> StateRefMut<'_, V> {
         &mut self,
         ode_problem: &OdeSolverProblem<Eqn>,
         augmented_eqn: &mut AugmentedEqn,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        self.set_consistent_augmented_with::<LS, _, _>(ode_problem, augmented_eqn, true)
+    }
+
+    /// [Self::set_consistent_augmented], but with algebraic states and `alg_ds` not set, it
+    /// does not solve for the consistent `ds_v` and sets it to 0. This saves a Jacobian of
+    /// the augmented rhs, a total time derivative and a factorisation, where `ds_v` is used only
+    /// as the start of the next step: after each data point of the adjoint backward pass.
+    pub(crate) fn set_consistent_augmented_with<LS, Eqn, AugmentedEqn>(
+        &mut self,
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        alg_ds: bool,
     ) -> Result<(), DiffsolError>
     where
         Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
@@ -564,7 +603,7 @@ impl<V: Vector> StateRefMut<'_, V> {
                     self.s,
                     self.ds,
                 )?;
-                if ode_problem.ic_options.set_alg_dv {
+                if alg_ds {
                     let jac = augmented_eqn.rhs().jacobian(self.s, t);
                     let mut neg_w = V::zeros(self.ds.len(), self.ds.context().clone());
                     augmented_eqn.rhs_total_time_derivative(
@@ -579,7 +618,6 @@ impl<V: Vector> StateRefMut<'_, V> {
                         self.ds,
                     )?;
                 } else {
-                    // ds_v is not solved for, so we set it to zero
                     self.ds.assign_at_indices(&algebraic_indices, V::T::zero());
                 }
             }
@@ -800,29 +838,26 @@ impl<V: Vector> StateRefMut<'_, V> {
     ) where
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
     {
-        let rhs = problem.eqn.rhs();
-        let t = *self.t;
-        let mut f_t = V::zeros(ydd.len(), ydd.context().clone());
-        rhs.jac_mul_inplace(self.y, t, self.dy, ydd);
-        rhs.time_partial_inplace(self.y, t, &mut f_t);
-        *ydd += &f_t;
+        flow_time_derivative(&problem.eqn, self.y, *self.t, self.dy, ydd);
     }
 
     /// Set `ydd` to the second time derivative `ÿ` of the state. This is the "time
     /// sensitivity" of the state: the time derivative of `M ẏ = f(y, t)` gives
-    /// `M ÿ = f_y ẏ + f_t - Ṁ ẏ`, with `ẏ = dy`. It uses the same rules as
+    /// `M ÿ = f_y ẏ + f_t - Ṁ ẏ`. It uses the same rules as
     /// [Self::set_consistent_augmented]:
     ///
-    /// - With no mass matrix, `ÿ = f_y ẏ + f_t`.
+    /// - With no mass matrix, `ÿ = f_y ẏ + f_t`, with `ẏ = dy`.
     /// - With a mass matrix that has no zero diagonal entries, `ÿ` is the solution of the
-    ///   equation above. `Ṁ ẏ` is from [crate::LinearOp::time_partial_inplace] of the mass
-    ///   matrix.
-    /// - With algebraic states, the second time derivative of the algebraic constraints
-    ///   `0 = g(y, t)` gives the algebraic rows `g_y ÿ = -(g_yy[ẏ, ẏ] + 2 g_yt ẏ + g_tt)`. If
-    ///   `ic_options.set_alg_dv` is not set, the algebraic part of `ÿ` is 0 (the
-    ///   differential part does not depend on it, because the mass matrix is semi-explicit).
+    ///   equation above, with `ẏ = dy`. `Ṁ ẏ` is from [crate::LinearOp::time_partial_inplace]
+    ///   of the mass matrix.
+    /// - With algebraic states `v`, `ẏ` is the consistent derivative, the solution of
+    ///   `A ẏ = (f_u; -g_t)` (see [Self::set_consistent]), and not `dy`: at a root, `dy` is
+    ///   the interpolated derivative of the solver, but the differential rows `f_y ẏ` need the
+    ///   consistent `v̇`. The second time derivative of the algebraic constraints
+    ///   `0 = g(y, t)` gives the algebraic rows `g_y ÿ = -(g_yy[ẏ, ẏ] + 2 g_yt ẏ + g_tt)`.
     ///
-    /// `y` and `dy` must be consistent (for example from [Self::set_consistent]).
+    /// `y` must be consistent (for example from [Self::set_consistent]), and also `dy` if
+    /// there are no algebraic states.
     pub(crate) fn second_time_derivative<LS, Eqn>(
         &self,
         problem: &OdeSolverProblem<Eqn>,
@@ -832,29 +867,32 @@ impl<V: Vector> StateRefMut<'_, V> {
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
         LS: LinearSolver<Eqn::M>,
     {
-        self.second_time_derivative_without_mass(problem, ydd);
         let eqn = &problem.eqn;
         let Some(mass_op) = eqn.mass() else {
+            self.second_time_derivative_without_mass(problem, ydd);
             return Ok(());
         };
         let t = *self.t;
-        let ctx = ydd.context().clone();
-        let n = ydd.len();
-        let one = V::T::one();
-
-        // ydd -= Ṁ ẏ
-        let mut mass_t = V::zeros(n, ctx.clone());
-        mass_op.time_partial_inplace(self.dy, t, &mut mass_t);
-        *ydd -= &mass_t;
-
         let mass = mass_op.matrix(t);
         let (algebraic_indices, _) = mass.partition_indices_by_zero_diagonal();
         if algebraic_indices.is_empty() {
+            flow_time_derivative(eqn, self.y, t, self.dy, ydd);
             solve_with_matrix::<LS, _>(&mass, ydd, false)?;
             return Ok(());
         }
+        let ctx = ydd.context().clone();
+        let n = ydd.len();
+        let one = V::T::one();
         let rhs = eqn.rhs();
         let jac = rhs.jacobian(self.y, t);
+
+        // the consistent ẏ: A ẏ = (f_u; -g_t)
+        let mut dy = rhs.call(self.y, t);
+        let mut neg_g_t = rhs.time_partial(self.y, t);
+        neg_g_t *= scale(-one);
+        solve_consistent_derivative::<LS, _>(&mass, &jac, &algebraic_indices, &neg_g_t, &mut dy)?;
+
+        flow_time_derivative(eqn, self.y, t, &dy, ydd);
         // -(f_yy[ẏ, ẏ] + 2 f_yt ẏ + f_tt): the second derivative with time along (ẏ, 0, 1)
         let mut neg_alg = V::zeros(n, ctx.clone());
         let zero_p = V::zeros(rhs.nparams(), ctx.clone());
@@ -863,15 +901,12 @@ impl<V: Vector> StateRefMut<'_, V> {
             &rhs,
             self.y,
             t,
-            (self.dy, &zero_p, &ones),
-            (self.dy, &zero_p, &ones),
+            (&dy, &zero_p, &ones),
+            (&dy, &zero_p, &ones),
             &mut neg_alg,
         );
         neg_alg *= scale(-one);
         solve_consistent_derivative::<LS, _>(&mass, &jac, &algebraic_indices, &neg_alg, ydd)?;
-        if !problem.ic_options.set_alg_dv {
-            ydd.assign_at_indices(&algebraic_indices, V::T::zero());
-        }
         Ok(())
     }
 
@@ -987,7 +1022,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         let nstates = problem.eqn.rhs().nstates();
         let ctx = problem.context().clone();
 
-        // ṡ⁻ from the equations at (y⁻, s⁻), not the interpolated ds, and ÿ⁻
+        // ṡ⁻ from the equations at (y⁻, s⁻), not the interpolated ds, and ÿ⁻. `X_kl` uses all of
+        // ṡ⁻ and ÿ⁻, with their algebraic parts
         consistent_sens(self, &mut sens_eqn)?;
         let ds_minus = self.ds.clone();
         let mut ydd_minus = V::zeros(nstates, ctx.clone());
@@ -1597,9 +1633,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     /// Create a new solver state from an ODE problem, consistent with the equations of the
     /// problem: see [`StateRefMut::set_consistent`]. This takes the mass matrix into account
     /// (`dy = M^-1 f` if `M` has no zero diagonal entries) and solves for the algebraic states,
-    /// using a default nonlinear solver. The `set_alg_dv` option in
-    /// [crate::InitialConditionSolverOptions] selects if the derivative of the algebraic states is
-    /// calculated as well.
+    /// using a default nonlinear solver. It also calculates the derivative of the algebraic
+    /// states.
     /// It will also set the initial step size based on the given solver.
     /// If you want to create a state without this default initialisation, use [Self::new_without_initialise] instead.
     /// You can then use [`StateRefMut::set_consistent`] and [StateRefMut::set_step_size] to set the state up if you need to.
@@ -2042,9 +2077,8 @@ mod test {
         fd *= crate::scale(0.5 / e);
         ydd.assert_eq_st(&fd, 1e-8);
 
-        for set_alg_dv in [true, false] {
-            let mut problem = model_problem::<LogisticDaeReset, M>(&p, 1e-8, 1e-8);
-            problem.ic_options.set_alg_dv = set_alg_dv;
+        {
+            let problem = model_problem::<LogisticDaeReset, M>(&p, 1e-8, 1e-8);
             let mut state = BdfState::<V>::new_and_consistent::<LS, _>(&problem, 1).unwrap();
             let mut ydd = V::zeros(2, *problem.context());
             state
@@ -2052,14 +2086,11 @@ mod test {
                 .second_time_derivative::<LS, _>(&problem, &mut ydd)
                 .unwrap();
             let (r, k) = (p[0], p[1]);
-            let (x, dx, dz) = (state.y[0], state.dy[0], state.dy[1]);
+            let (x, dx) = (state.y[0], state.dy[0]);
+            let dz = 2.0 * x * dx / k;
+            assert!((state.dy[1] - dz).abs() < 1e-10);
             let ddx = r * (dx - dz);
-            let ddz = if set_alg_dv {
-                2.0 * (dx * dx + x * ddx) / k
-            } else {
-                assert_eq!(dz, 0.0);
-                0.0
-            };
+            let ddz = 2.0 * (dx * dx + x * ddx) / k;
             ydd.assert_eq_st(&V::from_vec(vec![ddx, ddz], *problem.context()), 1e-10);
         }
     }
@@ -2164,17 +2195,16 @@ mod test {
         );
     }
 
-    /// With algebraic states, dv and ds_v are zero unless set_alg_dv is set. For
+    /// With algebraic states, dv and ds_v are the consistent values. For
     /// `dy/dt = -k y`, `0 = z - y`: `dz = dy_1 = -k y_1` and `ds_z = ds_1 = -y_1` (s = 0).
     fn consistent_algebraic_derivatives<
         M: Matrix<T = f64>,
         S: OdeSolverState<M::V>,
         LS: LinearSolver<M>,
     >() {
-        let (mut problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
-        for set_alg_dv in [false, true] {
-            problem.ic_options.set_alg_dv = set_alg_dv;
-            let (dz, ds_z) = if set_alg_dv { (-0.1, -1.0) } else { (0.0, 0.0) };
+        let (problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
+        {
+            let (dz, ds_z) = (-0.1, -1.0);
 
             let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
             s.as_ref().y.assert_eq_st(
@@ -2209,9 +2239,9 @@ mod test {
         S: OdeSolverState<M::V>,
         LS: LinearSolver<M>,
     >() {
-        let mut problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
-        for (set_alg_dv, dv) in [(false, 0.0), (true, -0.25)] {
-            problem.ic_options.set_alg_dv = set_alg_dv;
+        let problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
+        {
+            let dv = -0.25;
             let mut s = S::new_without_initialise(&problem).unwrap();
             *s.as_mut().t = M::T::from_f64(2.0).unwrap();
             s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
@@ -2261,8 +2291,9 @@ mod test {
                 problem.context().clone(),
             )
         };
+        // du = -u + v - 1 = -2 and dv = du / (1 + 3 v^2) = -0.5
         let y_expect = from([2.0, 1.0]);
-        let dy_expect = from([-2.0, 0.0]);
+        let dy_expect = from([-2.0, -0.5]);
 
         for line_search in [false, true] {
             problem.ic_options.use_linesearch = line_search;
@@ -2298,7 +2329,8 @@ mod test {
             .assert_eq_norm(&from([1.0, 1.0]), &problem.atol, problem.rtol, tol);
         s.as_ref()
             .dy
-            .assert_eq_norm(&from([-1.0, 0.0]), &problem.atol, problem.rtol, tol);
+            // du = -u = -1 and dv = du / (10 v^9) = -0.1
+            .assert_eq_norm(&from([-1.0, -0.1]), &problem.atol, problem.rtol, tol);
     }
 
     #[test]

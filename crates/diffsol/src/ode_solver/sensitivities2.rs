@@ -569,11 +569,10 @@ mod tests {
     /// Check the second-order sensitivities of all solvers through several resets against
     /// central differences of the first-order sensitivities (which already go through the
     /// resets).
-    fn check_reset_model<D: HessModel>(name: &str, set_alg_dv: bool, rtol: f64) {
+    fn check_reset_model<D: HessModel>(name: &str, rtol: f64) {
         let p = RESET_P;
         let make_tol = |q: &[f64], tol: f64| {
             let mut problem = model_problem::<D, M>(q, tol, tol);
-            problem.ic_options.set_alg_dv = set_alg_dv;
             set_relative_seed(&mut problem, &p);
             problem
         };
@@ -602,19 +601,19 @@ mod tests {
 
     #[test]
     fn logistic_reset_matches_finite_differences() {
-        check_reset_model::<LogisticReset>("logistic reset", false, 1e-4);
+        check_reset_model::<LogisticReset>("logistic reset", 1e-4);
     }
 
     /// The finite-difference defaults of the time-mixed second derivatives of the root and the
     /// reset give the same result, within their accuracy.
     #[test]
     fn logistic_reset_with_fd_time_terms_matches_finite_differences() {
-        check_reset_model::<LogisticResetFd>("logistic reset fd", false, 1e-4);
+        check_reset_model::<LogisticResetFd>("logistic reset fd", 1e-4);
     }
 
     #[test]
     fn dae_reset_matches_finite_differences() {
-        check_reset_model::<LogisticDaeReset>("dae reset", true, 1e-4);
+        check_reset_model::<LogisticDaeReset>("dae reset", 1e-4);
     }
 
     /// The pairs `(k, l)` and `(l, k)` give the same second-order sensitivity through resets.
