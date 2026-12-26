@@ -351,6 +351,8 @@ where
     }
 
     fn as_mut(&mut self) -> StateRefMut<'_, V> {
+        // the differences may no longer agree with the state: a solver that gets this state
+        // makes them first order (see `set_problem` and `Bdf::set_state`)
         self.diff_initialised = false;
         self.sdiff_initialised = false;
         self.gdiff_initialised = false;

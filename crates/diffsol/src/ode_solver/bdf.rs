@@ -1474,6 +1474,10 @@ where
         );
         let old_order = self.state.order;
         self.state = state;
+        // a state that was changed (for example by a reset) after its differences were made
+        // has differences that do not agree with it (see [BdfState::as_mut]): the next step
+        // makes them first order, as after a change through [OdeSolverMethod::state_mut]
+        self.is_state_modified = !self.state.diff_initialised;
 
         if let Some(op) = self.op.as_mut() {
             op.set_c(self.state.h, self.alpha[self.state.order]);
@@ -1667,16 +1671,6 @@ where
             SolverState::Checkpoint,
             None,
         );
-        // after a change of the state (for example a reset) the differences are not yet those
-        // of the new state: the next step makes them first order. A solver that starts from the
-        // checkpoint (see [OdeSolverMethod::set_state]) must start from the same differences, so
-        // make them first order now. The flag stays set: the next step must still reinitialise
-        // the root finder, `c`, the Jacobians and the stop time (and it makes the same
-        // differences again).
-        if self.is_state_modified {
-            self.initialise_to_first_order();
-            self.is_state_modified = true;
-        }
         self.state.clone()
     }
 
@@ -2563,6 +2557,48 @@ mod test {
         }
 
         assert_eq!(solver.get_statistics().number_of_nonlinear_solver_fails, 0);
+    }
+
+    /// A copy of the state that is changed and then given to another solver with
+    /// [OdeSolverMethod::set_state] gives the same solution as a change of the solver's own state
+    /// with [OdeSolverMethod::state_mut]: the differences of the copy are made first order
+    /// again, and the old differences are not used.
+    #[test]
+    fn bdf_set_state_after_change_of_state() {
+        let (problem, _) = exponential_decay_problem::<M>(false);
+        macro_rules! step_to {
+            ($solver:expr, $t:expr) => {{
+                $solver.set_stop_time($t).unwrap();
+                while !matches!($solver.step().unwrap(), OdeSolverStopReason::TstopReached) {}
+                $solver.state().y.clone_as_vec()
+            }};
+        }
+        // the decay is linear, so the doubled state and derivative are consistent
+        macro_rules! double {
+            ($state:expr) => {{
+                let state = $state;
+                *state.y *= scale(2.0);
+                *state.dy *= scale(2.0);
+            }};
+        }
+
+        let mut solver = problem.bdf::<LS>().unwrap();
+        step_to!(solver, 1.0);
+        let mut copy = solver.state_clone();
+        double!(solver.state_mut());
+        let expected = step_to!(solver, 2.0);
+
+        double!(copy.as_mut());
+        let mut other = problem.bdf::<LS>().unwrap();
+        step_to!(other, 0.5);
+        other.set_state(copy);
+        let y = step_to!(other, 2.0);
+        for (y, expected) in y.iter().zip(&expected) {
+            assert!(
+                (y - expected).abs() < 1e-6 * expected.abs(),
+                "{y} != {expected}"
+            );
+        }
     }
 
     #[test]
