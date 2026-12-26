@@ -2,11 +2,15 @@ use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
     CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver,
-    Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
-    OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar,
-    SegmentEnd, StateRef, Vector, VectorIndex, VectorView, VectorViewMut,
+    Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpSensAdjoint,
+    NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverMethod,
+    OdeSolverState, OdeSolverStopReason, Op, Scalar, SegmentEnd, StateRef, Vector, VectorIndex,
+    VectorView, VectorViewMut,
 };
 
+use crate::ode_equations::sens2_equations::{
+    hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul,
+};
 use diffsol_la::{LinearSolver as LaLinearSolver, MatrixLinearOp};
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, Deref, MulAssign, SubAssign};
@@ -542,12 +546,14 @@ struct AlgebraicBlocks<M: Matrix, LS: LinearSolver<M>> {
     partition: PartitionInfo<<M::V as Vector>::Index>,
 }
 
-/// The scratch buffers of [AdjointMassProjection::project_add], for the lanes of one context
-/// (for example one lane per adjoint channel). They are empty with no algebraic states.
+/// The scratch buffers of [AdjointMassProjection::project_add] and
+/// [AdjointMassProjection::project_add2], for the lanes of one context (for example one lane per
+/// adjoint channel). They are empty with no algebraic states.
 pub(crate) struct ProjectionScratch<V: Vector> {
     tmp_algebraic: V,
     tmp_differential: V,
     tmp_differential2: V,
+    tmp_nstates: V,
     tmp_nparams: V,
 }
 
@@ -570,8 +576,8 @@ pub(crate) struct ProjectionScratch<V: Vector> {
 /// after it (see [crate::StateRefMut::set_consistent_augmented]).
 ///
 /// The algebraic part of the change acts as an impulse `ν = A_aa⁻¹ v_a` on `λ_a`. The
-/// second-order adjoint uses `ν` (see [crate::Adjoint2OdeSolverMethod]): after
-/// [Self::project_add], `v` holds `ν`.
+/// second-order adjoint uses `ν` (see [crate::Adjoint2OdeSolverMethod]): with algebraic states,
+/// `v` holds `ν` after [Self::project_add].
 ///
 /// The data jumps of the adjoint backward pass ([IntegrateDeltaG]), the reset jump
 /// ([crate::StateRefMut::apply_reset_with_adjoint_mass]) and the stop-time correction
@@ -580,8 +586,6 @@ pub(crate) struct AdjointMassProjection<M: Matrix, LS: LinearSolver<M>> {
     mass_dd: Option<BlockInfoSol<M, LS>>,
     algebraic: Option<AlgebraicBlocks<M, LS>>,
     nparams: usize,
-    /// the scratch buffers for the context of [Self::new]
-    scratch: ProjectionScratch<M::V>,
 }
 
 impl<M, LS> AdjointMassProjection<M, LS>
@@ -591,29 +595,24 @@ where
 {
     /// Set up the block solvers from the structure of the adjoint mass matrix `mass` (`None`
     /// for no mass matrix) and, if it has algebraic states, of the adjoint Jacobian that
-    /// `jacobian` gives (it is not called otherwise). `aug_ctx` is the context of the adjoint
-    /// state: one batch lane per adjoint channel. The block solvers stay at the problem's batch
-    /// count and their factorisations are broadcast over the channels: [Self::scratch] gives
-    /// the scratch buffers for the lanes of another context. Call [Self::update] before the
-    /// first [Self::project_add].
+    /// `jacobian` gives (it is not called otherwise). `nparams` is the number of parameters of
+    /// the forward equations. The block solvers stay at the problem's batch count and their factorisations are
+    /// broadcast over the lanes of the vectors: [Self::scratch] gives the scratch buffers for
+    /// the lanes of a context. Call [Self::update] before the first [Self::project_add].
     pub(crate) fn new<J>(
         mass: Option<&M>,
         jacobian: impl FnOnce() -> Result<J, DiffsolError>,
         nparams: usize,
-        aug_ctx: M::C,
     ) -> Result<Self, DiffsolError>
     where
         J: Deref<Target = M>,
     {
         let Some(mass) = mass else {
-            let mut projection = Self {
+            return Ok(Self {
                 mass_dd: None,
                 algebraic: None,
                 nparams,
-                scratch: ProjectionScratch::empty(aug_ctx.clone()),
-            };
-            projection.scratch = projection.scratch(aug_ctx);
-            return Ok(projection);
+            });
         };
         let (algebraic_indices, differential_indices) = mass.partition_indices_by_zero_diagonal();
         let [(dd, dd_idx), _, _, _] = mass.split(&algebraic_indices);
@@ -646,17 +645,14 @@ where
         } else {
             None
         };
-        let mut projection = Self {
+        Ok(Self {
             mass_dd: Some(mass_dd),
             algebraic,
             nparams,
-            scratch: ProjectionScratch::empty(aug_ctx.clone()),
-        };
-        projection.scratch = projection.scratch(aug_ctx);
-        Ok(projection)
+        })
     }
 
-    /// The scratch buffers of [Self::project_add_with] for vectors with the lanes of `ctx`.
+    /// The scratch buffers of [Self::project_add] for vectors with the lanes of `ctx`.
     pub(crate) fn scratch(&self, ctx: M::C) -> ProjectionScratch<M::V> {
         match self.algebraic.as_ref() {
             Some(alg) => {
@@ -666,6 +662,7 @@ where
                     tmp_algebraic: M::V::zeros(na, ctx.clone()),
                     tmp_differential: M::V::zeros(nd, ctx.clone()),
                     tmp_differential2: M::V::zeros(nd, ctx.clone()),
+                    tmp_nstates: M::V::zeros(na + nd, ctx.clone()),
                     tmp_nparams: M::V::zeros(self.nparams, ctx),
                 }
             }
@@ -684,7 +681,6 @@ where
         mass: Option<&M>,
         jacobian: impl FnOnce() -> Result<M, DiffsolError>,
         nparams: usize,
-        aug_ctx: M::C,
     ) -> Result<Self, DiffsolError> {
         // the Jacobian that sets up the blocks is also the one to factorise
         let mut jac = None;
@@ -692,7 +688,6 @@ where
             mass,
             || -> Result<&M, DiffsolError> { Ok(jac.insert(jacobian()?)) },
             nparams,
-            aug_ctx,
         )?;
         if let Some(mass) = mass {
             projection.factorise(mass, jac.as_ref())?;
@@ -745,35 +740,14 @@ where
     }
 
     /// Add to `s` (the adjoint state) and `sg` (the parameter gradient) the change for the
-    /// change `v` of `Mᵀλ` (see [AdjointMassProjection]). `fwd_rhs` is the rhs of the forward
-    /// equations, and `y` and `t` the forward state and time of the factorisation. After the
-    /// call, `v` holds `ν = A_aa⁻¹ v_a` in the algebraic entries and 0 in all the others (all 0
-    /// with no algebraic states).
-    pub(crate) fn project_add<RhsOp>(
-        &mut self,
-        v: &mut M::V,
-        s: &mut M::V,
-        sg: &mut M::V,
-        fwd_rhs: &RhsOp,
-        y: &M::V,
-        t: M::T,
-    ) -> Result<(), DiffsolError>
-    where
-        RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
-    {
-        let mut scratch = std::mem::replace(
-            &mut self.scratch,
-            ProjectionScratch::empty(v.context().clone()),
-        );
-        let ret = self.project_add_with(&mut scratch, v, s, sg, fwd_rhs, y, t);
-        self.scratch = scratch;
-        ret
-    }
-
-    /// [Self::project_add] with the scratch buffers `scratch` (see [Self::scratch]), for
-    /// vectors `v`, `s` and `sg` with the lanes of the context of `scratch`.
+    /// change `v` of `Mᵀλ` (see [AdjointMassProjection]). `v`, `s` and `sg` have the lanes of
+    /// the context of `scratch` (see [Self::scratch]). `fwd_rhs` is the rhs of the forward
+    /// equations, and `y` and `t` the forward state and time of the factorisation. With
+    /// algebraic states, `v` holds `ν = A_aa⁻¹ v_a` in the algebraic entries and 0 in all the
+    /// others after the call; with no algebraic states its value after the call is not
+    /// specified.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn project_add_with<RhsOp>(
+    pub(crate) fn project_add<RhsOp>(
         &self,
         scratch: &mut ProjectionScratch<M::V>,
         v: &mut M::V,
@@ -818,14 +792,71 @@ where
             (Some(mass_dd), None) => {
                 mass_dd.solver.solve_in_place(v)?;
                 s.add_assign(&*v);
-                v.fill(M::T::zero());
             }
-            _ => {
-                s.add_assign(&*v);
-                v.fill(M::T::zero());
-            }
+            _ => s.add_assign(&*v),
         }
         Ok(())
+    }
+}
+
+impl<M, LS> AdjointMassProjection<M, LS>
+where
+    M: Matrix,
+    LS: LinearSolver<M>,
+{
+    /// The second-order jump: the derivative of [Self::project_add] along the direction
+    /// `(u, v)` in `(y, p)`, and `a` in time if the point of the projection moves with `p`
+    /// (`None` if it does not, as at a data time).
+    ///
+    /// `v2` is the jump of `Mᵀμ`, and `nu` is the impulse `ν` of the first-order jump on `λ_a`
+    /// (`None` with no algebraic states), in the lanes of `μ`. With `A = -f_yᵀ`, the derivative
+    /// of `A` along the direction gives `H ν = -(f_yy[u] + f_yp[v] + a f_yt)ᵀ ν`, and the
+    /// derivative of the parameter term `F_{p,a}ᵀ ν` gives `-Hᵖ ν = (f_py[u] + f_pp[v] +
+    /// a f_pt)ᵀ ν`. Thus:
+    ///
+    /// ```text
+    /// v2' = v2 - H ν
+    /// μ_d += M_dd⁻ᵀ (v2'_d - A_da A_aa⁻¹ v2'_a)
+    /// sg2 += F_{p,a}ᵀ A_aa⁻¹ v2'_a - Hᵖ ν
+    /// ```
+    ///
+    /// (`M` must not depend on `p` or `t`.) The other arguments are as for [Self::project_add].
+    /// The algebraic part of `μ` does not change: make the state consistent after this.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_add2<RhsOp>(
+        &self,
+        scratch: &mut ProjectionScratch<M::V>,
+        v2: &mut M::V,
+        nu: Option<&M::V>,
+        (u, v, a): (&M::V, &M::V, Option<&M::V>),
+        s2: &mut M::V,
+        sg2: &mut M::V,
+        rhs: &RhsOp,
+        y: &M::V,
+        t: M::T,
+    ) -> Result<(), DiffsolError>
+    where
+        RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>
+            + NonLinearOpHessianAdjoint<V = M::V, T = M::T, M = M>
+            + NonLinearOpSensHessianAdjoint<V = M::V, T = M::T, M = M>,
+    {
+        if let Some(nu) = nu {
+            debug_assert!(self.has_algebraic(), "ν needs algebraic states");
+            let (h, hp) = (&mut scratch.tmp_nstates, &mut scratch.tmp_nparams);
+            match a {
+                Some(a) => {
+                    hess_with_time_transpose_mul(rhs, y, t, nu, (u, v, a), h);
+                    sens_hess_with_time_transpose_mul(rhs, y, t, nu, (u, v, a), hp);
+                }
+                None => {
+                    rhs.hess_transpose_mul_inplace(y, t, nu, u, v, h);
+                    rhs.sens_hess_transpose_mul_inplace(y, t, nu, u, v, hp);
+                }
+            }
+            v2.sub_assign(&*h);
+            sg2.sub_assign(&*hp);
+        }
+        self.project_add(scratch, v2, s2, sg2, rhs, y, t)
     }
 }
 
@@ -835,6 +866,7 @@ impl<V: Vector> ProjectionScratch<V> {
             tmp_algebraic: V::zeros(0, ctx.clone()),
             tmp_differential: V::zeros(0, ctx.clone()),
             tmp_differential2: V::zeros(0, ctx.clone()),
+            tmp_nstates: V::zeros(0, ctx.clone()),
             tmp_nparams: V::zeros(0, ctx),
         }
     }
@@ -862,8 +894,10 @@ pub(crate) fn scatter_channels<'b, V: Vector + 'b>(
 /// function), and `sg += g_pᵀ dgdu`. [AdjointMassProjection] then gives the jump of `λ`.
 pub(crate) struct IntegrateDeltaG<M: Matrix, LS: LinearSolver<M>> {
     projection: AdjointMassProjection<M, LS>,
-    /// `true` if the last jump used `tmp_nstates2` for `v` (so it holds `ν`), else `tmp_nout`
-    nu_in_nstates2: bool,
+    scratch: ProjectionScratch<M::V>,
+    /// `true` if the problem has an output function: then `v` (and after the jump `ν`) is in
+    /// `tmp_nstates2`, else in `tmp_nout`
+    has_out: bool,
     /// the interpolated forward state, at the problem's batch count
     tmp_nstates: M::V,
     /// the jump `v` with an output function, one lane per adjoint channel
@@ -899,11 +933,11 @@ where
                     .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))
             },
             nparams,
-            aug_ctx.clone(),
         )?;
         Ok(Self {
+            scratch: projection.scratch(aug_ctx.clone()),
             projection,
-            nu_in_nstates2: false,
+            has_out: eqn.out().is_some(),
             tmp_nstates: M::V::zeros(nstates, ctx.clone()),
             tmp_nstates2: M::V::zeros(nstates, aug_ctx.clone()),
             tmp_nparams: M::V::zeros(nparams, aug_ctx.clone()),
@@ -929,7 +963,7 @@ where
         if !self.projection.has_algebraic() {
             return None;
         }
-        Some(if self.nu_in_nstates2 {
+        Some(if self.has_out {
             &self.tmp_nstates2
         } else {
             &self.tmp_nout
@@ -975,7 +1009,6 @@ where
         // every channel in one pass
         scatter_channels(dgdus, nchannels, &mut self.tmp_nout);
         let x = &self.tmp_nstates;
-        self.nu_in_nstates2 = out.is_some();
         let v = match out.as_ref() {
             Some(out) => {
                 // the adjoint methods give the negative transpose: sg -= -g_pᵀ dgdu, and
@@ -989,8 +1022,15 @@ where
             // with no output function the output is the state: v = dgdu
             None => &mut self.tmp_nout,
         };
-        self.projection
-            .project_add(v, state_mut.s, state_mut.sg, &fwd_rhs, x, t)
+        self.projection.project_add(
+            &mut self.scratch,
+            v,
+            state_mut.s,
+            state_mut.sg,
+            &fwd_rhs,
+            x,
+            t,
+        )
     }
 }
 

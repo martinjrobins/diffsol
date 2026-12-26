@@ -17,16 +17,19 @@ use crate::{
     },
     ode_solver::state::{
         adjoint_reset_root_basis, consistent_sens_rates, dot, reset_correction,
-        root_flow_denominator,
+        root_flow_denominator, AdjointResetJump,
     },
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
     AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, ExplicitRk, LinearOp, LinearSolver, Matrix, MatrixCommon, NonLinearOp,
     NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens,
     NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Sdirk, StateRef,
-    StateRefMut, Vector, VectorIndex, VectorRef,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Sdirk,
+    SensEquations, StateRef, StateRefMut, Vector, VectorIndex, VectorRef,
 };
+
+/// The linear solver of the reset jumps of the backward pass.
+type JumpLs<Eqn> = <<Eqn as Op>::M as DefaultSolver>::LS;
 
 /// A solver of the first-order adjoint equations ([`AdjointEquations`]) and the second-order
 /// adjoint equations ([`Adjoint2Equations`]) backwards in time, for Hessian-vector products of a
@@ -172,7 +175,7 @@ where
                             "Missing reset root metadata between checkpointing segments"
                         )
                     })?;
-                apply_reset2_with_adjoint::<<Eqn::M as DefaultSolver>::LS, _, _, _>(
+                apply_reset2_with_adjoint(
                     &mut self,
                     root_idx,
                     fwd_state_minus.as_ref(),
@@ -282,6 +285,9 @@ struct IntegrateDeltaG2<M: Matrix, LS: LinearSolver<M>> {
     /// the scratch buffers of the projection, and `ν`, in the lanes of `μ`
     scratch_mu: ProjectionScratch<M::V>,
     nu_mu: M::V,
+    /// the direction `v_k` of each lane of `μ` (a copy, so that the state can change while it
+    /// is used)
+    v_mu: M::V,
     /// the forward sensitivities, one lane per (batch, direction)
     s_dir: M::V,
     /// `dg`, and a temporary, one lane per (batch, direction)
@@ -327,10 +333,17 @@ where
         let dir_ctx = lanes.sens_directions().context().clone();
         let mu = |n| lanes.zeros(n);
         let scratch_mu = first.projection().scratch(lanes.context().clone());
+        // ν is only there with algebraic states
+        let nu_len = if first.algebraic_multiplier().is_some() {
+            nstates
+        } else {
+            0
+        };
         Ok(Self {
             first,
             scratch_mu,
-            nu_mu: mu(nstates),
+            nu_mu: mu(nu_len),
+            v_mu: lanes.directions().clone(),
             s_dir: M::V::zeros(nstates, dir_ctx.clone()),
             dg_dir: M::V::zeros(nout, dir_ctx.clone()),
             tmp_dir: M::V::zeros(nout, dir_ctx),
@@ -369,7 +382,8 @@ where
         let t = solver.state().t;
         let one = M::T::one();
         let eqn = &solver.problem().eqn;
-        {
+        // `true` if there is an impulse ν (then it is in `nu_mu`)
+        let has_nu = {
             let aug_eqn = solver.augmented_eqn().unwrap();
             aug_eqn.interpolate_forward_sens(t, &mut self.s_dir)?;
             let out = eqn.out();
@@ -433,36 +447,31 @@ where
                     );
                     self.inc_p.add_assign(&self.tmp_p);
                 }
-                None => {
-                    self.inc_mu.copy_from(&self.w_mu);
-                    self.inc_p.fill(M::T::zero());
-                }
+                // with no output function g = y, and dq does not change
+                None => self.inc_mu.copy_from(&self.w_mu),
             }
 
-            // with algebraic states: v2' = v2 - H_k ν, and dq += (f_py[s_k] + f_pp[v_k])ᵀ ν,
-            // that is inc_p += H^p_k ν
-            if let Some(nu) = self.first.algebraic_multiplier() {
-                let rhs = eqn.rhs();
-                lanes.gather_lambda(nu, &mut self.nu_mu);
-                rhs.hess_transpose_mul_inplace(x, t, &self.nu_mu, &self.s_mu, v, &mut self.tmp_mu);
-                self.inc_mu.sub_assign(&self.tmp_mu);
-                rhs.sens_hess_transpose_mul_inplace(
-                    x,
-                    t,
-                    &self.nu_mu,
-                    &self.s_mu,
-                    v,
-                    &mut self.tmp_p,
-                );
-                self.inc_p.add_assign(&self.tmp_p);
+            // the impulse ν of the first-order jump on λ_a, in the lanes of μ
+            match self.first.algebraic_multiplier() {
+                Some(nu) => {
+                    lanes.gather_lambda(nu, &mut self.nu_mu);
+                    true
+                }
+                None => false,
             }
-        }
-        // move the jump of Mᵀμ onto μ, with the factorisation of the first-order jump
+        };
+        let has_out = eqn.out().is_some();
+        // move the jump of Mᵀμ onto μ (a data time does not depend on p: no time term), with
+        // the factorisation of the first-order jump
         let state = solver.state_mut();
-        state.sg2.sub_assign(&self.inc_p);
-        self.first.projection().project_add_with(
+        if has_out {
+            state.sg2.sub_assign(&self.inc_p);
+        }
+        self.first.projection().project_add2(
             &mut self.scratch_mu,
             &mut self.inc_mu,
+            has_nu.then_some(&self.nu_mu),
+            (&self.s_mu, &self.v_mu, None),
             state.s2,
             state.sg2,
             &eqn.rhs(),
@@ -517,15 +526,15 @@ where
 /// and the algebraic part of `μ⁻` is solved again.
 ///
 /// Call this after the first-order adjoint equations have popped the segment after the reset.
-fn apply_reset2_with_adjoint<'a, LS, Eqn, Solver, AdjointSolver>(
+fn apply_reset2_with_adjoint<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
     root_idx: usize,
     fwd_minus: StateRef<'_, Eqn::V>,
     fwd_plus: StateRef<'_, Eqn::V>,
 ) -> Result<(), DiffsolError>
 where
-    LS: LinearSolver<Eqn::M>,
     Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    Eqn::M: DefaultSolver,
     Solver: OdeSolverMethod<'a, Eqn>,
     AdjointSolver: Adjoint2OdeSolverMethod<'a, Eqn, Solver>,
 {
@@ -567,8 +576,11 @@ where
     )?;
     let c = reset_correction(&reset, t, y_m, f_m, f_p);
     // the consistent ṡ (f_y s + f_p v with no mass matrix) and ÿ (f_y f + f_t) on each side
-    let (sdot_m, ydd_m) = consistent_sens_rates::<LS, _>(problem, &fwd_minus)?;
-    let (sdot_p, ydd_p) = consistent_sens_rates::<LS, _>(problem, &fwd_plus)?;
+    let mut sens_eqn = SensEquations::new(problem)?;
+    let (sdot_m, ydd_m) =
+        consistent_sens_rates::<JumpLs<Eqn>, _>(problem, &mut sens_eqn, &fwd_minus)?;
+    let (sdot_p, ydd_p) =
+        consistent_sens_rates::<JumpLs<Eqn>, _>(problem, &mut sens_eqn, &fwd_plus)?;
     // τ_k = -(r_y s⁻_k + r_p v_k) / d
     let mut root_s = Eqn::V::zeros(nroots, dir_ctx.clone());
     let mut tmp_root = Eqn::V::zeros(nroots, dir_ctx.clone());
@@ -647,9 +659,9 @@ where
     );
 
     // the first-order jump, with the impulse ν on λ_a and the projection at y⁻
-    let (nu, projection) = {
+    let AdjointResetJump { projection, nu } = {
         let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
-        state.apply_reset_with_adjoint_mass_nu::<LS, _, _>(
+        state.apply_reset_with_adjoint_mass_nu::<JumpLs<Eqn>, _, _>(
             problem,
             adjoint_eqn,
             root_idx,
@@ -779,24 +791,28 @@ where
     ddq += &tmp_p;
     ddq.batched_axpy(&tau, &qdot_p, one);
     ddq.batched_axpy(&neg_tau, &qdot_m, one);
-    // with algebraic states, the derivative of the projection: W' = W - H̃_k ν, and
-    // Δdq += (f_py[ξ] + f_pp[v] + τ f_pt)ᵀ ν
-    if projection.has_algebraic() {
-        let nu = lambda_lanes(&nu);
-        hess_with_time_transpose_mul(&rhs, y_m, t, &nu, xi_dir, &mut tmp);
-        mu_m -= &tmp;
-        sens_hess_with_time_transpose_mul(&rhs, y_m, t, &nu, xi_dir, &mut tmp_p);
-        ddq -= &tmp_p;
-    }
+    let nu = nu.map(|nu| lambda_lanes(&nu));
+    let v = v.clone();
 
-    // μ⁻ from the jump of Mᵀμ⁻, then the derivatives of μ (and its output) at the new state,
-    // for the earlier segment
+    // μ⁻ from the jump of Mᵀμ⁻, with the derivative of the projection along ξ (the point
+    // (y⁻(τ(p)), p, τ(p)) moves with p), then the derivatives of μ (and its output) at the new
+    // state, for the earlier segment
     let mut scratch = projection.scratch(mu_ctx);
     let (mut state, _, adjoint2_eqn) = solver.state_and_adjoint_eqns_mut();
     state.s2.fill(Eqn::T::zero());
     state.sg2.add_assign(&ddq);
-    projection.project_add_with(&mut scratch, &mut mu_m, state.s2, state.sg2, &rhs, y_m, t)?;
-    state.set_consistent_augmented2::<LS, _, _>(problem, adjoint2_eqn)
+    projection.project_add2(
+        &mut scratch,
+        &mut mu_m,
+        nu.as_ref(),
+        (&xi, &v, Some(&tau)),
+        state.s2,
+        state.sg2,
+        &rhs,
+        y_m,
+        t,
+    )?;
+    state.set_consistent_augmented2::<JumpLs<Eqn>, _, _>(problem, adjoint2_eqn)
 }
 
 impl<'a, M, Eqn, LS, Solver> Adjoint2OdeSolverMethod<'a, Eqn, Solver>

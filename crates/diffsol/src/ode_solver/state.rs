@@ -500,28 +500,33 @@ where
     AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
     LS: LinearSolver<Eqn::M>,
 {
-    AdjointMassProjection::new_updated(
-        mass,
-        || Ok(adjoint_eqn.rhs().jacobian(s, t)),
-        nparams,
-        s.context().clone(),
-    )
+    AdjointMassProjection::new_updated(mass, || Ok(adjoint_eqn.rhs().jacobian(s, t)), nparams)
+}
+
+/// The first-order adjoint jump at a reset, for the second-order jump (see
+/// [StateRefMut::apply_reset_with_adjoint_mass_nu]).
+pub(crate) struct AdjointResetJump<M: Matrix, LS: LinearSolver<M>> {
+    /// the projection, factorised at the reset
+    pub(crate) projection: AdjointMassProjection<M, LS>,
+    /// the impulse `ν` on the algebraic part of `λ⁻`, or `None` with no algebraic states
+    pub(crate) nu: Option<M::V>,
 }
 
 /// The consistent time derivatives at the forward state `fwd` (with its sensitivities `s`):
 /// `(ṡ, ÿ)`, where `ṡ` is the rhs of the sensitivity equations (with the mass solve, and the
 /// consistent algebraic part for a DAE, see [StateRefMut::set_consistent_augmented]) and `ÿ`
 /// is the second time derivative of the state (see [StateRefMut::second_time_derivative]).
-/// `y`, `dy` and `s` of `fwd` must be consistent; they do not change.
+/// `sens_eqn` are the sensitivity equations of `problem`. `y`, `dy` and `s` of `fwd` must be
+/// consistent; they do not change.
 pub(crate) fn consistent_sens_rates<LS, Eqn>(
     problem: &OdeSolverProblem<Eqn>,
+    sens_eqn: &mut SensEquations<'_, Eqn>,
     fwd: &StateRef<'_, Eqn::V>,
 ) -> Result<(Eqn::V, Eqn::V), DiffsolError>
 where
     Eqn: OdeEquationsImplicitHessian,
     LS: LinearSolver<Eqn::M>,
 {
-    let mut sens_eqn = SensEquations::new(problem)?;
     let s_ctx = fwd.s.context().clone();
     let empty = || Eqn::V::zeros(0, s_ctx.clone());
     let nsg = sens_eqn.out().map(|o| o.nout()).unwrap_or(0);
@@ -548,7 +553,7 @@ where
         t: &mut t,
         h: &mut h,
     };
-    state.set_consistent_augmented::<LS, _, _>(problem, &mut sens_eqn)?;
+    state.set_consistent_augmented::<LS, _, _>(problem, sens_eqn)?;
     let mut ydd = Eqn::V::zeros(fwd.y.len(), fwd.y.context().clone());
     state.second_time_derivative::<LS, _>(problem, &mut ydd)?;
     Ok((ds, ydd))
@@ -1398,9 +1403,10 @@ impl<V: Vector> StateRefMut<'_, V> {
         Ok(())
     }
 
-    /// [Self::apply_reset_with_adjoint_mass], which also returns the impulse `ν` on the
-    /// algebraic part of `λ⁻` (see [AdjointMassProjection::project_add]; 0 with no algebraic
-    /// states) and the projection, factorised at the reset, for the second-order jump.
+    /// [Self::apply_reset_with_adjoint_mass], which also returns the projection, factorised at
+    /// the reset, and the impulse `ν` on the algebraic part of `λ⁻` (see
+    /// [AdjointMassProjection::project_add]; `None` with no algebraic states), for the
+    /// second-order jump.
     pub(crate) fn apply_reset_with_adjoint_mass_nu<LS, Eqn, AugEqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
@@ -1408,7 +1414,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         root_idx: usize,
         fwd_state_minus: StateRef<'_, V>,
         fwd_state_plus: StateRef<'_, V>,
-    ) -> Result<(V, AdjointMassProjection<Eqn::M, LS>), DiffsolError>
+    ) -> Result<AdjointResetJump<Eqn::M, LS>, DiffsolError>
     where
         Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
         AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
@@ -1417,7 +1423,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         let eqn = &problem.eqn;
         let (t, y_minus) = (fwd_state_minus.t, fwd_state_minus.y);
         let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
-        let mut projection = adjoint_projection::<LS, _, _>(
+        let projection = adjoint_projection::<LS, _, _>(
             mass.as_ref(),
             adjoint_eqn,
             self.s,
@@ -1440,9 +1446,19 @@ impl<V: Vector> StateRefMut<'_, V> {
             self.sg,
         )?;
         self.s.fill(V::T::zero());
-        projection.project_add(&mut w, self.s, self.sg, &eqn.rhs(), y_minus, t)?;
+        let mut scratch = projection.scratch(self.s.context().clone());
+        projection.project_add(
+            &mut scratch,
+            &mut w,
+            self.s,
+            self.sg,
+            &eqn.rhs(),
+            y_minus,
+            t,
+        )?;
         self.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)?;
-        Ok((w, projection))
+        let nu = projection.has_algebraic().then_some(w);
+        Ok(AdjointResetJump { projection, nu })
     }
 
     /// The shared part of [Self::apply_reset_with_adjoint] and
@@ -1624,14 +1640,23 @@ impl<V: Vector> StateRefMut<'_, V> {
         )? {
             *self.sg += &q_corr;
             let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
-            let mut projection = adjoint_projection::<LS, _, _>(
+            let projection = adjoint_projection::<LS, _, _>(
                 mass.as_ref(),
                 adjoint_eqn,
                 self.s,
                 t,
                 eqn.rhs().nparams(),
             )?;
-            projection.project_add(&mut lambda_corr, self.s, self.sg, &eqn.rhs(), y, t)?;
+            let mut scratch = projection.scratch(self.s.context().clone());
+            projection.project_add(
+                &mut scratch,
+                &mut lambda_corr,
+                self.s,
+                self.sg,
+                &eqn.rhs(),
+                y,
+                t,
+            )?;
         }
         self.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)
     }
