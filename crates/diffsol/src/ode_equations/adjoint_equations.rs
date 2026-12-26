@@ -8,12 +8,12 @@ use std::{
 
 use crate::{
     error::DiffsolError,
-    ode_equations::{one_sided_time_derivative, one_sided_time_step},
+    ode_equations::{one_sided_time_derivative_with_step, one_sided_time_step},
     op::nonlinear_op::NonLinearOpJacobian,
     AugmentedOdeEquations, CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp,
     LinearOpTranspose, Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
     OdeEquations, OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod,
-    OdeSolverProblem, OdeSolverState, Op, Vector,
+    OdeSolverProblem, OdeSolverState, Op, Scalar, Vector,
 };
 
 pub struct AdjointContext<'a, Eqn, State, Method>
@@ -96,21 +96,12 @@ where
         &self.checkpointers[self.active_checkpointer]
     }
 
-    /// The direction for the one-sided finite difference in time at `t` (see
-    /// [crate::AugmentedOdeEquations::rhs_total_time_derivative]): the direction of `h`, unless
-    /// the difference then leaves the active segment of the checkpoints, where the forward
-    /// solution is not known. For example, at the start of a segment the backward pass (with
-    /// `h < 0`) must take the difference forwards.
-    pub(crate) fn time_derivative_direction(&self, t: Eqn::T, h: Eqn::T) -> Eqn::T {
+    /// The signed step for the one-sided finite difference in time at `t` (see
+    /// [crate::AugmentedOdeEquations::rhs_total_time_derivative]): the forward solution is only
+    /// known in the active segment of the checkpoints, see [segment_time_step].
+    pub(crate) fn time_derivative_step(&self, t: Eqn::T, h: Eqn::T) -> Eqn::T {
         let c = self.active_checkpointer();
-        let span = (Eqn::T::one() + Eqn::T::one()) * one_sided_time_step(t) + c.roundoff(t);
-        if h < Eqn::T::zero() && t - span < c.first_t() {
-            Eqn::T::one()
-        } else if h > Eqn::T::zero() && t + span > c.end_t() {
-            -Eqn::T::one()
-        } else {
-            h
-        }
+        segment_time_step(t, h, c.first_t(), c.end_t())
     }
 
     pub(crate) fn pop_last_checkpointing(&mut self) -> Option<crate::Checkpointing<Eqn, State>> {
@@ -145,9 +136,20 @@ where
         }
         let checkpointer = &self.checkpointers[self.active_checkpointer];
         self.last_t = Some(t);
+        // the forward solution is only known in the active segment: a `t` outside it (outside
+        // all the segments, or in a finite difference over a segment of zero length, see
+        // [Self::time_derivative_step]) uses the state at the nearest end of the segment
+        let (first_t, end_t) = (checkpointer.first_t(), checkpointer.end_t());
+        let t_x = if t < first_t {
+            first_t
+        } else if t > end_t {
+            end_t
+        } else {
+            t
+        };
         let mut solver = self.solver.as_ref().map(|solver| solver.borrow_mut());
         checkpointer
-            .interpolate(solver.as_deref_mut(), t, &mut self.x)
+            .interpolate(solver.as_deref_mut(), t_x, &mut self.x)
             .unwrap();
         // for diffsl, we need to set data for the adjoint state!
         // basically just involves calling the normal rhs function with the new self.x
@@ -962,10 +964,42 @@ where
         w: &mut Eqn::V,
         r: &mut Eqn::V,
     ) {
-        let h = self.context.borrow().time_derivative_direction(t, h);
-        one_sided_time_derivative(t, h, w, r, |c, out| {
+        let e = self.context.borrow().time_derivative_step(t, h);
+        one_sided_time_derivative_with_step(e, w, r, |c, out| {
             self.rhs().call_inplace(s, t + c, out);
         });
+    }
+}
+
+/// The signed step `e` of a one-sided finite difference at `t`, which evaluates at `t + e` and
+/// `t + 2e`, with both evaluations in the segment `[first_t, end_t]`. The step is
+/// [one_sided_time_step] in the direction of `h` if that fits. If not (for example at the start
+/// of a segment in the backward pass, with `h < 0`), the step goes into the side of the segment
+/// that has more space, and is shorter if the segment is too short for the full step. A segment
+/// of zero length has no space: then the step is [one_sided_time_step] (see
+/// [AdjointContext::set_state] for a time outside the segment).
+pub(crate) fn segment_time_step<T: Scalar>(t: T, h: T, first_t: T, end_t: T) -> T {
+    let (zero, one) = (T::zero(), T::one());
+    let two = one + one;
+    let e = one_sided_time_step(t);
+    let (before, after) = (t - first_t, end_t - t);
+    let (sign, space) = if h < zero {
+        (-one, before)
+    } else {
+        (one, after)
+    };
+    if two * e <= space {
+        return sign * e;
+    }
+    let (sign, space) = if before > after {
+        (-one, before)
+    } else {
+        (one, after)
+    };
+    if two * e <= space || space <= zero {
+        sign * e
+    } else {
+        sign * space / two
     }
 }
 
@@ -1220,5 +1254,31 @@ mod tests {
         adj_eqn.rhs.call_inplace(&v, state.t, &mut f);
         let f_expect = FaerVec::from_vec(vec![-0.9, -1.8, -2.9, -3.8], aug_ctx);
         f.assert_eq_st(&f_expect, 1e-10);
+    }
+
+    /// The step of the finite difference stays in a segment, also in a segment that is too
+    /// short for the full step.
+    #[test]
+    fn segment_time_step_stays_in_the_segment() {
+        use super::segment_time_step;
+        use crate::ode_equations::one_sided_time_step;
+        let e = one_sided_time_step(1.0f64);
+        // the full step in the direction of h
+        assert_eq!(segment_time_step(1.0, -0.1, 0.0, 2.0), -e);
+        assert_eq!(segment_time_step(1.0, 0.1, 0.0, 2.0), e);
+        // at the start of a segment, the backward pass goes forwards
+        assert_eq!(segment_time_step(1.0, -0.1, 1.0, 2.0), e);
+        // a segment that is too short: a shorter step to the far end of the segment
+        let len = 1e-8;
+        for (t, h) in [(1.0, -0.1), (1.0, 0.1), (1.0 + len, -0.1), (1.0 + len, 0.1)] {
+            let s = segment_time_step(t, h, 1.0, 1.0 + len);
+            let far = t + 2.0 * s;
+            assert!(
+                s != 0.0 && (1.0..=1.0 + len).contains(&far),
+                "t = {t}, h = {h}"
+            );
+        }
+        // a segment of zero length
+        assert_eq!(segment_time_step(1.0, -0.1, 1.0, 1.0), e);
     }
 }

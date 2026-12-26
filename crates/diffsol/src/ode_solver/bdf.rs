@@ -1607,46 +1607,26 @@ where
         let current_t = state.t;
         let current_h = state.h;
         let order = state.order;
-        Self::interpolate_from_diff(t, &state.diff, current_t, current_h, order, &mut state.y);
-        Self::interpolate_derivative_from_diff(
-            t,
-            &state.diff,
-            current_t,
-            current_h,
-            order,
-            &mut state.dy,
-        );
+        // a value and its time derivative, from the differences of the step
+        let back = |diff: &M, x: &mut Eqn::V, dx: &mut Eqn::V| {
+            Self::interpolate_from_diff(t, diff, current_t, current_h, order, x);
+            Self::interpolate_derivative_from_diff(t, diff, current_t, current_h, order, dx);
+        };
+        back(&state.diff, &mut state.y, &mut state.dy);
         if self.ode_problem.integrate_out {
-            Self::interpolate_from_diff(t, &state.gdiff, current_t, current_h, order, &mut state.g);
+            back(&state.gdiff, &mut state.g, &mut state.dg);
         }
-        if self.s_op.is_some() {
-            Self::interpolate_from_diff(t, &state.sdiff, current_t, current_h, order, &mut state.s);
-            Self::interpolate_derivative_from_diff(
-                t,
-                &state.sdiff,
-                current_t,
-                current_h,
-                order,
-                &mut state.ds,
-            );
+        if let Some(s_op) = self.s_op.as_ref() {
+            back(&state.sdiff, &mut state.s, &mut state.ds);
+            if s_op.eqn().out().is_some() {
+                back(&state.sgdiff, &mut state.sg, &mut state.dsg);
+            }
         }
-        if self.s2_op.is_some() {
-            Self::interpolate_from_diff(
-                t,
-                &state.s2diff,
-                current_t,
-                current_h,
-                order,
-                &mut state.s2,
-            );
-            Self::interpolate_derivative_from_diff(
-                t,
-                &state.s2diff,
-                current_t,
-                current_h,
-                order,
-                &mut state.ds2,
-            );
+        if let Some(s2_op) = self.s2_op.as_ref() {
+            back(&state.s2diff, &mut state.s2, &mut state.ds2);
+            if s2_op.eqn().out().is_some() {
+                back(&state.sg2diff, &mut state.sg2, &mut state.dsg2);
+            }
         }
         state.t = t;
         // the differences are for the old step, and the state is no longer the end of the
@@ -4360,5 +4340,32 @@ mod test {
         assert!(cloned.s_op.is_some());
         assert_eq!(cloned.get_statistics().number_of_steps, 0);
         assert_eq!(cloned.state().s.len(), solver.state().s.len());
+    }
+
+    /// `state_mut_back` moves the integrated output `sg` of the augmented equations back with
+    /// the state.
+    #[test]
+    fn bdf_state_mut_back_interpolates_sens_output() {
+        let (problem, _) = exponential_decay_problem_adjoint::<M>(true, true);
+        let mut forward = problem.bdf::<LS>().unwrap();
+        let (checkpoints, _, _, _) = forward.solve_with_checkpointing(10.0, None).unwrap();
+        let mut solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpoints, Some(forward), None)
+            .unwrap();
+        for _ in 0..3 {
+            solver.step().unwrap();
+        }
+        let state = &solver.state;
+        assert!(solver.s_op.as_ref().unwrap().eqn().out().is_some());
+        let t_mid = state.t - 0.5 * state.h;
+        let mut expect = state.sg.clone();
+        solver
+            .interpolate_aug_inplace(t_mid, &state.sg, &state.sgdiff, &mut expect)
+            .unwrap();
+        let sg_end = state.sg.clone();
+        solver.state_mut_back(t_mid).unwrap();
+        assert_eq!(solver.state().t, t_mid);
+        assert!((solver.state().sg.clone() - &sg_end).norm(2) > 1e-6);
+        solver.state().sg.assert_eq_st(&expect, 1e-12);
     }
 }

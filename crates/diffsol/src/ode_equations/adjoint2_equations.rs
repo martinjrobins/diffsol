@@ -12,7 +12,7 @@ use std::{
 use crate::{
     error::DiffsolError,
     ode_equations::{
-        one_sided_time_derivative,
+        one_sided_time_derivative_with_step,
         sens2_equations::{combination_lanes, sens_directions},
     },
     op::nonlinear_op::NonLinearOpJacobian,
@@ -744,13 +744,9 @@ where
         r: &mut Eqn::V,
     ) {
         // the forward solution is only known in the active segment of the checkpoints
-        let h = self
-            .context
-            .forward
-            .borrow()
-            .time_derivative_direction(t, h);
+        let e = self.context.forward.borrow().time_derivative_step(t, h);
         let lambda = self.context.lambda();
-        one_sided_time_derivative(t, h, w, r, |c, out| {
+        one_sided_time_derivative_with_step(e, w, r, |c, out| {
             self.context.shift_lambda(&lambda, c);
             self.rhs.call_inplace(x, t + c, out);
         });

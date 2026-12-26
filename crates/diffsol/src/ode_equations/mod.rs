@@ -134,13 +134,22 @@ pub(crate) fn one_sided_time_derivative<V: Vector>(
     h: V::T,
     w: &mut V,
     r: &mut V,
+    eval: impl FnMut(V::T, &mut V),
+) {
+    let eps = one_sided_time_step(t);
+    let eps = if h < V::T::zero() { -eps } else { eps };
+    one_sided_time_derivative_with_step(eps, w, r, eval);
+}
+
+/// As [one_sided_time_derivative], with the signed step `eps` in place of `e` in the direction
+/// of `h`.
+pub(crate) fn one_sided_time_derivative_with_step<V: Vector>(
+    eps: V::T,
+    w: &mut V,
+    r: &mut V,
     mut eval: impl FnMut(V::T, &mut V),
 ) {
     let one = V::T::one();
-    let mut eps = one_sided_time_step(t);
-    if h < V::T::zero() {
-        eps = -eps;
-    }
     let two = one + one;
     eval(two * eps, r);
     let r_2e = r.clone();

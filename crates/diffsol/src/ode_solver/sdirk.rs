@@ -1273,6 +1273,49 @@ mod test {
         "###);
     }
 
+    /// `state_mut_back` moves the integrated output `sg` of the augmented equations, and its
+    /// time derivative, back with the state, for both interpolants of the Runge-Kutta solvers
+    /// (esdirk34: Hermite, tsit45: the dense output of the tableau).
+    #[test]
+    fn rk_state_mut_back_interpolates_sens_output() {
+        fn check<'a, Eqn: crate::OdeEquations<T = f64, V = <M as crate::MatrixCommon>::V> + 'a>(
+            mut solver: impl OdeSolverMethod<'a, Eqn>,
+        ) {
+            for _ in 0..2 {
+                solver.step().unwrap();
+            }
+            let (t_start, sg_start, dsg_start) = {
+                let state = solver.state();
+                (state.t, state.sg.clone(), state.dsg.clone())
+            };
+            assert!(sg_start.len() > 0);
+            solver.step().unwrap();
+            let sg_end = solver.state().sg.clone();
+            // back to the start of the last step
+            solver.state_mut_back(t_start).unwrap();
+            let state = solver.state();
+            assert_eq!(state.t, t_start);
+            assert!((sg_end - state.sg).norm(2) > 1e-6);
+            state.sg.assert_eq_st(&sg_start, 1e-10);
+            state.dsg.assert_eq_st(&dsg_start, 1e-6);
+        }
+        let (problem, _) = exponential_decay_problem_adjoint::<M>(true, true);
+        let mut forward = problem.esdirk34::<LS>().unwrap();
+        let (checkpoints, _, _, _) = forward.solve_with_checkpointing(10.0, None).unwrap();
+        check(
+            problem
+                .esdirk34_solver_adjoint::<LS, _>(checkpoints, Some(forward), None)
+                .unwrap(),
+        );
+        let mut forward = problem.tsit45().unwrap();
+        let (checkpoints, _, _, _) = forward.solve_with_checkpointing(10.0, None).unwrap();
+        check(
+            problem
+                .tsit45_solver_adjoint(checkpoints, Some(forward), None)
+                .unwrap(),
+        );
+    }
+
     #[test]
     fn sdirk_test_esdirk34_exponential_decay_adjoint() {
         let (mut problem, soln) = exponential_decay_problem_adjoint::<M>(true, true);
