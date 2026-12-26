@@ -74,7 +74,6 @@ where
         self.s_op.as_mut().map(|op| &mut op.eqn)
     }
     fn state_and_augmented_eqn_mut(&mut self) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugEqn)> {
-        self.is_state_modified = true;
         let state = self.state.as_mut();
         let augmented_eqn = self.s_op.as_mut().map(|op| &mut op.eqn)?;
         Some((state, augmented_eqn))
@@ -191,7 +190,6 @@ pub struct Bdf<
     state: BdfState<Eqn::V, M>,
     tstop: Option<Eqn::T>,
     root_finder: Option<RootFinder<Eqn::V>>,
-    is_state_modified: bool,
     jacobian_update: JacobianUpdate<Eqn::T>,
     /// the step ended at a root or tstop, so the caller may still change h before the next step
     jacobian_check_pending: bool,
@@ -264,7 +262,6 @@ where
             state: self.state.clone(),
             tstop: self.tstop,
             root_finder: self.root_finder.clone(),
-            is_state_modified: self.is_state_modified,
             jacobian_update: self.jacobian_update.clone(),
             jacobian_check_pending: self.jacobian_check_pending,
             config: self.config.clone(),
@@ -353,13 +350,18 @@ where
         self.s2_op.as_ref().map(|op| op.eqn())
     }
 
+    /// The state was changed after its differences were made (see [BdfState::as_mut]), so the
+    /// next step makes the differences first order again.
+    fn is_state_modified(&self) -> bool {
+        !self.state.diff_initialised
+    }
+
     /// The state, the augmented equations and the second augmented equations, to change the
     /// state with the equations (for example to make it consistent after a change), if the
     /// solver has both augmented equations.
     pub(crate) fn state_and_augmented_eqns_mut(
         &mut self,
     ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn, &mut Aug2Eqn)> {
-        self.is_state_modified = true;
         let augmented_eqn = self.s_op.as_mut().map(|op| &mut op.eqn)?;
         let aug2 = self.s2_op.as_mut().map(|op| &mut op.eqn)?;
         Some((self.state.as_mut(), augmented_eqn, aug2))
@@ -496,7 +498,6 @@ where
 
         // init U matrix (deps only on order so need to update whenever order changes)
         let u = Self::_compute_r(state.order, Eqn::T::one());
-        let is_state_modified = false;
 
         Ok(Self {
             convergence,
@@ -536,7 +537,6 @@ where
             state,
             tstop: None,
             root_finder,
-            is_state_modified,
             jacobian_update: JacobianUpdate::new(&problem.ode_options),
             jacobian_check_pending: false,
             config,
@@ -1024,8 +1024,6 @@ where
         }
 
         self.u = Self::_compute_r(1, Eqn::T::one());
-
-        self.is_state_modified = false;
     }
 
     //interpolate solution at time values t* where t-h < t* < t
@@ -1044,7 +1042,7 @@ where
         if s.len() == 0 {
             return Ok(());
         }
-        if !check_interpolate_time(t, ret, s, state.t, state.h, None, self.is_state_modified)? {
+        if !check_interpolate_time(t, ret, s, state.t, state.h, None, self.is_state_modified())? {
             return Ok(());
         }
         Self::interpolate_from_diff(t, diff, state.t, state.h, state.order, ret);
@@ -1469,11 +1467,10 @@ where
             state.h, state.order, state.t
         );
         let old_order = self.state.order;
-        self.state = state;
         // a state that was changed (for example by a reset) after its differences were made
         // has differences that do not agree with it (see [BdfState::as_mut]): the next step
         // makes them first order, as after a change through [OdeSolverMethod::state_mut]
-        self.is_state_modified = !self.state.diff_initialised;
+        self.state = state;
 
         if let Some(op) = self.op.as_mut() {
             op.set_c(self.state.h, self.alpha[self.state.order]);
@@ -1517,7 +1514,7 @@ where
             state.t,
             state.h,
             None,
-            self.is_state_modified,
+            self.is_state_modified(),
         )? {
             return Ok(());
         }
@@ -1535,7 +1532,7 @@ where
             state.t,
             state.h,
             None,
-            self.is_state_modified,
+            self.is_state_modified(),
         )? {
             return Ok(());
         }
@@ -1553,7 +1550,7 @@ where
             state.t,
             state.h,
             None,
-            self.is_state_modified,
+            self.is_state_modified(),
         )? {
             return Ok(());
         }
@@ -1591,19 +1588,18 @@ where
     }
 
     fn state_mut(&mut self) -> StateRefMut<'_, Eqn::V> {
-        self.is_state_modified = true;
         self.state.as_mut()
     }
 
     fn state_mut_back(&mut self, t: Eqn::T) -> Result<(), DiffsolError> {
-        let state = &mut self.state;
-        if self.is_state_modified {
-            if t != state.t {
+        if self.is_state_modified() {
+            if t != self.state.t {
                 return Err(ode_solver_error!(InterpolationTimeOutsideCurrentStep));
             }
             // already at the requested time, nothing to do
             return Ok(());
         }
+        let state = &mut self.state;
         let is_forward = state.h > Eqn::T::zero();
         if (is_forward && t > state.t) || (!is_forward && t < state.t) {
             return Err(ode_solver_error!(InterpolationTimeAfterCurrentTime));
@@ -1653,9 +1649,9 @@ where
             );
         }
         state.t = t;
-        // the state is no longer the end of the recorded step
-        state.last_step = None;
-        self.is_state_modified = true;
+        // the differences are for the old step, and the state is no longer the end of the
+        // recorded step
+        state.invalidate_diffs();
         Ok(())
     }
 
@@ -1704,7 +1700,7 @@ where
             }
         }
 
-        if self.is_state_modified {
+        if self.is_state_modified() {
             // reinitalise root finder if needed
             if let (Some(root_fn), Some(root_finder)) =
                 (problem.eqn.root(), self.root_finder.as_ref())

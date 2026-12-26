@@ -378,7 +378,7 @@ where
             final_time,
             true,
             reset_state,
-            false,
+            CheckpointMode::Off,
             0,
         )?;
         let ntimes = ret_t.len();
@@ -469,7 +469,7 @@ where
                     t_final,
                     false,
                     reset_state,
-                    false,
+                    CheckpointMode::Off,
                     0,
                 )?;
                 // if we've finished then need to set ys to the right length
@@ -488,7 +488,7 @@ where
                     start_col,
                     false,
                     reset_state,
-                    false,
+                    CheckpointMode::Off,
                     0,
                 )?;
                 soln.stop_reason = Some(stop_reason);
@@ -539,7 +539,7 @@ where
                     t_final,
                     false,
                     reset_state,
-                    true,
+                    CheckpointMode::States,
                     max_steps_between_checkpoints,
                 )?;
                 // if we've finished then need to set ys to the right length
@@ -559,7 +559,7 @@ where
                     start_col,
                     false,
                     reset_state,
-                    true,
+                    CheckpointMode::States,
                     max_steps_between_checkpoints,
                 )?;
                 soln.stop_reason = Some(stop_reason);
@@ -626,7 +626,7 @@ where
             0,
             true,
             reset_state,
-            false,
+            CheckpointMode::Off,
             0,
         )?;
 
@@ -688,7 +688,7 @@ where
             final_time,
             true,
             reset_state,
-            true,
+            CheckpointMode::States,
             max_steps_between_checkpoints,
         )?;
         let ntimes = ret_t.len();
@@ -751,7 +751,7 @@ where
             0,
             true,
             reset_state,
-            true,
+            CheckpointMode::States,
             max_steps_between_checkpoints,
         )?;
 
@@ -778,16 +778,6 @@ pub(crate) enum CheckpointMode {
     StatesAndSens,
 }
 
-impl From<bool> for CheckpointMode {
-    fn from(checkpointing: bool) -> Self {
-        if checkpointing {
-            CheckpointMode::States
-        } else {
-            CheckpointMode::Off
-        }
-    }
-}
-
 struct CheckpointingRecorder<Eqn, State, Method>
 where
     Eqn: OdeEquations,
@@ -806,24 +796,19 @@ where
     Eqn::V: DefaultDenseMatrix,
     Method: OdeSolverMethod<'a, Eqn>,
 {
-    fn new(solver: &Method, record_sens: bool) -> Self {
-        let mut samples = HermiteInterpolator::empty(record_sens);
+    /// A recorder for `mode`, or `None` if `mode` is [CheckpointMode::Off].
+    fn new(solver: &Method, mode: CheckpointMode) -> Option<Self> {
+        if mode == CheckpointMode::Off {
+            return None;
+        }
+        let mut samples = HermiteInterpolator::empty(mode == CheckpointMode::StatesAndSens);
         samples.push(&solver.state());
-        Self {
+        Some(Self {
             checkpointers: Vec::new(),
             checkpoints: vec![solver.state_clone()],
             samples,
             phantom: PhantomData,
-        }
-    }
-
-    /// A recorder for `mode`, or `None` if `mode` is [CheckpointMode::Off].
-    fn for_mode(solver: &Method, mode: CheckpointMode) -> Option<Self> {
-        match mode {
-            CheckpointMode::Off => None,
-            CheckpointMode::States => Some(Self::new(solver, false)),
-            CheckpointMode::StatesAndSens => Some(Self::new(solver, true)),
-        }
+        })
     }
 
     fn into_checkpointers(self) -> CheckpointingPath<Eqn, Method::State> {
@@ -900,7 +885,7 @@ pub(crate) fn solve_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn
     start_col: usize,
     continue_after_reset: bool,
     mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
-    checkpointing: impl Into<CheckpointMode>,
+    checkpointing: CheckpointMode,
     max_steps_between_checkpoints: usize,
 ) -> Result<
     (
@@ -916,7 +901,7 @@ where
     let final_time = t_eval[t_eval.len() - 1];
     s.set_stop_time(final_time)?;
     let has_reset = continue_after_reset && s.problem().eqn.reset().is_some();
-    let mut checkpointing = CheckpointingRecorder::for_mode(&*s, checkpointing.into());
+    let mut checkpointing = CheckpointingRecorder::new(&*s, checkpointing);
     let mut nsteps = 0;
     let mut stop_reason: OdeSolverStopReason<Eqn::T>;
     let mut col = start_col;
@@ -1060,7 +1045,7 @@ pub(crate) fn solve<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     final_time: Eqn::T,
     continue_after_reset: bool,
     mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
-    checkpointing: impl Into<CheckpointMode>,
+    checkpointing: CheckpointMode,
     max_steps_between_checkpoints: usize,
 ) -> Result<
     (
@@ -1075,7 +1060,7 @@ where
     write_out(s, ret_y, ret_t, tmp_nout);
     s.set_stop_time(final_time)?;
     let has_reset = continue_after_reset && s.problem().eqn.reset().is_some();
-    let mut checkpointing = CheckpointingRecorder::for_mode(&*s, checkpointing.into());
+    let mut checkpointing = CheckpointingRecorder::new(&*s, checkpointing);
     let mut nsteps = 0;
     let stop_reason = loop {
         match s.step()? {

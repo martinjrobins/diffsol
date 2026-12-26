@@ -113,6 +113,19 @@ where
         }
     }
 
+    /// Mark the differences as out of date, after a change of the state: a solver that gets
+    /// this state makes them first order (see `set_problem` and `Bdf::set_state`). A changed
+    /// state is also no longer the end of the recorded step.
+    pub(crate) fn invalidate_diffs(&mut self) {
+        self.diff_initialised = false;
+        self.sdiff_initialised = false;
+        self.gdiff_initialised = false;
+        self.sgdiff_initialised = false;
+        self.s2diff_initialised = false;
+        self.sg2diff_initialised = false;
+        self.last_step = None;
+    }
+
     pub fn initialise_diff_to_first_order(&mut self) {
         self.order = 1usize;
         self.h_init = Some(self.h);
@@ -351,16 +364,8 @@ where
     }
 
     fn as_mut(&mut self) -> StateRefMut<'_, V> {
-        // the differences may no longer agree with the state: a solver that gets this state
-        // makes them first order (see `set_problem` and `Bdf::set_state`)
-        self.diff_initialised = false;
-        self.sdiff_initialised = false;
-        self.gdiff_initialised = false;
-        self.sgdiff_initialised = false;
-        self.s2diff_initialised = false;
-        self.sg2diff_initialised = false;
-        // a modified state is no longer the end of the recorded step
-        self.last_step = None;
+        // the differences may no longer agree with the state
+        self.invalidate_diffs();
         StateRefMut {
             y: &mut self.y,
             dy: &mut self.dy,
