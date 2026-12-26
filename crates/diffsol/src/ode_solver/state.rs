@@ -151,26 +151,64 @@ pub(crate) struct ResetEvent<V: Vector> {
     pub(crate) c: V,
 }
 
-/// Check that the derivative of root `root_idx` along the flow, `r_y f + r_t`, is not zero in
-/// any batch lane. `what` names the event correction that divides by it.
-fn check_root_flow<V: Vector>(
-    root_flow: &V,
-    root_t: &V,
+/// The derivative of root `root_idx` along the flow, `d = r_y f + r_t`, at the state `y` with
+/// time derivative `f`, one value per batch. The event corrections at a reset or a terminal root
+/// divide by it. `what` names the correction for the errors.
+///
+/// # Errors
+/// Returns an error if `root_idx` is not an output of `root_op`, or if `d` is zero in a batch.
+fn root_flow_denominator<V, R>(
+    root_op: &R,
     root_idx: usize,
+    t: V::T,
+    y: &V,
+    f: &V,
     what: &str,
-) -> Result<(), DiffsolError> {
+) -> Result<V, DiffsolError>
+where
+    V: Vector,
+    R: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
+{
+    let nroots = root_op.nout();
+    if root_idx >= nroots {
+        return Err(ode_solver_error!(
+            Other,
+            format!("root index {root_idx} out of bounds for root function with {nroots} outputs")
+        ));
+    }
+    let ctx = y.context().clone();
+    let mut root_flow = V::zeros(nroots, ctx.clone());
+    root_op.jac_mul_inplace(y, t, f, &mut root_flow);
+    let root_t = root_op.time_partial(y, t);
+    let mut d = V::zeros(1, ctx);
+    d.for_each_batch([&root_flow, &root_t], |d, [rflow, rt], _| {
+        d[0] = rflow[root_idx] + rt[root_idx];
+    });
     let denom_tol = V::T::from_f64(100.0).unwrap() * V::T::EPSILON;
-    for b in 0..root_flow.context().nbatch() {
-        let denom =
-            root_flow.get_batch(b).get_index(root_idx) + root_t.get_batch(b).get_index(root_idx);
-        if denom.abs() <= denom_tol {
+    for b in 0..d.context().nbatch() {
+        if d.get_batch(b).get_index(0).abs() <= denom_tol {
             return Err(ode_solver_error!(
                 Other,
                 format!("{what} undefined: active root derivative along flow is zero")
             ));
         }
     }
-    Ok(())
+    Ok(d)
+}
+
+/// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
+/// `f⁺` the time derivatives of the state before and after the reset. The forward and the
+/// adjoint corrections at a reset both use it.
+fn reset_correction<V, G>(reset_op: &G, t: V::T, y_minus: &V, f_minus: &V, f_plus: &V) -> V
+where
+    V: Vector,
+    G: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
+{
+    let mut c = V::zeros(y_minus.len(), y_minus.context().clone());
+    reset_op.jac_mul_inplace(y_minus, t, f_minus, &mut c);
+    c += reset_op.time_partial(y_minus, t);
+    c -= f_plus;
+    c
 }
 
 /// Make sure that the mass matrix has no non-zero entries in the rows or columns of the
@@ -1020,15 +1058,6 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         let nstates = rhs.nstates();
         let nroots = root_op.nout();
-        if root_idx >= nroots {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "root index {root_idx} out of bounds for root function with {nroots} outputs"
-                )
-            ));
-        }
-
         let ctx = rhs.context().clone();
         if self.s.context().nbatch() != ctx.nbatch() * problem.nsens_directions() {
             return Err(ode_solver_error!(StateProblemMismatch));
@@ -1037,24 +1066,19 @@ impl<V: Vector> StateRefMut<'_, V> {
         let y_before = self.y.clone();
         let f_minus = self.dy.clone();
         let s_before = self.s.clone();
-        let reset_t = reset_op.time_partial(&y_before, t);
-        let root_t = root_op.time_partial(&y_before, t);
+        // check the root before the state changes
+        let d = root_flow_denominator(
+            &root_op,
+            root_idx,
+            t,
+            &y_before,
+            &f_minus,
+            "reset sensitivity correction",
+        )?;
 
         reset_state(self)?;
 
-        let mut correction_dir = V::zeros(nstates, ctx.clone());
-        reset_op.jac_mul_inplace(&y_before, t, &f_minus, &mut correction_dir);
-        correction_dir += &reset_t;
-        correction_dir -= &*self.dy;
-
-        let mut root_flow = V::zeros(nroots, ctx.clone());
-        root_op.jac_mul_inplace(&y_before, t, &f_minus, &mut root_flow);
-        check_root_flow(
-            &root_flow,
-            &root_t,
-            root_idx,
-            "reset sensitivity correction",
-        )?;
+        let correction_dir = reset_correction(&reset_op, t, &y_before, &f_minus, &*self.dy);
 
         // apply reset to all sensitivity channels (shared reset/root Jacobians and `correction_dir`).
         let aug_ctx = s_before.context().clone();
@@ -1073,11 +1097,6 @@ impl<V: Vector> StateRefMut<'_, V> {
         root_p.update(&root_op, &y_before, t);
         root_p.add_to(&mut root_s);
 
-        // d = r_x f⁻ + r_t, one scalar per batch
-        let mut d = V::zeros(1, ctx);
-        d.for_each_batch([&root_flow, &root_t], |d, [rflow, rt], _| {
-            d[0] = rflow[root_idx] + rt[root_idx];
-        });
         // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
         tau_p.for_each_batch([&root_s, &d], |tau, [rs, d], _| {
             tau[0] = -rs[root_idx] / d[0];
@@ -1153,20 +1172,14 @@ impl<V: Vector> StateRefMut<'_, V> {
             ode_solver_error!(Other, "No root operator configured for this problem")
         })?;
 
+        // TODO: support a mass matrix (and algebraic states). The adjoint data jump
+        // (`IntegrateDeltaG` in ode_solver/adjoint.rs) already factorises the `M_dd` and `A_aa`
+        // blocks and solves on the algebraic part: make that a separate type and use it here too.
         if eqn.mass().is_some() {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
 
         let nroots = root_op.nout();
-        if root_idx >= nroots {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "root index {root_idx} out of bounds for root function with {nroots} outputs"
-                )
-            ));
-        }
-
         let ctx = eqn.context().clone();
         let t_event = fwd_state_minus.t;
         let y_minus = fwd_state_minus.y;
@@ -1179,17 +1192,15 @@ impl<V: Vector> StateRefMut<'_, V> {
         let nstates = y_minus.len();
         let nparams = eqn.rhs().nparams();
 
-        let reset_t = reset_op.time_partial(y_minus, t_event);
-        let root_t = root_op.time_partial(y_minus, t_event);
-
-        let mut correction_dir = V::zeros(nstates, ctx.clone());
-        reset_op.jac_mul_inplace(y_minus, t_event, f_minus, &mut correction_dir);
-        correction_dir += reset_t;
-        correction_dir -= f_plus;
-
-        let mut root_flow = V::zeros(nroots, ctx.clone());
-        root_op.jac_mul_inplace(y_minus, t_event, f_minus, &mut root_flow);
-        check_root_flow(&root_flow, &root_t, root_idx, "reset adjoint correction")?;
+        let d = root_flow_denominator(
+            &root_op,
+            root_idx,
+            t_event,
+            y_minus,
+            f_minus,
+            "reset adjoint correction",
+        )?;
+        let correction_dir = reset_correction(&reset_op, t_event, y_minus, f_minus, f_plus);
 
         // with no output function the integrated output is the identity on the state
         let (l_minus, l_plus) = if integrate_out {
@@ -1214,15 +1225,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         // are being integrated.
         match (&l_minus, &l_plus) {
             (Some(l_minus), Some(l_plus)) => root_basis.for_each_batch(
-                [
-                    self.s,
-                    &correction_dir,
-                    &root_flow,
-                    &root_t,
-                    l_minus,
-                    l_plus,
-                ],
-                |basis, [lambda, cdir, rflow, rt, l_minus, l_plus], lane| {
+                [self.s, &correction_dir, &d, l_minus, l_plus],
+                |basis, [lambda, cdir, d, l_minus, l_plus], lane| {
                     //`lane % nchannels` is this lane's output channel.
                     let i = lane % nchannels;
                     let alpha_num = lambda
@@ -1231,17 +1235,17 @@ impl<V: Vector> StateRefMut<'_, V> {
                         .fold(V::T::zero(), |acc, (l, c)| acc + *l * *c)
                         + l_minus[i]
                         - l_plus[i];
-                    basis[root_idx] = alpha_num / (rflow[root_idx] + rt[root_idx]);
+                    basis[root_idx] = alpha_num / d[0];
                 },
             ),
             _ => root_basis.for_each_batch(
-                [self.s, &correction_dir, &root_flow, &root_t],
-                |basis, [lambda, cdir, rflow, rt], _| {
+                [self.s, &correction_dir, &d],
+                |basis, [lambda, cdir, d], _| {
                     let alpha_num = lambda
                         .iter()
                         .zip(cdir.iter())
                         .fold(V::T::zero(), |acc, (l, c)| acc + *l * *c);
-                    basis[root_idx] = alpha_num / (rflow[root_idx] + rt[root_idx]);
+                    basis[root_idx] = alpha_num / d[0];
                 },
             ),
         }
@@ -1310,27 +1314,16 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
 
         let nroots = root_op.nout();
-        if root_idx >= nroots {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "root index {root_idx} out of bounds for root function with {nroots} outputs"
-                )
-            ));
-        }
-
-        let ctx = eqn.context().clone();
         let out = match eqn.out() {
             Some(out_op) => out_op.call(forward.y, forward.t),
             None => forward.y.clone(),
         };
-        let root_t = root_op.time_partial(forward.y, forward.t);
-        let mut root_flow = V::zeros(nroots, ctx.clone());
-        root_op.jac_mul_inplace(forward.y, forward.t, forward.dy, &mut root_flow);
-        check_root_flow(
-            &root_flow,
-            &root_t,
+        let d = root_flow_denominator(
+            &root_op,
             root_idx,
+            forward.t,
+            forward.y,
+            forward.dy,
             "terminal root adjoint correction",
         )?;
 
@@ -1342,12 +1335,9 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut q_corr = V::zeros(nparams, aug_ctx);
         // one output component per lane, so the whole terminal contribution is two batched
         // transpose products with the root basis vector
-        root_basis.for_each_batch(
-            [&out, &root_flow, &root_t],
-            |basis, [out, rflow, rt], lane| {
-                basis[root_idx] = out[lane % nout] / (rflow[root_idx] + rt[root_idx]);
-            },
-        );
+        root_basis.for_each_batch([&out, &d], |basis, [out, d], lane| {
+            basis[root_idx] = out[lane % nout] / d[0];
+        });
         root_op.jac_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut lambda_corr);
         root_op.sens_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut q_corr);
         *self.s += &lambda_corr;
