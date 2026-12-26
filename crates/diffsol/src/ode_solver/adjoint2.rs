@@ -128,7 +128,7 @@ where
                 &mut self,
                 segment_t0,
                 segment_t1,
-                segment_index + 1 < checkpointing_len,
+                segment_index > 0,
                 t_eval,
                 |solver, i| match jumps.as_mut() {
                     Some(jumps) => {

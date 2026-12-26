@@ -1419,7 +1419,7 @@ where
 
     fn apply_reset(&mut self) -> Result<(), DiffsolError> {
         let problem = self.problem();
-        self.state.as_mut().apply_reset_with_mass::<LS, _>(problem)
+        self.state_mut().apply_reset_with_mass::<LS, _>(problem)
     }
 
     fn apply_reset_with_sens(&mut self, root_idx: usize) -> Result<(), DiffsolError>
@@ -1433,8 +1433,7 @@ where
             ));
         }
         let problem = self.problem();
-        self.state
-            .as_mut()
+        self.state_mut()
             .apply_reset_with_sens_mass::<LS, _>(problem, root_idx)
     }
 
@@ -1443,8 +1442,7 @@ where
         Eqn: crate::OdeEquationsImplicitHessian,
     {
         let problem = self.problem();
-        self.state
-            .as_mut()
+        self.state_mut()
             .apply_reset_with_sens2_mass::<LS, _>(problem, root_idx)
     }
 
@@ -3859,6 +3857,35 @@ mod test {
         test_solve_with_reset(solver, &soln, 100.0);
     }
 
+    /// A reset applied directly after `step()` returns a root, with no `state_mut_back`, changes
+    /// the state at the end of the step. The next step must start from the state after the reset,
+    /// and not from the differences of the step before it.
+    #[test]
+    fn test_apply_reset_after_step_bdf() {
+        use crate::ode_equations::test_models::exponential_decay::exponential_decay_with_reset_problem;
+        let (problem, _soln) = exponential_decay_with_reset_problem::<M>();
+        let mut solver = problem.bdf::<LS>().unwrap();
+        loop {
+            if let OdeSolverStopReason::RootFound(_, _) = solver.step().unwrap() {
+                break;
+            }
+        }
+        solver.apply_reset().unwrap();
+        let t_reset = solver.state().t;
+        assert_eq!(solver.state().y[0], 0.4);
+        let t_stop = t_reset + 1.0;
+        solver.set_stop_time(t_stop).unwrap();
+        while solver.step().unwrap() != OdeSolverStopReason::TstopReached {}
+        let y_expect = 0.4 * (-0.1f64).exp();
+        for i in 0..2 {
+            let y = solver.state().y[i];
+            assert!(
+                (y - y_expect).abs() < 1e-4 * y_expect,
+                "y[{i}] = {y}, expected {y_expect}"
+            );
+        }
+    }
+
     /// Test that `solve_dense()` applies resets and continues to the final evaluation time.
     #[test]
     fn test_solve_dense_with_reset_bdf() {
@@ -3877,6 +3904,86 @@ mod test {
         let (problem, soln) = exponential_decay_with_reset_problem_sens::<M>();
         let solver = problem.bdf_sens::<LS>().unwrap();
         test_solve_dense_sensitivities_with_reset(solver, &soln);
+    }
+
+    /// The adjoint reset does not support a mass matrix: the backward pass must fail before it
+    /// solves the adjoint equations, and not at the first reset.
+    #[test]
+    fn test_solve_adjoint_with_reset_and_mass_fails_early_bdf() {
+        use crate::ode_equations::test_models::exponential_decay::exponential_decay_with_single_reset_root_problem_adjoint_with_mass;
+        let problem = exponential_decay_with_single_reset_root_problem_adjoint_with_mass::<M>();
+        let t_eval = [5.0, 10.0];
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, y, _stop_reason) =
+            s.solve_dense_with_checkpointing(&t_eval, None).unwrap();
+        assert!(
+            checkpointer.len() > 1,
+            "the forward solve must apply a reset"
+        );
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
+            .unwrap();
+        let before = problem.eqn.rhs().statistics();
+        let Err(err) = adjoint_solver.solve_adjoint_backwards_pass(&t_eval, &[&y]) else {
+            panic!("the backward pass must fail");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::DiffsolError::OdeSolverError(
+                    crate::error::OdeSolverError::MassMatrixNotSupported
+                )
+            ),
+            "{err:?}"
+        );
+        let after = problem.eqn.rhs().statistics();
+        assert_eq!(after.number_of_jac_adj_muls, before.number_of_jac_adj_muls);
+    }
+
+    /// The dense forward solve writes the output at a root time before it applies the reset, so
+    /// the adjoint must apply the data at that time on the same side of the reset. Here
+    /// `y' = -k y`, `y(0) = 1`, the root is at `y = 0.5` and the reset adds `2r`. The cost is the
+    /// output `y_0` at the root time `t_r`, before the reset: at fixed `t_r` its gradient is
+    /// `(-t_r exp(-k t_r), 0) = (-t_r / 2, 0)`.
+    #[test]
+    fn test_solve_adjoint_data_at_reset_time_bdf() {
+        let (problem, _soln) = exponential_decay_with_single_reset_root_problem_adjoint::<M>(false);
+        let t_final = 1.5 * f64::ln(2.0) / 0.1;
+        // the forward solve takes the same steps for the same final time: find the root time
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, _y, _stop_reason) =
+            s.solve_dense_with_checkpointing(&[t_final], None).unwrap();
+        let t_root = checkpointer[0].last_checkpoint().as_ref().t;
+        assert!((t_root - f64::ln(2.0) / 0.1).abs() < 1e-3);
+
+        let t_eval = [t_root, t_final];
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, y, _stop_reason) =
+            s.solve_dense_with_checkpointing(&t_eval, None).unwrap();
+        assert_eq!(checkpointer.len(), 2);
+        assert_eq!(checkpointer[0].last_checkpoint().as_ref().t, t_root);
+        // the output at the root time is the value before the reset
+        assert!((y[(0, 0)] - 0.5).abs() < 1e-4, "{}", y[(0, 0)]);
+
+        let mut dgdu = y.clone();
+        dgdu[(0, 0)] = 1.0;
+        dgdu[(0, 1)] = 0.0;
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
+            .unwrap();
+        let (state, _) = adjoint_solver
+            .solve_adjoint_backwards_pass(&t_eval, &[&dgdu])
+            .unwrap();
+        let sg = state.as_ref().sg;
+        let expect = [-t_root / 2.0, 0.0];
+        for i in 0..2 {
+            assert!(
+                (sg[i] - expect[i]).abs() < 1e-3 * (1.0 + expect[i].abs()),
+                "gradient {i}: {} != {}",
+                sg[i],
+                expect[i]
+            );
+        }
     }
 
     #[test]

@@ -98,6 +98,13 @@ where
         Eqn::M: DefaultSolver,
     {
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
+        let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
+        // the adjoint reset does not support a mass matrix (see
+        // [crate::StateRefMut::apply_reset_with_adjoint]): fail before the backward solve, not at the
+        // first reset
+        if checkpointing_len > 1 && self.problem().eqn.mass().is_some() {
+            return Err(ode_solver_error!(MassMatrixNotSupported));
+        }
 
         let mut integrate_delta_g = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = self.augmented_eqn().unwrap().aug_context().clone();
@@ -114,7 +121,6 @@ where
         };
         let problem_t0 = self.problem().t0;
         let solve_t1 = self.state().t;
-        let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
         let (first_checkpoint_t, _) = self.augmented_eqn().unwrap().checkpointing_bounds(0);
         let (_, last_checkpoint_t) = self
             .augmented_eqn()
@@ -138,7 +144,7 @@ where
                 &mut self,
                 segment_first_t,
                 segment_end_t,
-                segment_index + 1 < checkpointing_len,
+                segment_index > 0,
                 t_eval,
                 |solver, i| match integrate_delta_g.as_mut() {
                     Some(integrate_delta_g) => {
@@ -325,13 +331,17 @@ where
 }
 
 /// Solve the adjoint backwards from `solve_t1` to `solve_t0`, and stop at each time of `t_eval`
-/// in that interval (except `solve_t1` if `exclude_t1`) to call `jump(solver, i)` with the index
+/// in that interval (except `solve_t0` if `exclude_t0`) to call `jump(solver, i)` with the index
 /// `i` of the time.
+///
+/// A segment that starts at a reset uses `exclude_t0`: the dense forward solve writes the output
+/// at a reset time before it applies the reset, so the data at that time is applied in the
+/// earlier segment, after the adjoint reset.
 pub(crate) fn solve_adjoint_backwards_segment<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
     solve_t0: Eqn::T,
     solve_t1: Eqn::T,
-    exclude_t1: bool,
+    exclude_t0: bool,
     t_eval: &[Eqn::T],
     mut jump: impl FnMut(&mut AdjointSolver, usize) -> Result<(), DiffsolError>,
 ) -> Result<(), DiffsolError>
@@ -345,7 +355,7 @@ where
         .enumerate()
         .rev()
         .filter(|(_, t)| **t <= solve_t1 && **t >= solve_t0)
-        .filter(|(_, t)| !(exclude_t1 && **t == solve_t1))
+        .filter(|(_, t)| !(exclude_t0 && **t == solve_t0))
     {
         match solver.set_stop_time(*t) {
             Ok(_) => while solver.step()? != OdeSolverStopReason::TstopReached {},
