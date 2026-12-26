@@ -2,8 +2,9 @@
 //! (`solve_dense_with_checkpointing` then `solve_adjoint_backwards_pass`) and by pulling the
 //! loss back through the solver's steps (`StepVjp::solve_dense_vjp`). Each measurement is a
 //! whole gradient, forward and backward passes, of the loss `G = 1/2 sum_i |u(t_i)|^2` over
-//! the model's reference times. For comparison, `<name>_forward` measures the loss alone: a
-//! plain dense solve to the same times, without checkpoints or derivatives.
+//! the model's reference times (or the given times for a model with no reference solution).
+//! For comparison, `<name>_forward` measures the loss alone: a plain dense solve to the same
+//! times, without checkpoints or derivatives.
 
 use std::time::Duration;
 
@@ -13,7 +14,9 @@ use criterion::{
 use diffsol::{
     error::DiffsolError,
     ode_equations::test_models::{
-        exponential_decay::exponential_decay_problem_adjoint, robertson::robertson_adjoint,
+        exponential_decay::exponential_decay_problem_adjoint,
+        hessian_models::{model_problem, LogisticDaeReset, LogisticReset},
+        robertson::robertson_adjoint,
         robertson_ode::robertson_ode,
     },
     AdjointOdeSolverMethod, CheckpointingPath, DenseMatrix, MatrixCommon, NalgebraLU, NalgebraMat,
@@ -28,6 +31,12 @@ mod common;
 type M = NalgebraMat<f64>;
 type V = NalgebraVec<f64>;
 type LS = NalgebraLU<f64>;
+
+/// The parameters `(r, k, y0)` of the logistic models with resets, and their solver tolerance.
+const RESET_P: [f64; 3] = [2.0, 2.0, 1.0];
+const RESET_TOL: f64 = 1e-8;
+/// The times of the loss: the forward solves apply two resets before the last time.
+const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
 
 /// `g += 1/2 |u|^2`, in every lane
 fn half_squares(_i: usize, _t: f64, u: &V, g: &mut V) {
@@ -96,21 +105,35 @@ fn bench_gradient<R>(
 /// Benchmark `<name>_forward` and `<name>_step_vjp` for the problem `$problem`, at its
 /// reference times, with the solver made by the problem method `$new`, and,
 /// with `adjoint`, `<name>_adjoint` with the adjoint solver made by that method.
+///
+/// With `times = $t_evals`, `$problem` is the problem alone (with no reference solution), and
+/// the times are `$t_evals`.
 macro_rules! bench_gradients {
+    ($g:expr, $name:expr, $problem:expr, times = $t_evals:expr, new = { $($new:tt)* },
+     adjoint = { $($adjoint:tt)* }) => {{
+        let problem = $problem;
+        let t_evals: Vec<f64> = $t_evals;
+        bench_gradients!(@run $g, $name, problem, t_evals, { $($new)* }, { $($adjoint)* });
+    }};
     ($g:expr, $name:expr, $problem:expr, new = { $($new:tt)* },
      adjoint = { $($adjoint:tt)* }) => {{
         let (problem, t_evals) = common::setup_problem!($problem);
+        bench_gradients!(@run $g, $name, problem, t_evals, { $($new)* }, { $($adjoint)* });
+    }};
+    (@run $g:expr, $name:expr, $problem:ident, $t_evals:ident, { $($new:tt)* },
+     { $($adjoint:tt)* }) => {{
+        let (problem, t_evals) = (&$problem, &$t_evals);
         let name: String = $name;
         bench_gradient($g, format!("{name}_forward"), || {
-            loss_forward(&t_evals, problem.$($new)*()?)
+            loss_forward(t_evals, problem.$($new)*()?)
         });
         bench_gradient($g, format!("{name}_adjoint"), || {
-            grad_adjoint(&t_evals, problem.$($new)*()?, |checkpoints, solver| {
+            grad_adjoint(t_evals, problem.$($new)*()?, |checkpoints, solver| {
                 problem.$($adjoint)*(checkpoints, Some(solver), Some(1))
             })
         });
         bench_gradient($g, format!("{name}_step_vjp"), || {
-            grad_step_vjp(&t_evals, problem.$($new)*()?)
+            grad_step_vjp(t_evals, problem.$($new)*()?)
         });
     }};
     ($g:expr, $name:expr, $problem:expr, new = { $($new:tt)* }) => {{
@@ -177,6 +200,51 @@ fn criterion_benchmark(c: &mut Criterion) {
             "esdirk34".to_string(),
             robertson_adjoint::<M>(),
             new = { esdirk34::<LS> }
+        );
+        g.finish();
+    }
+
+    // -------------------------------------------------------------------------
+    // Logistic growth with two resets (see the hessian test models): as a DAE whose root and
+    // reset depend on the algebraic state, and as the ODE with the same solution, root and
+    // resets. The difference is the cost of the mass matrix and the algebraic state, with the
+    // adjoint reset of a DAE.
+    // -------------------------------------------------------------------------
+    {
+        let mut g = c.benchmark_group("logistic_reset_grad");
+        let dae = || model_problem::<LogisticDaeReset, M>(&RESET_P, RESET_TOL, RESET_TOL);
+        let ode = || model_problem::<LogisticReset, M>(&RESET_P, RESET_TOL, RESET_TOL);
+        bench_gradients!(
+            &mut g,
+            "dae_bdf".to_string(),
+            dae(),
+            times = RESET_T_EVAL.to_vec(),
+            new = { bdf::<LS> },
+            adjoint = { bdf_solver_adjoint::<LS, _> }
+        );
+        bench_gradients!(
+            &mut g,
+            "dae_esdirk34".to_string(),
+            dae(),
+            times = RESET_T_EVAL.to_vec(),
+            new = { esdirk34::<LS> },
+            adjoint = { esdirk34_solver_adjoint::<LS, _> }
+        );
+        bench_gradients!(
+            &mut g,
+            "ode_bdf".to_string(),
+            ode(),
+            times = RESET_T_EVAL.to_vec(),
+            new = { bdf::<LS> },
+            adjoint = { bdf_solver_adjoint::<LS, _> }
+        );
+        bench_gradients!(
+            &mut g,
+            "ode_esdirk34".to_string(),
+            ode(),
+            times = RESET_T_EVAL.to_vec(),
+            new = { esdirk34::<LS> },
+            adjoint = { esdirk34_solver_adjoint::<LS, _> }
         );
         g.finish();
     }

@@ -602,24 +602,6 @@ impl<V: Vector> StateRefMut<'_, V> {
         AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
         LS: LinearSolver<Eqn::M>,
     {
-        self.set_consistent_augmented_with::<LS, _, _>(ode_problem, augmented_eqn, true)
-    }
-
-    /// [Self::set_consistent_augmented], but with algebraic states and `alg_ds` not set, it
-    /// does not solve for the consistent `ds_v` and sets it to 0. This saves a Jacobian of
-    /// the augmented rhs, a total time derivative and a factorisation, where `ds_v` is used only
-    /// as the start of the next step: after each data point of the adjoint backward pass.
-    pub(crate) fn set_consistent_augmented_with<LS, Eqn, AugmentedEqn>(
-        &mut self,
-        ode_problem: &OdeSolverProblem<Eqn>,
-        augmented_eqn: &mut AugmentedEqn,
-        alg_ds: bool,
-    ) -> Result<(), DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
-        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
-        LS: LinearSolver<Eqn::M>,
-    {
         let t = *self.t;
         self.set_augmented_rhs(augmented_eqn);
 
@@ -639,23 +621,19 @@ impl<V: Vector> StateRefMut<'_, V> {
                     self.s,
                     self.ds,
                 )?;
-                if alg_ds {
-                    let jac = augmented_eqn.rhs().jacobian(self.s, t);
-                    let mut neg_w = V::zeros(self.ds.len(), self.ds.context().clone());
-                    augmented_eqn.rhs_total_time_derivative(
-                        self.y, self.dy, self.s, t, *self.h, &mut neg_w, self.ds,
-                    );
-                    neg_w *= scale(-V::T::one());
-                    solve_consistent_derivative::<LS, _>(
-                        &mass,
-                        &jac,
-                        &algebraic_indices,
-                        &neg_w,
-                        self.ds,
-                    )?;
-                } else {
-                    self.ds.assign_at_indices(&algebraic_indices, V::T::zero());
-                }
+                let jac = augmented_eqn.rhs().jacobian(self.s, t);
+                let mut neg_w = V::zeros(self.ds.len(), self.ds.context().clone());
+                augmented_eqn.rhs_total_time_derivative(
+                    self.y, self.dy, self.s, t, *self.h, &mut neg_w, self.ds,
+                );
+                neg_w *= scale(-V::T::one());
+                solve_consistent_derivative::<LS, _>(
+                    &mass,
+                    &jac,
+                    &algebraic_indices,
+                    &neg_w,
+                    self.ds,
+                )?;
             }
         }
 

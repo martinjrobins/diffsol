@@ -240,19 +240,13 @@ where
                     Some(integrate_delta_g) => {
                         let dgdu_i = dgdu_eval.iter().map(|dgdu| dgdu.column(i));
                         integrate_delta_g.integrate_delta_g(solver, dgdu_i)?;
-                        // the jump changes s, so calculate ds and dsg again: the first step
-                        // after the jump uses them (BDF, and Runge-Kutta methods with an
-                        // explicit first stage). The consistent ds_v of a DAE costs a Jacobian
-                        // and a factorisation at each data point, which can double the cost of
-                        // the backward pass, and it is only the start of the next step: ds_v is
-                        // set to 0
+                        // the jump changes s, so calculate ds and dsg again
                         let problem = solver.problem();
                         let (mut state, adjoint_eqn) =
                             solver.state_and_augmented_eqn_mut().unwrap();
-                        state.set_consistent_augmented_with::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                        state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
                             problem,
                             adjoint_eqn,
-                            false,
                         )
                     }
                     None => Ok(()),
@@ -1464,6 +1458,47 @@ mod mass_event_tests {
             }
         };
     }
+
+    /// After each data jump of a DAE, the adjoint state must be fully consistent, also the
+    /// algebraic part of `ds`. With an incorrect algebraic part (it was 0), each rejected step is
+    /// tried again from the same start, and the backward pass of this problem took 2059
+    /// (ESDIRK34) and 7006 (BDF) steps, in place of 973 and 4748. The step limits catch this.
+    macro_rules! many_data_points_test {
+        ($name:ident, $fwd:ident, $adj:ident, $max_steps:expr) => {
+            #[test]
+            fn $name() {
+                use crate::OdeSolverConfig;
+                let t_eval: Vec<f64> = (1..=42).map(|i| 0.05 * i as f64).collect();
+                let problem = problem::<LogisticDaeReset>(&P);
+                let mut solver = problem.$fwd::<Ls>().unwrap();
+                let (path, _, _, _) = solver
+                    .solve_with_checkpointing(*t_eval.last().unwrap(), None)
+                    .unwrap();
+                let mut adjoint = problem.$adj::<Ls, _>(path, Some(solver), Some(1)).unwrap();
+                *adjoint.config_mut().as_base_mut().maximum_number_timesteps = $max_steps;
+                let dgdu = dgdu(nout::<LogisticDaeReset>(), t_eval.len());
+                let (state, _) = adjoint
+                    .solve_adjoint_backwards_pass(&t_eval, &[&dgdu])
+                    .unwrap();
+                // the ESDIRK34 adjoint is about 1.2e-5 (relative) from the forward
+                // sensitivities here, also with the old algebraic part of ds
+                let expected = forward_grad::<LogisticDaeReset>(&t_eval);
+                assert_close(
+                    "many data points",
+                    &state.as_ref().sg.clone_as_vec(),
+                    &expected,
+                    2e-5,
+                );
+            }
+        };
+    }
+    many_data_points_test!(
+        many_data_points_esdirk34,
+        esdirk34,
+        esdirk34_solver_adjoint,
+        1500
+    );
+    many_data_points_test!(many_data_points_bdf, bdf, bdf_solver_adjoint, 6000);
 
     /// The second-order adjoint does not support a reset with a mass matrix: it must still
     /// return an error.
