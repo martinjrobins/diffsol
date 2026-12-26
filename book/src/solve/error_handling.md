@@ -30,7 +30,7 @@ Other `OdeSolverError` variants tell you that the solver was used incorrectly. S
 - `StopTimeBeforeCurrentTime` and `StopTimeAtCurrentTime`: the stop time must be after the current time.
 - `InvalidTEval`: the times given to `solve_dense` must increase, and they must not be before the current time.
 - `InterpolationTimeAfterCurrentTime` and `InterpolationTimeOutsideCurrentStep`: you can interpolate only inside the last step.
-- `MassMatrixNotSupported`: the explicit Runge-Kutta solver does not support a mass matrix, and the second-order adjoint does not support a reset with a mass matrix.
+- `MassMatrixNotSupported`: the explicit Runge-Kutta solver does not support a mass matrix.
 - `FailedToGetMutableReference`: a solver still borrows the problem. Drop the solver, or call `take_state()`, before you change the problem.
 
 ## Example: continue after too many steps

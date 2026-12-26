@@ -497,7 +497,7 @@ where
 /// batch `b` is in lane `b * I * K + i * K + k`.
 ///
 /// `μ` and `dq` are not in the error control of the solver. The mass matrix must not depend on
-/// the parameters.
+/// the parameters or on time.
 pub struct Adjoint2Equations<'a, Eqn, Method>
 where
     Eqn: OdeEquations,
