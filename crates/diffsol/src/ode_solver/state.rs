@@ -11,7 +11,7 @@ use crate::{
     nonlinear_solver::{convergence::Convergence, NonLinearSolver},
     ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquations2,
     AugmentedOdeEquationsImplicit, ConstantOp, Context, InitOp, LinearOp, LinearSolver, Matrix,
-    NewtonNonlinearSolver, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian,
+    NewtonNonlinearSolver, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
     NonLinearOpSensAdjoint, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
     OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations,
     Vector, VectorIndex, VectorView,
@@ -195,6 +195,37 @@ where
         }
     }
     Ok(d)
+}
+
+/// The derivative of the time of root `root_idx` with respect to the parameters, one value per
+/// sensitivity lane: `τ_p = -[r_y s + r_p e]_k / d`, with `s` the sensitivities (one lane per
+/// batch and direction), `e` the directions (`seed`, or the unit vectors if there is no seed) and
+/// `d` from [root_flow_denominator].
+pub(crate) fn root_time_sens<M, R>(
+    root_op: &R,
+    root_idx: usize,
+    t: M::T,
+    y: &M::V,
+    s: &M::V,
+    seed: Option<&M::V>,
+    d: &M::V,
+) -> M::V
+where
+    M: Matrix,
+    R: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
+        + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
+{
+    let aug_ctx = s.context().clone();
+    let mut root_s = M::V::zeros(root_op.nout(), aug_ctx.clone());
+    root_op.jac_mul_inplace(y, t, s, &mut root_s);
+    let mut root_p = ParamTerm::<M>::new(root_op, seed);
+    root_p.update(root_op, y, t);
+    root_p.add_to(&mut root_s);
+    let mut tau_p = M::V::zeros(1, aug_ctx);
+    tau_p.for_each_batch([&root_s, d], |tau, [rs, d], _| {
+        tau[0] = -rs[root_idx] / d[0];
+    });
+    tau_p
 }
 
 /// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
@@ -1161,7 +1192,6 @@ impl<V: Vector> StateRefMut<'_, V> {
         })?;
 
         let nstates = rhs.nstates();
-        let nroots = root_op.nout();
         let ctx = rhs.context().clone();
         if self.s.context().nbatch() != ctx.nbatch() * problem.nsens_directions() {
             return Err(ode_solver_error!(StateProblemMismatch));
@@ -1185,26 +1215,15 @@ impl<V: Vector> StateRefMut<'_, V> {
         let correction_dir = reset_correction(&reset_op, t, &y_before, &f_minus, &*self.dy);
 
         // apply reset to all sensitivity channels (shared reset/root Jacobians and `correction_dir`).
-        let aug_ctx = s_before.context().clone();
-        let mut root_s = V::zeros(nroots, aug_ctx.clone());
-        let mut tau_p = V::zeros(1, aug_ctx.clone());
-        let mut s_plus = V::zeros(nstates, aug_ctx);
+        let mut s_plus = V::zeros(nstates, s_before.context().clone());
         let seed = problem.sens_seed.as_ref();
         let mut reset_p = ParamTerm::<Eqn::M>::new(&reset_op, seed);
-        let mut root_p = ParamTerm::<Eqn::M>::new(&root_op, seed);
 
         reset_op.jac_mul_inplace(&y_before, t, &s_before, &mut s_plus);
         reset_p.update(&reset_op, &y_before, t);
         reset_p.add_to(&mut s_plus);
 
-        root_op.jac_mul_inplace(&y_before, t, &s_before, &mut root_s);
-        root_p.update(&root_op, &y_before, t);
-        root_p.add_to(&mut root_s);
-
-        // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
-        tau_p.for_each_batch([&root_s, &d], |tau, [rs, d], _| {
-            tau[0] = -rs[root_idx] / d[0];
-        });
+        let tau_p = root_time_sens(&root_op, root_idx, t, &y_before, &s_before, seed, &d);
         s_plus.batched_axpy(&tau_p, &correction_dir, V::T::one());
         self.s.copy_from(&s_plus);
 
@@ -1417,10 +1436,11 @@ impl<V: Vector> StateRefMut<'_, V> {
                     "one dgdu vector is necessary for each adjoint channel"
                 );
                 let f = forward.dy;
+                // with no output function the output is the state
+                let mut dgdu = V::zeros(eqn.nout(), aug_ctx.clone());
+                scatter_channels(dgdu_at_root.into_iter(), nchannels, &mut dgdu);
                 match eqn.out() {
                     Some(out_op) => {
-                        let mut dgdu = V::zeros(out_op.nout(), aug_ctx.clone());
-                        scatter_channels(dgdu_at_root.into_iter(), nchannels, &mut dgdu);
                         // -u_y^T dgdu
                         let mut neg_uy_dgdu = V::zeros(eqn.rhs().nstates(), aug_ctx.clone());
                         out_op.jac_transpose_mul_inplace(
@@ -1438,8 +1458,6 @@ impl<V: Vector> StateRefMut<'_, V> {
                         );
                     }
                     None => {
-                        let mut dgdu = V::zeros(eqn.rhs().nstates(), aug_ctx.clone());
-                        scatter_channels(dgdu_at_root.into_iter(), nchannels, &mut dgdu);
                         root_basis.for_each_batch([&dgdu, f, &d], |basis, [dgdu, f, d], _| {
                             basis[root_idx] = dot(dgdu, f) / d[0];
                         });

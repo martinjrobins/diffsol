@@ -164,7 +164,7 @@ where
                 let aug_eqn = self.augmented_eqn().unwrap();
                 let fwd_state_minus = aug_eqn.checkpointing_last_state(segment_index - 1);
                 let root_idx = aug_eqn
-                    .checkpointing_terminal_root_idx(segment_index - 1)
+                    .checkpointing_root_idx(segment_index - 1)
                     .ok_or_else(|| {
                         ode_solver_error!(
                             Other,
@@ -238,7 +238,7 @@ where
     let aug_eqn = solver.augmented_eqn().unwrap();
     let checkpointing_len = aug_eqn.checkpointing_len();
     if aug_eqn
-        .checkpointing_terminal_root_idx(checkpointing_len - 1)
+        .checkpointing_root_idx(checkpointing_len - 1)
         .is_some()
     {
         return Err(ode_solver_error!(

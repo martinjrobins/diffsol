@@ -95,8 +95,7 @@ where
     /// no time at `τ` does not change with `τ`. This correction does not support a mass matrix.
     ///
     /// A time of `t_eval` is at the stop time `τ` if it is within the rounding tolerance
-    /// `100 ε (|τ| + |τ - t_s|)` of `τ`, with `t_s` the first time of the last segment (the same
-    /// form as the tolerance of the root finder). Give the stop time that the forward solve
+    /// [crate::Checkpointing::roundoff] of the last segment at `τ`. Give the stop time that the forward solve
     /// returns (for example the time of [crate::OdeSolverStopReason::RootFound]): a time with a
     /// larger error is not at the stop time, and the stop-time correction is then not applied.
     /// Data at times after the stop time is not used.
@@ -148,22 +147,26 @@ where
             ));
         }
 
-        // the tolerance within which a time is at the end of the last segment, if it ends at a stop
-        let stop_tol = match self
+        // if the last segment ends at a stop: its root, and the rounding tolerance within which a
+        // time is at the stop time (see [crate::Checkpointing::roundoff])
+        let stop = match self
             .augmented_eqn()
             .unwrap()
             .checkpointing_end(checkpointing_len - 1)
         {
-            SegmentEnd::Stop(_) => {
-                let (last_first_t, last_end_t) = self
+            SegmentEnd::Stop(root_idx) => {
+                let tol = self
                     .augmented_eqn()
                     .unwrap()
-                    .checkpointing_bounds(checkpointing_len - 1);
-                stop_time_tol(last_first_t, last_end_t)
+                    .checkpointing_roundoff(checkpointing_len - 1, last_checkpoint_t);
+                Some((root_idx, tol))
             }
-            _ => Eqn::T::zero(),
+            _ => None,
         };
-        apply_stop_time_correction(&mut self, checkpointing_len, t_eval, dgdu_eval, stop_tol)?;
+        if let Some((root_idx, tol)) = stop {
+            apply_stop_time_correction(&mut self, root_idx, tol, t_eval, dgdu_eval)?;
+        }
+        let stop_tol = stop.map_or(Eqn::T::zero(), |(_, tol)| tol);
 
         for segment_index in (0..checkpointing_len).rev() {
             let (segment_first_t, segment_end_t) = self
@@ -219,7 +222,7 @@ where
                 let root_idx = self
                     .augmented_eqn()
                     .unwrap()
-                    .checkpointing_terminal_root_idx(segment_index - 1)
+                    .checkpointing_root_idx(segment_index - 1)
                     .ok_or_else(|| {
                         ode_solver_error!(
                             Other,
@@ -249,14 +252,13 @@ where
 /// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state (see
 /// [crate::StateRefMut::state_mut_adjoint_terminal_root]), then make `ds` and `dsg` consistent.
 /// With an empty `dgdu_eval` the loss is the integral of the output. Otherwise the loss changes
-/// with the stop time only if the last time of `t_eval` is the stop time, within `stop_tol` (see
-/// [stop_time_tol]).
+/// with the stop time only if the last time of `t_eval` is the stop time, within `stop_tol`.
 fn apply_stop_time_correction<'a, Eqn, Solver, S>(
     solver: &mut S,
-    checkpointing_len: usize,
+    root_idx: usize,
+    stop_tol: Eqn::T,
     t_eval: &[Eqn::T],
     dgdu_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
-    stop_tol: Eqn::T,
 ) -> Result<(), DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
@@ -265,51 +267,36 @@ where
     S: AdjointOdeSolverMethod<'a, Eqn, Solver>,
 {
     let aug_eqn = solver.augmented_eqn().unwrap();
-    let SegmentEnd::Stop(root_idx) = aug_eqn.checkpointing_end(checkpointing_len - 1) else {
-        return Ok(());
-    };
-    let fwd_state = aug_eqn.checkpointing_last_state(checkpointing_len - 1);
+    let fwd_state = aug_eqn.checkpointing_last_state(aug_eqn.checkpointing_len() - 1);
     let fwd_state = fwd_state.as_ref();
-    let integrate_out = solver.problem().integrate_out;
-    let (mut state, adj_eqn) = solver
-        .state_and_augmented_eqn_mut()
-        .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
-    if dgdu_eval.is_empty() {
-        state.state_mut_adjoint_terminal_root(
-            adj_eqn.eqn(),
-            root_idx,
-            fwd_state,
-            integrate_out,
-            None::<std::iter::Empty<<Eqn::V as Vector>::View<'_>>>,
-        )?;
+    // the data term at the stop time (the last column of each dgdu matrix), or the integral of
+    // the output if there is no data
+    let dgdu_at_root = if dgdu_eval.is_empty() {
+        None
     } else if t_eval
         .last()
         .is_some_and(|&t| (t - fwd_state.t).abs() <= stop_tol)
     {
-        let dgdu_at_root = dgdu_eval.iter().map(|dgdu| dgdu.column(dgdu.ncols() - 1));
-        state.state_mut_adjoint_terminal_root(
-            adj_eqn.eqn(),
-            root_idx,
-            fwd_state,
-            integrate_out,
-            Some(dgdu_at_root),
-        )?;
+        Some(dgdu_eval.iter().map(|dgdu| dgdu.column(dgdu.ncols() - 1)))
     } else {
+        // no data at the stop time: the loss does not change with it
         return Ok(());
-    }
+    };
+    let integrate_out = solver.problem().integrate_out;
+    let (mut state, adj_eqn) = solver
+        .state_and_augmented_eqn_mut()
+        .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
+    state.state_mut_adjoint_terminal_root(
+        adj_eqn.eqn(),
+        root_idx,
+        fwd_state,
+        integrate_out,
+        dgdu_at_root,
+    )?;
     // the correction changes s; a mass matrix is not supported for it, so the consistent ds is
     // the adjoint rhs at the new s
     state.set_consistent_augmented_without_mass(adj_eqn);
     Ok(())
-}
-
-/// The tolerance within which a time is at the stop time `t_stop` of a forward solve, with
-/// `t_start` the first time of the segment that ends at the stop. It has the form of the
-/// tolerance of the root finder, `100 ε (|t| + |h|)`, with the length of the segment as the bound
-/// of the step `h`. It is only a rounding tolerance: a data time before the stop time by more
-/// than it is a fixed time, which does not change with the stop time.
-pub(crate) fn stop_time_tol<T: Scalar>(t_start: T, t_stop: T) -> T {
-    T::from_f64(100.0).unwrap() * T::EPSILON * (t_stop.abs() + (t_stop - t_start).abs())
 }
 
 /// The largest magnitude of each lane's cost gradients in `dgdus` (one matrix per channel), as a
@@ -439,8 +426,8 @@ where
 ///
 /// A time within `end_tol` of `solve_t1` is at `solve_t1`: its jump is applied there, before
 /// the solve. For a segment that ends at a stop, `end_tol` is the rounding tolerance of the stop
-/// time ([stop_time_tol]), so that a data time at the stop is used also if it is a little after
-/// the end of the segment. Give zero for an exact end.
+/// time ([crate::Checkpointing::roundoff]), so that a data time at the stop is used also if it is
+/// a little after the end of the segment. Give zero for an exact end.
 ///
 /// A segment that starts at a reset uses `exclude_t0`: the dense forward solve writes the output
 /// at a reset time before it applies the reset, so the data at that time is applied in the
@@ -960,7 +947,7 @@ where
 mod terminal_root_tests {
     use crate::{
         ode_equations::test_models::hessian_models::{model_problem, LogisticRoot, ModelEqn},
-        AdjointOdeSolverMethod, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, Matrix,
+        AdjointOdeSolverMethod, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
         MatrixCommon, NalgebraMat, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
         OdeSolverStopReason, SegmentEnd, SensitivitiesOdeSolverMethod, Vector,
     };
@@ -1008,45 +995,50 @@ mod terminal_root_tests {
     }
 
     fn dgdu(w: &[f64]) -> Dense {
-        let mut dgdu = Dense::zeros(1, w.len(), Default::default());
-        for (c, w) in w.iter().enumerate() {
-            dgdu.set_index(0, c, *w);
-        }
-        dgdu
+        Dense::from_vec(1, w.len(), w.to_vec(), Default::default())
     }
 
-    /// The loss `L(p)` from a dense solve, and the output at the stop time `g(τ(p))`.
-    macro_rules! data_loss {
-        ($fwd:ident) => {
-            |p: &[f64]| -> (f64, f64) {
-                let problem = problem(p);
-                let mut solver = problem.$fwd::<Ls>().unwrap();
-                let (ys, stop) = solver.solve_dense(&T_EVAL).unwrap();
-                assert!(matches!(stop, OdeSolverStopReason::RootFound(_, _)));
-                assert_eq!(ys.ncols(), T_EVAL.len());
-                let loss = (0..T_EVAL.len()).map(|c| W[c] * ys.get_index(0, c)).sum();
-                (loss, ys.get_index(0, T_EVAL.len() - 1))
-            }
-        };
+    // The finite differences always use ESDIRK34 solves: the step and order sequence of a BDF
+    // solve changes with the parameters, so the BDF loss is not smooth enough for them.
+
+    /// The loss `L(p)` from a dense solve.
+    fn data_loss(p: &[f64]) -> f64 {
+        let ys = dense_solve(p);
+        (0..T_EVAL.len()).map(|c| W[c] * ys.get_index(0, c)).sum()
+    }
+
+    /// The output at the stop time, `g(τ(p))`.
+    fn stop_output(p: &[f64]) -> f64 {
+        dense_solve(p).get_index(0, T_EVAL.len() - 1)
+    }
+
+    fn dense_solve(p: &[f64]) -> Dense {
+        let problem = problem(p);
+        let mut solver = problem.esdirk34::<Ls>().unwrap();
+        let (ys, stop) = solver.solve_dense(&T_EVAL).unwrap();
+        assert!(matches!(stop, OdeSolverStopReason::RootFound(_, _)));
+        assert_eq!(ys.ncols(), T_EVAL.len());
+        ys
     }
 
     /// The integral of the output `∫₀^τ g dt` from a solve that stops at the root.
-    macro_rules! integral_loss {
-        ($fwd:ident) => {
-            |p: &[f64]| -> f64 {
-                let mut problem = problem(p);
-                problem.integrate_out = true;
-                let mut solver = problem.$fwd::<Ls>().unwrap();
-                let (path, _, _, stop) = solver.solve_with_checkpointing(2.0, None).unwrap();
-                assert!(matches!(stop, OdeSolverStopReason::RootFound(_, _)));
-                path.last()
-                    .unwrap()
-                    .last_checkpoint()
-                    .as_ref()
-                    .g
-                    .get_index(0)
-            }
-        };
+    fn integral_loss(p: &[f64]) -> f64 {
+        let mut problem = problem(p);
+        problem.integrate_out = true;
+        let mut solver = problem.esdirk34::<Ls>().unwrap();
+        let (path, _, _, stop) = solver.solve_with_checkpointing(2.0, None).unwrap();
+        assert!(matches!(stop, OdeSolverStopReason::RootFound(_, _)));
+        path.last()
+            .unwrap()
+            .last_checkpoint()
+            .as_ref()
+            .g
+            .get_index(0)
+    }
+
+    /// The stop column (the last column) of the forward sensitivities `[channel][column]`.
+    fn at_stop(sens: &[Vec<f64>]) -> Vec<f64> {
+        sens.iter().map(|s| s[T_EVAL.len() - 1]).collect()
     }
 
     /// The adjoint gradient of the loss `L` (with data) or of the integral (with no data).
@@ -1107,8 +1099,6 @@ mod terminal_root_tests {
         }};
     }
 
-    /// The finite differences always use ESDIRK34 solves: the step and order sequence of a BDF
-    /// solve changes with the parameters, so the BDF loss is not smooth enough for them.
     macro_rules! terminal_root_tests {
         ($name:ident, $fwd:ident, $sens:ident, $adj:ident) => {
             mod $name {
@@ -1116,39 +1106,40 @@ mod terminal_root_tests {
 
                 #[test]
                 fn data_adjoint_matches_fd() {
-                    let expected = fd(|p| data_loss!(esdirk34)(p).0);
+                    let expected = fd(data_loss);
                     let grad = adjoint_grad!($fwd, $adj, true);
                     assert_close("data adjoint", &grad, &expected, 1e-5);
                 }
 
                 #[test]
                 fn integral_adjoint_matches_fd() {
-                    let expected = fd(integral_loss!(esdirk34));
+                    let expected = fd(integral_loss);
                     let grad = adjoint_grad!($fwd, $adj, false);
                     assert_close("integral adjoint", &grad, &expected, 1e-5);
                 }
 
                 #[test]
                 fn forward_sens_at_stop_matches_fd() {
-                    let expected = fd(|p| data_loss!(esdirk34)(p).1);
+                    let expected = fd(stop_output);
                     let sens = forward_sens!($sens, None);
-                    let last = T_EVAL.len() - 1;
-                    let at_stop: Vec<_> = sens.iter().map(|s| s[last]).collect();
-                    assert_close("forward stop column", &at_stop, &expected, 1e-5);
+                    assert_close("forward stop column", &at_stop(&sens), &expected, 1e-5);
                 }
 
                 #[test]
                 fn forward_sens_with_seed_matches_fd() {
                     let seed = vec![1.0, -0.5, 0.2, 0.3, 0.7, -1.1];
-                    let fd_grad = fd(|p| data_loss!(esdirk34)(p).1);
+                    let fd_grad = fd(stop_output);
                     let expected: Vec<f64> = seed
                         .chunks(P.len())
                         .map(|dir| dir.iter().zip(&fd_grad).map(|(a, b)| a * b).sum())
                         .collect();
                     let sens = forward_sens!($sens, Some(seed));
-                    let last = T_EVAL.len() - 1;
-                    let at_stop: Vec<_> = sens.iter().map(|s| s[last]).collect();
-                    assert_close("seeded forward stop column", &at_stop, &expected, 1e-5);
+                    assert_close(
+                        "seeded forward stop column",
+                        &at_stop(&sens),
+                        &expected,
+                        1e-5,
+                    );
                 }
 
                 #[test]

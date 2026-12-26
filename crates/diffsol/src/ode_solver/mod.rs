@@ -1834,10 +1834,7 @@ pub(crate) mod tests {
         };
         assert_eq!(checkpointers.len(), 1);
         // a staged solve stops at the root: the end is a stop until the solve continues
-        assert_eq!(
-            checkpointers[0].terminal_stop_root_idx(),
-            Some(first_root_idx)
-        );
+        assert_eq!(checkpointers[0].end(), SegmentEnd::Stop(first_root_idx));
 
         let state_after_reset = state_after_manual_reset::<Eqn, MethodF>(&first_forward_solver);
         let terminal_forward_solver = build_forward(Some(state_after_reset))
@@ -1856,10 +1853,7 @@ pub(crate) mod tests {
             checkpointers[0].terminal_reset_root_idx(),
             Some(first_root_idx)
         );
-        assert_eq!(
-            checkpointers[1].terminal_stop_root_idx(),
-            Some(terminal_root_idx)
-        );
+        assert_eq!(checkpointers[1].end(), SegmentEnd::Stop(terminal_root_idx));
 
         let problem = terminal_forward_solver.problem();
         let final_forward_state = terminal_forward_solver.state_clone();
@@ -1969,10 +1963,7 @@ pub(crate) mod tests {
         };
         assert_eq!(checkpointers.len(), 1);
         // a staged solve stops at the root: the end is a stop until the solve continues
-        assert_eq!(
-            checkpointers[0].terminal_stop_root_idx(),
-            Some(first_root_idx)
-        );
+        assert_eq!(checkpointers[0].end(), SegmentEnd::Stop(first_root_idx));
 
         let state_after_reset = state_after_manual_reset::<Eqn, MethodF>(&first_forward_solver);
         build_forward(Some(state_after_reset.clone()))
@@ -2003,8 +1994,8 @@ pub(crate) mod tests {
             Some(first_root_idx)
         );
         assert_eq!(
-            checkpointers.last().unwrap().terminal_stop_root_idx(),
-            Some(terminal_root_idx)
+            checkpointers.last().unwrap().end(),
+            SegmentEnd::Stop(terminal_root_idx)
         );
 
         let dgdu_eval = dsum_squaresdp(&forward_soln.ys, &data);

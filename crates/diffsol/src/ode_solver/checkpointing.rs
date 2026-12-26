@@ -386,26 +386,10 @@ where
         self.end
     }
 
-    /// The root index if this segment ends at a root, with a reset or a stop.
-    pub fn terminal_root_idx(&self) -> Option<usize> {
-        match self.end {
-            SegmentEnd::Time => None,
-            SegmentEnd::Reset(root_idx) | SegmentEnd::Stop(root_idx) => Some(root_idx),
-        }
-    }
-
     /// The root index if this segment ends at a root where a reset was applied.
     pub fn terminal_reset_root_idx(&self) -> Option<usize> {
         match self.end {
             SegmentEnd::Reset(root_idx) => Some(root_idx),
-            _ => None,
-        }
-    }
-
-    /// The root index if this segment ends at a root where the solve stopped (with no reset).
-    pub fn terminal_stop_root_idx(&self) -> Option<usize> {
-        match self.end {
-            SegmentEnd::Stop(root_idx) => Some(root_idx),
             _ => None,
         }
     }

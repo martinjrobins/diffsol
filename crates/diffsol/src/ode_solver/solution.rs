@@ -148,21 +148,15 @@ impl<V: DefaultDenseMatrix> Solution<V> {
                         col,
                         &mut self.tmp_nout,
                     );
-                    crate::ode_solver::sensitivities::write_state_sens_out(
-                        problem,
-                        &state,
-                        &mut self.y_sens,
-                        col,
-                        &mut self.tmp_nout,
-                        &mut self.tmp_nsens_out,
-                        &mut out_sens,
-                    );
-                    crate::ode_solver::sensitivities::add_stop_time_sens_correction(
+                    crate::ode_solver::sensitivities::write_stop_sens_out(
                         problem,
                         &state,
                         root_idx,
                         &mut self.y_sens,
                         col,
+                        &mut self.tmp_nout,
+                        &mut self.tmp_nsens_out,
+                        &mut out_sens,
                     )?;
                     self.ts[col] = state.t;
                     col + 1
