@@ -248,57 +248,6 @@ macro_rules! gemv_data {
     }};
 }
 
-/// `y_b = a * self_b[:, start..start + nc] * x + beta * y_b` for every batch of `y`, with `x` a
-/// host coefficient slice shared by all batches. `ColRef::from_slice` wraps it without copying,
-/// so faer's own `matmul` still does the work.
-macro_rules! gemv_cols_data {
-    ($self:ident, $start:expr, $nc:expr, $a:ident, $x:ident, $beta:ident, $y:ident, $op:literal) => {{
-        $y.context
-            .assert_broadcastable_into($self.context.nbatch(), $op);
-        let (start, nc) = ($start, $nc);
-        // only a debug assert: `ncols()` on the owned matrix is a division, and this runs once
-        // per Runge-Kutta stage.  An out-of-range range still panics in release, inside faer's
-        // `subcols`.
-        debug_assert!(
-            start + nc <= $self.ncols(),
-            concat!($op, ": column range out of bounds")
-        );
-        // an empty column range contributes nothing, leaving y = beta * y
-        if nc == 0 {
-            if $beta.is_zero() {
-                $y.fill(T::zero());
-            } else if !$beta.is_one() {
-                for b in 0..$y.data.ncols() {
-                    let mut column = $y.data.rb_mut().col_mut(b);
-                    column *= faer::Scale($beta);
-                }
-            }
-        } else {
-            let x = faer::ColRef::from_slice(&$x[..nc]);
-            let nb = $y.data.ncols();
-            for b in 0..nb {
-                let mut column = $y.data.rb_mut().col_mut(b);
-                let accum = if $beta.is_zero() {
-                    Accum::Replace
-                } else {
-                    if !$beta.is_one() {
-                        column *= faer::Scale($beta);
-                    }
-                    Accum::Add
-                };
-                matmul(
-                    column,
-                    accum,
-                    $self.data.rb().subcols($self.col_bcast(b, start, nb), nc),
-                    x,
-                    $a,
-                    $self.context.par,
-                );
-            }
-        }
-    }};
-}
-
 impl<T: FaerScalar> Matrix for FaerMat<T> {
     type Sparsity = Dense<Self>;
     type SparsityRef<'a> = DenseRef<'a, Self>;
@@ -509,17 +458,19 @@ impl<T: FaerScalar> DenseMatrix for FaerMat<T> {
         );
         self.data[(i, self.col(0, j))]
     }
+    #[inline]
     fn gemv_cols(&self, start: usize, end: usize, alpha: T, x: &[T], beta: T, y: &mut FaerVec<T>) {
-        assert!(start <= end, "gemv_cols: column range start > end");
-        assert!(
-            end - start <= crate::matrix::MAX_SMALL_COLS,
-            "gemv_cols: column range exceeds MAX_SMALL_COLS"
-        );
-        assert!(
-            x.len() >= end - start,
-            "gemv_cols: x must hold at least end - start values"
-        );
-        gemv_cols_data!(self, start, end - start, alpha, x, beta, y, "gemv_cols")
+        let Some(x) = super::prepare_gemv_cols(self, start..end, x, beta, y) else {
+            return;
+        };
+        let nb = y.data.ncols();
+        let lanes = y.data.col_iter_mut().enumerate().map(|(b, y)| {
+            let c = self.col_bcast(b, start, nb);
+            let col = move |j| self.data.col_as_slice(c + j);
+            (col, y.try_as_col_major_mut().unwrap().as_slice_mut())
+        });
+        // Faer's matvec scales the coefficient before multiplying by the matrix entry.
+        super::gemv_cols_lanes(lanes, x, beta, |a, w| a * (alpha * w));
     }
     fn ger_cols(&mut self, start: usize, end: usize, alpha: T, x: &[T], y: &FaerVec<T>) {
         assert!(start <= end, "ger_cols: column range start > end");
@@ -533,8 +484,7 @@ impl<T: FaerScalar> DenseMatrix for FaerMat<T> {
         );
         self.context
             .assert_broadcastable_into(y.context.nbatch(), "ger_cols");
-        // only a debug assert, as in `gemv_cols`: an out-of-range column still panics in
-        // release, inside faer's `col_mut`
+        // An out-of-range column still panics in faer's `col_mut` in release.
         debug_assert!(end <= self.ncols(), "ger_cols: column range out of bounds");
         let nc = end - start;
         if nc == 0 {

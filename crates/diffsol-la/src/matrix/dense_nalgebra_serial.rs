@@ -47,12 +47,8 @@ impl<T: NalgebraScalar> NalgebraMat<T> {
 /// Measured with the `lin_alg_ops mul_cols_by`
 const MUL_COLS_TILE: usize = 1024;
 
-/// Lanes with at most this many rows take the short-lane paths of `gemv_cols` and
-/// `update_backward_diff`: a loop per column over so few rows costs more than its arithmetic,
-/// so those paths finish each element before moving to the next.
-/// Taller lanes keep contiguous per-column loops, which vectorise.
-///
-/// Measured with the `lin_alg_ops` `gemv_cols` and `update_backward_diff` benches
+/// Short-lane cutoff for `gemv_cols`, `ger_cols` and `update_backward_diff`.
+/// Measured with the `lin_alg_ops` benches.
 const SHORT_LANE_ROWS: usize = 8;
 
 impl<T: NalgebraScalar> DefaultSolver for NalgebraMat<T> {
@@ -241,88 +237,6 @@ macro_rules! gemv_data {
                 $a,
                 &$self.data.columns($self.col_bcast(b, 0, nb), nc),
                 &$x.data.column($x.batch(b, nb)),
-                $beta,
-            );
-        }
-    }};
-}
-
-/// `y_b = a * self_b[:, start..start + nc] * x + beta * y_b` for every batch of `y`, with `x` a
-/// host coefficient slice shared by all batches. Short lanes are summed directly on the raw
-/// storage; anything else goes to nalgebra's own `gemv` (`DVectorView::from_slice` wraps `x`
-/// without copying).
-macro_rules! gemv_cols_data {
-    ($self:ident, $start:expr, $nc:expr, $a:ident, $x:ident, $beta:ident, $y:ident, $op:literal) => {{
-        $y.context
-            .assert_broadcastable_into($self.context.nbatch(), $op);
-        let (start, nc) = ($start, $nc);
-        // only a debug assert: `ncols()` on the owned matrix is a division, and this runs once
-        // per Runge-Kutta stage.  An out-of-range range still panics in release, inside
-        // nalgebra's `columns` or slicing the lane below.
-        debug_assert!(
-            start + nc <= $self.ncols(),
-            concat!($op, ": column range out of bounds")
-        );
-        let nb = $y.data.ncols();
-        let nr = $self.data.nrows();
-        let src_nb = $self.context.nbatch();
-        // empty columns or lanes go to `gemv` below, which handles them (the lane walk here
-        // cannot step through zero-length lanes)
-        if src_nb == nb && nc > 0 && nr > 0 && nr <= SHORT_LANE_ROWS {
-            // Short lanes: nalgebra's `gemv` runs a loop per column, which over so few rows
-            // costs more than its arithmetic, so accumulate each element over the columns in a
-            // register and store it once. Each element is summed in the order `gemv` uses
-            // (`a * col_0 * x_0 + beta * y`, then `a * col_j * x_j + y`), so the result is
-            // bit-for-bit the same.
-            let w = &$x[..nc];
-            let lane_len = $self.data.ncols() / src_nb * nr;
-            let range = start * nr..(start + nc) * nr;
-            let sum_cols = |cols: &[T], i: usize, mut acc: T| {
-                for (j, wj) in w.iter().enumerate().skip(1) {
-                    acc = $a * cols[j * nr + i] * *wj + acc;
-                }
-                acc
-            };
-            // the lane layout is fixed, so step through it rather than recomputing each lane's
-            // offset (a division) per lane
-            let lanes = $y
-                .data
-                .as_mut_slice()
-                .chunks_exact_mut(nr)
-                .zip($self.data.as_slice().chunks_exact(lane_len));
-            if $beta.is_zero() {
-                for (yb, src_lane) in lanes {
-                    let cols = &src_lane[range.clone()];
-                    for (i, yi) in yb.iter_mut().enumerate() {
-                        *yi = sum_cols(cols, i, $a * cols[i] * w[0]);
-                    }
-                }
-            } else {
-                for (yb, src_lane) in lanes {
-                    let cols = &src_lane[range.clone()];
-                    for (i, yi) in yb.iter_mut().enumerate() {
-                        *yi = sum_cols(cols, i, $a * cols[i] * w[0] + $beta * *yi);
-                    }
-                }
-            }
-            return;
-        }
-        // Tall lanes, a broadcast matrix, an empty column range or empty lanes: nalgebra's
-        // `gemv` per lane, which vectorises the tall columns.
-        let x = DVectorView::from_slice(&$x[..nc], nc);
-        if nb == 1 {
-            // a single lane calls `gemv` directly: going through the lane loop costs a tall
-            // single lane 3-14% (`lin_alg_ops gemv_cols/nalgebra/{10,100,500}`)
-            $y.data
-                .column_mut(0)
-                .gemv($a, &$self.data.columns($self.col(0, start), nc), &x, $beta);
-            return;
-        }
-        for b in 0..nb {
-            $y.data.column_mut(b).gemv(
-                $a,
-                &$self.data.columns($self.col_bcast(b, start, nb), nc),
-                &x,
                 $beta,
             );
         }
@@ -570,6 +484,7 @@ impl<T: NalgebraScalar> DenseMatrix for NalgebraMat<T> {
         );
         self.data[(i, self.col(0, j))]
     }
+    #[inline]
     fn gemv_cols(
         &self,
         start: usize,
@@ -579,16 +494,31 @@ impl<T: NalgebraScalar> DenseMatrix for NalgebraMat<T> {
         beta: T,
         y: &mut NalgebraVec<T>,
     ) {
-        assert!(start <= end, "gemv_cols: column range start > end");
-        assert!(
-            end - start <= crate::matrix::MAX_SMALL_COLS,
-            "gemv_cols: column range exceeds MAX_SMALL_COLS"
-        );
-        assert!(
-            x.len() >= end - start,
-            "gemv_cols: x must hold at least end - start values"
-        );
-        gemv_cols_data!(self, start, end - start, alpha, x, beta, y, "gemv_cols")
+        let Some(x) = super::prepare_gemv_cols(self, start..end, x, beta, y) else {
+            return;
+        };
+        let nb = y.data.ncols();
+        let nr = self.nrows();
+        let data = self.data.as_slice();
+        let outputs = y.data.as_mut_slice().chunks_exact_mut(nr);
+        // Nalgebra scales the matrix entry first, which matters for large weights.
+        let product = |a, w| alpha * a * w;
+        // The row bound lets the compiler unroll short lanes. Matching batches
+        // can walk the two buffers together without computing a broadcast index.
+        if nr <= SHORT_LANE_ROWS && self.context.nbatch() == nb {
+            let inputs = data.chunks_exact(self.ncols() * nr);
+            let lanes = outputs.zip(inputs).map(|(y, src)| {
+                let col = move |j: usize| &src[(start + j) * nr..(start + j + 1) * nr];
+                (col, y)
+            });
+            return super::gemv_cols_lanes(lanes, x, beta, product);
+        }
+        let lanes = outputs.enumerate().map(|(b, y)| {
+            let c = self.col_bcast(b, start, nb);
+            let col = move |j: usize| &data[(c + j) * nr..(c + j + 1) * nr];
+            (col, y)
+        });
+        super::gemv_cols_lanes(lanes, x, beta, product);
     }
     fn ger_cols(&mut self, start: usize, end: usize, alpha: T, x: &[T], y: &NalgebraVec<T>) {
         assert!(start <= end, "ger_cols: column range start > end");
@@ -602,8 +532,7 @@ impl<T: NalgebraScalar> DenseMatrix for NalgebraMat<T> {
         );
         self.context
             .assert_broadcastable_into(y.context.nbatch(), "ger_cols");
-        // only a debug assert, as in `gemv_cols`: an out-of-range range still panics in
-        // release, inside nalgebra's `columns_mut` or slicing the lane below
+        // In release, nalgebra's `columns_mut` or slicing the lane still checks the range.
         debug_assert!(end <= self.ncols(), "ger_cols: column range out of bounds");
         let nc = end - start;
         let nr = self.data.nrows();

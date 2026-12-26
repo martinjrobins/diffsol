@@ -507,7 +507,7 @@ where
     let mut group = c.benchmark_group(label);
     // a fifth-order BDF difference table: sum columns 0..=5
     let weights = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125];
-    for &(ns, nb) in DIFF_CELLS {
+    for &(ns, nb) in DIFF_CELLS.iter().chain(&[(1_000, 1), (10_000, 1)]) {
         group.bench_function(BenchmarkId::from_parameter(cell_id(ns, nb)), |b| {
             let ctx = ctx_with_nbatch::<M::C>(nb);
             let mut mat = M::zeros(ns, weights.len() + 3, ctx.clone());
@@ -515,6 +515,23 @@ where
             let mut v = M::V::zeros(ns, ctx.clone());
             b.iter(|| {
                 mat.gemv_cols(0, weights.len(), 1.0, &weights, 0.0, &mut v);
+                black_box(&v);
+                ctx.synchronize();
+            });
+        });
+    }
+    // BDF derivative interpolation skips the constant column. The order is
+    // chosen at runtime, and low orders expose per-lane overhead in small systems.
+    let (ns, nb) = (3, 1_000);
+    let ctx = ctx_with_nbatch::<M::C>(nb);
+    let mat = M::from_vec(ns, 8, vec![2.0; ns * 8 * nb], ctx.clone());
+    let mut v = M::V::zeros(ns, ctx.clone());
+    for order in 1..=5 {
+        let id = BenchmarkId::new(format!("dy_k{order}"), cell_id(ns, nb));
+        group.bench_with_input(id, &order, |b, &order| {
+            b.iter(|| {
+                let w = black_box(&weights[..order]);
+                mat.gemv_cols(1, 1 + w.len(), 1.0, w, 0.0, &mut v);
                 black_box(&v);
                 ctx.synchronize();
             });
@@ -582,7 +599,7 @@ fn bench_update_backward_diff<M: Matrix<T = f64> + DenseMatrix + 'static>(
 
 /// Sizes seen by the RK stage accumulation: the hot benchmark problems are tiny
 /// (`exponential_decay` is 2 states, `robertson` 3), which `MSIZES` does not cover.
-const RK_SIZES: &[usize] = &[2, 3, 10, 100, 500];
+const RK_SIZES: &[usize] = &[2, 3, 10, 100, 500, 1_000, 10_000];
 
 /// 🔴 stage_accumulate — `y = y0 + sum_{j<k} w_j * diff[:, j]`, the RK stage combination
 /// (`Rk::do_stage`, `SdirkCallable::set_phi`) and the BDF predictor/psi update, on the
