@@ -40,6 +40,8 @@
 //! the directions with [crate::OdeBuilder::sens_seed].
 
 use crate::linear_solver::solve_with_matrix;
+use crate::ode_equations::one_sided_time_derivative;
+use crate::ode_solver::state::consistent_derivative_matrix;
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
@@ -47,7 +49,7 @@ use crate::{
     NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsImplicitAdjoint, OdeSolverMethod,
     OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
 };
-use num_traits::Zero;
+use num_traits::{One, Zero};
 use std::ops::{AddAssign, SubAssign};
 
 /// What [StepVjp::solve_dense_vjp_fwd] keeps for [StepVjp::solve_dense_vjp_bkwd]: the state
@@ -436,8 +438,7 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     /// [Self::solve_dense_vjp] calls it when its solve starts at the initial time. On return,
     /// `cotangent` is partly transformed and must not be reused.
     ///
-    /// Fails if `start` is not at the problem's initial time, or if the problem has algebraic
-    /// states and [crate::InitialConditionSolverOptions::set_alg_dv] is set (not supported).
+    /// Fails if `start` is not at the problem's initial time.
     fn initial_state_vjp(
         &self,
         start: &Self::State,
@@ -466,6 +467,56 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
             let (algebraic, differential) = mass.partition_indices_by_zero_diagonal();
             (mass, algebraic, differential)
         });
+        if let Some((mass, algebraic, differential)) = algebraic
+            .as_ref()
+            .filter(|(_, algebraic, _)| !algebraic.is_empty())
+        {
+            // with algebraic states, the consistent initialisation solves A dy = b, with
+            //   A = [M_dd 0; f_ad f_aa] and b = (f_d(y); -f_a,t(y))
+            // (see StateRefMut::set_consistent). With mu = A^{-T} dy_bar and the residual
+            // r(y, p) = b - A dy at constant dy, the cotangents are y_bar += r_y^T mu and
+            // p_bar += r_p^T mu, where
+            //   r_d = f_d - M_dd dy_d: r_y^T mu_d = f_y^T mu_d (mu_d is mu with zero algebraic
+            //     rows), and the same for p with f_p
+            //   r_a = -(f_a,y dy + f_a,t): r_y^T mu_a = -d/de [f_y(y + e dy, t + e)^T mu_a],
+            //     because the second derivatives are symmetric, and the same for p with f_p
+            // dy_bar is then used up: the algebraic y below is found with dy_bar = 0
+            let one = Eqn::T::one();
+            let jac = rhs.jacobian(y0, t0);
+            let a = consistent_derivative_matrix(mass, &jac, algebraic);
+            let mut mu = cotangent.as_ref().dy.clone();
+            solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&a, &mut mu, true)?;
+            let mut mu_d = mu.clone();
+            mu_d.assign_at_indices(algebraic, Eqn::T::zero());
+            let mut mu_a = mu;
+            mu_a.assign_at_indices(differential, Eqn::T::zero());
+
+            // the rhs operators give -f_y^T mu_d and -f_p^T mu_d
+            rhs.jac_transpose_mul_inplace(y0, t0, &mu_d, &mut tmp_nstates);
+            rhs.sens_transpose_mul_inplace(y0, t0, &mu_d, &mut tmp_nparams);
+            cotangent.as_mut().y.sub_assign(&tmp_nstates);
+            p_bar.sub_assign(&tmp_nparams);
+
+            // -d/de [f_y^T mu_a] is the derivative of the rhs operators along (dy, 1)
+            let dy0 = start.as_ref().dy;
+            let mut y_eps = y0.clone();
+            let mut d_y = Eqn::V::zeros(rhs.nstates(), ctx.clone());
+            one_sided_time_derivative(t0, one, &mut d_y, &mut tmp_nstates, |c, out| {
+                y_eps.copy_from(y0);
+                y_eps.axpy(c, dy0, one);
+                rhs.jac_transpose_mul_inplace(&y_eps, t0 + c, &mu_a, out);
+            });
+            let mut d_p = Eqn::V::zeros(rhs.nparams(), ctx.clone());
+            one_sided_time_derivative(t0, one, &mut d_p, &mut tmp_nparams, |c, out| {
+                y_eps.copy_from(y0);
+                y_eps.axpy(c, dy0, one);
+                rhs.sens_transpose_mul_inplace(&y_eps, t0 + c, &mu_a, out);
+            });
+            cotangent.as_mut().y.add_assign(&d_y);
+            p_bar.add_assign(&d_p);
+            cotangent.as_mut().dy.fill(Eqn::T::zero());
+        }
+
         // lambda, the cotangent of the residual f(y) - M dy of the initialisation
         let lambda = match algebraic {
             Some((mass, algebraic, _)) if algebraic.is_empty() => {
@@ -474,16 +525,11 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&mass, &mut lambda, true)?;
                 lambda
             }
-            Some(_) if problem.ic_options.set_alg_dv => {
-                return Err(ode_solver_error!(
-                    Other,
-                    "initial_state_vjp does not support the set_alg_dv initial condition option"
-                ));
-            }
             Some((mass, algebraic, differential)) => {
                 // the consistent initialisation solves for w = (dy_d, y_a) from
                 //   R(w) = (f_d(y) - M_dd dy_d, f_a(y)) = 0
-                // and sets dy_a = 0, so with J_w^T lambda = -w_bar, where
+                // (dy_bar is 0 here: the cotangent of dy is used up above), so with
+                // J_w^T lambda = -w_bar, where
                 //   J_w^T = [-M_dd^T, 0; f_dv^T, f_av^T]:
                 //   lambda_d = M_dd^{-T} dy_bar_d
                 //   lambda_a = -f_av^{-T} (y_bar_a + f_dv^T lambda_d)
@@ -1849,6 +1895,109 @@ mod tests {
             assert_close(&p_bar, &V::from_vec(fd, Default::default()), 1.0);
         }
 
+        /// As [initial_state_derivative], for a DAE with an algebraic constraint that is not
+        /// linear and depends on the time, so that the consistent `dz = 2 p1 x dx + p2` depends
+        /// on the parameters through the second derivatives of the rhs:
+        /// `x' = -p0 x + z`, `0 = p1 x² + p2 t - z`, from `x = p0`.
+        #[test]
+        fn initial_state_derivative_nonlinear_algebraic() {
+            use crate::{OdeBuilder, OdeSolverMethod, OdeSolverState};
+            let problem_at = |p: [f64; 3]| {
+                let problem = OdeBuilder::<M>::new()
+                    .p(p)
+                    .rhs_adjoint_implicit(
+                        |x: &[f64], p: &[f64], t: f64, y: &mut [f64]| {
+                            y[0] = -p[0] * x[0] + x[1];
+                            y[1] = p[1] * x[0] * x[0] + p[2] * t - x[1];
+                        },
+                        |x: &[f64], p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = -p[0] * v[0] + v[1];
+                            y[1] = 2.0 * p[1] * x[0] * v[0] - v[1];
+                        },
+                        // -J^T v
+                        |x: &[f64], p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = p[0] * v[0] - 2.0 * p[1] * x[0] * v[1];
+                            y[1] = -v[0] + v[1];
+                        },
+                        // -f_p^T v
+                        |x: &[f64], _p: &[f64], t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = x[0] * v[0];
+                            y[1] = -x[0] * x[0] * v[1];
+                            y[2] = -t * v[1];
+                        },
+                    )
+                    .mass_adjoint(
+                        |x: &[f64], _p: &[f64], _t: f64, beta: f64, y: &mut [f64]| {
+                            y[0] = x[0] + beta * y[0];
+                            y[1] *= beta;
+                        },
+                        |x: &[f64], _p: &[f64], _t: f64, beta: f64, y: &mut [f64]| {
+                            y[0] = x[0] + beta * y[0];
+                            y[1] *= beta;
+                        },
+                    )
+                    .init_adjoint(
+                        |p: &[f64], _t: f64, y: &mut [f64]| {
+                            y[0] = p[0];
+                            y[1] = 0.0;
+                        },
+                        // -y0_p^T v
+                        |_p: &[f64], _t: f64, v: &[f64], y: &mut [f64]| {
+                            y[0] = -v[0];
+                            y[1] = 0.0;
+                            y[2] = 0.0;
+                        },
+                        2,
+                    )
+                    .build()
+                    .unwrap();
+                with_tolerances(problem)
+            };
+            let p = [0.5, 2.0, 0.3];
+            let (c_y, c_dy) = ([0.7, -1.3], [1.1, 0.4]);
+            // the consistent initial state in closed form: the Newton solve for z stops at its
+            // tolerance, so central differences of its result are not accurate enough
+            let objective = |p: [f64; 3]| {
+                let x = p[0];
+                let z = p[1] * x * x;
+                let dx = -p[0] * x + z;
+                let dz = 2.0 * p[1] * x * dx + p[2];
+                c_y[0] * x + c_y[1] * z + c_dy[0] * dx + c_dy[1] * dz
+            };
+
+            let problem = problem_at(p);
+            let solver = problem.bdf::<LS>().unwrap();
+            let start = solver.state_clone();
+            // z = p1 x² = 0.5, dx = -p0 x + z = 0.25, dz = 2 p1 x dx + p2 = 0.8
+            assert_close(
+                start.as_ref().dy,
+                &V::from_vec(vec![0.25, 0.8], Default::default()),
+                1.0,
+            );
+            let mut cot = start.zeros_like();
+            cot.as_mut()
+                .y
+                .copy_from(&V::from_vec(c_y.to_vec(), Default::default()));
+            cot.as_mut()
+                .dy
+                .copy_from(&V::from_vec(c_dy.to_vec(), Default::default()));
+            let mut p_bar = V::zeros(3, Default::default());
+            solver
+                .initial_state_vjp(&start, &mut cot, &mut p_bar)
+                .unwrap();
+
+            let eps = 1e-6;
+            let fd: Vec<f64> = (0..3)
+                .map(|k| {
+                    let (mut plus, mut minus) = (p, p);
+                    plus[k] += eps;
+                    minus[k] -= eps;
+                    (objective(plus) - objective(minus)) / (2.0 * eps)
+                })
+                .collect();
+            assert_close(&p_bar, &V::from_vec(fd, Default::default()), 1.0);
+        }
+
         /// As [initial_state_derivative], for an ODE with a mass matrix that is not singular
         /// and not symmetric, where the initial `dy = M^-1 f(y)`:
         /// `M = [2 1; 0 3]`, `f = (-p0 x0, p1 x0 - x1)`, from `x = (p0, 1)`.
@@ -1946,21 +2095,6 @@ mod tests {
                 })
                 .collect();
             assert_close(&p_bar, &V::from_vec(fd, Default::default()), 1.0);
-        }
-
-        /// initial_state_vjp does not support the derivative of the algebraic states.
-        #[test]
-        fn initial_state_vjp_rejects_set_alg_dv() {
-            use crate::{OdeSolverMethod, OdeSolverState, Op};
-            let (mut problem, _) = robertson_adjoint::<M>();
-            problem.ic_options.set_alg_dv = true;
-            let solver = problem.bdf::<LS>().unwrap();
-            let start = solver.state_clone();
-            let mut cot = start.zeros_like();
-            let mut p_bar = V::zeros(problem.eqn.nparams(), Default::default());
-            assert!(solver
-                .initial_state_vjp(&start, &mut cot, &mut p_bar)
-                .is_err());
         }
 
         #[test]

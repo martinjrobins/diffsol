@@ -17,7 +17,7 @@ use crate::{
 };
 use crate::{linear_solver::solve_with_matrix, non_linear_solver_error, NoLineSearch};
 use crate::{
-    ode_equations::sens2_equations::{hess_with_time_mul, PairLanes},
+    ode_equations::sens2_equations::{hess_with_time_mul, Sens2Lanes},
     OdeEquationsImplicitHessian, Sens2Equations,
 };
 
@@ -58,6 +58,8 @@ pub struct StateCommon<V: Vector> {
     pub dsg: V,
     pub s2: V,
     pub ds2: V,
+    pub sg2: V,
+    pub dsg2: V,
     pub t: V::T,
     pub h: V::T,
 }
@@ -76,6 +78,8 @@ pub struct StateCommon<V: Vector> {
 /// - the derivative of the sensitivity vectors of the output function wrt time `dsg`
 /// - the state of the second augmented equations `s2`, one per channel in its batch lanes (see
 ///   [`crate::AugmentedOdeEquations2`]), and its derivative wrt time `ds2`
+/// - the output (quadrature) of the second augmented equations `sg2`, and its derivative wrt
+///   time `dsg2` (empty if the second augmented equations have no output)
 pub struct StateRef<'a, V: Vector> {
     pub y: &'a V,
     pub dy: &'a V,
@@ -87,6 +91,8 @@ pub struct StateRef<'a, V: Vector> {
     pub dsg: &'a V,
     pub s2: &'a V,
     pub ds2: &'a V,
+    pub sg2: &'a V,
+    pub dsg2: &'a V,
     pub t: V::T,
     pub h: V::T,
 }
@@ -105,6 +111,8 @@ pub struct StateRef<'a, V: Vector> {
 /// - the derivative of the sensitivity vectors of the output function wrt time `dsg`
 /// - the state of the second augmented equations `s2`, one per channel in its batch lanes (see
 ///   [`crate::AugmentedOdeEquations2`]), and its derivative wrt time `ds2`
+/// - the output (quadrature) of the second augmented equations `sg2`, and its derivative wrt
+///   time `dsg2` (empty if the second augmented equations have no output)
 pub struct StateRefMut<'a, V: Vector> {
     pub y: &'a mut V,
     pub dy: &'a mut V,
@@ -116,6 +124,8 @@ pub struct StateRefMut<'a, V: Vector> {
     pub dsg: &'a mut V,
     pub s2: &'a mut V,
     pub ds2: &'a mut V,
+    pub sg2: &'a mut V,
+    pub dsg2: &'a mut V,
     pub t: &'a mut V::T,
     pub h: &'a mut V::T,
 }
@@ -141,26 +151,112 @@ pub(crate) struct ResetEvent<V: Vector> {
     pub(crate) c: V,
 }
 
-/// Check that the derivative of root `root_idx` along the flow, `r_y f + r_t`, is not zero in
-/// any batch lane. `what` names the event correction that divides by it.
-fn check_root_flow<V: Vector>(
-    root_flow: &V,
-    root_t: &V,
+/// The derivative of root `root_idx` along the flow, `d = r_y f + r_t`, at the state `y` with
+/// time derivative `f`, one value per batch. The event corrections at a reset or a terminal root
+/// divide by it. `what` names the correction for the errors.
+///
+/// # Errors
+/// Returns an error if `root_idx` is not an output of `root_op`, or if `d` is zero in a batch.
+pub(crate) fn root_flow_denominator<V, R>(
+    root_op: &R,
     root_idx: usize,
+    t: V::T,
+    y: &V,
+    f: &V,
     what: &str,
-) -> Result<(), DiffsolError> {
+) -> Result<V, DiffsolError>
+where
+    V: Vector,
+    R: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
+{
+    let nroots = root_op.nout();
+    if root_idx >= nroots {
+        return Err(ode_solver_error!(
+            Other,
+            format!("root index {root_idx} out of bounds for root function with {nroots} outputs")
+        ));
+    }
+    let ctx = y.context().clone();
+    let mut root_flow = V::zeros(nroots, ctx.clone());
+    root_op.jac_mul_inplace(y, t, f, &mut root_flow);
+    let root_t = root_op.time_partial(y, t);
+    let mut d = V::zeros(1, ctx);
+    d.for_each_batch([&root_flow, &root_t], |d, [rflow, rt], _| {
+        d[0] = rflow[root_idx] + rt[root_idx];
+    });
     let denom_tol = V::T::from_f64(100.0).unwrap() * V::T::EPSILON;
-    for b in 0..root_flow.context().nbatch() {
-        let denom =
-            root_flow.get_batch(b).get_index(root_idx) + root_t.get_batch(b).get_index(root_idx);
-        if denom.abs() <= denom_tol {
+    for b in 0..d.context().nbatch() {
+        if d.get_batch(b).get_index(0).abs() <= denom_tol {
             return Err(ode_solver_error!(
                 Other,
                 format!("{what} undefined: active root derivative along flow is zero")
             ));
         }
     }
-    Ok(())
+    Ok(d)
+}
+
+/// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
+/// `f⁺` the time derivatives of the state before and after the reset. The forward and the
+/// adjoint corrections at a reset both use it.
+pub(crate) fn reset_correction<V, G>(
+    reset_op: &G,
+    t: V::T,
+    y_minus: &V,
+    f_minus: &V,
+    f_plus: &V,
+) -> V
+where
+    V: Vector,
+    G: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
+{
+    let mut c = V::zeros(y_minus.len(), y_minus.context().clone());
+    reset_op.jac_mul_inplace(y_minus, t, f_minus, &mut c);
+    c += reset_op.time_partial(y_minus, t);
+    c -= f_plus;
+    c
+}
+
+/// The root basis vector of the adjoint correction at a reset (see
+/// [StateRefMut::apply_reset_with_adjoint]), one lane per adjoint channel (lane `b * I + i` for
+/// output `i` of batch `b`): entry `root_idx` is
+/// `α = (λ⁺ · c + l⁻ - l⁺) / d`, and the other entries are 0. The running-cost jump `l⁻ - l⁺` is
+/// only there if `integrate_out` (with no output function the output is the state).
+pub(crate) fn adjoint_reset_root_basis<Eqn>(
+    eqn: &Eqn,
+    root_idx: usize,
+    t: Eqn::T,
+    (y_minus, y_plus): (&Eqn::V, &Eqn::V),
+    (c, d): (&Eqn::V, &Eqn::V),
+    lambda: &Eqn::V,
+    integrate_out: bool,
+) -> Eqn::V
+where
+    Eqn: OdeEquations,
+{
+    let aug_ctx = lambda.context().clone();
+    let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
+    let nroots = eqn.root().map_or(0, |root| root.nout());
+    let mut root_basis = Eqn::V::zeros(nroots, aug_ctx);
+    if integrate_out {
+        let (l_minus, l_plus) = match eqn.out() {
+            Some(out_op) => (out_op.call(y_minus, t), out_op.call(y_plus, t)),
+            None => (y_minus.clone(), y_plus.clone()),
+        };
+        root_basis.for_each_batch(
+            [lambda, c, d, &l_minus, &l_plus],
+            |basis, [lambda, c, d, l_minus, l_plus], lane| {
+                // `lane % nchannels` is the output channel of the lane
+                let i = lane % nchannels;
+                basis[root_idx] = (dot(lambda, c) + l_minus[i] - l_plus[i]) / d[0];
+            },
+        );
+    } else {
+        root_basis.for_each_batch([lambda, c, d], |basis, [lambda, c, d], _| {
+            basis[root_idx] = dot(lambda, c) / d[0];
+        });
+    }
+    root_basis
 }
 
 /// Make sure that the mass matrix has no non-zero entries in the rows or columns of the
@@ -314,10 +410,47 @@ fn solve_consistent_derivative<LS: LinearSolver<M>, M: Matrix>(
     dx: &mut M::V,
 ) -> Result<(), DiffsolError> {
     dx.copy_from_indices(neg_alg_term, algebraic_indices);
+    let a = consistent_derivative_matrix(mass, jac, algebraic_indices);
+    Ok(solve_with_matrix::<LS, _>(&a, dx, false)?)
+}
+
+/// The matrix `A` of [solve_consistent_derivative]: the differential rows of the mass matrix
+/// and the algebraic rows of the rhs Jacobian `jac`.
+pub(crate) fn consistent_derivative_matrix<M: Matrix>(
+    mass: &M,
+    jac: &M,
+    algebraic_indices: &<M::V as Vector>::Index,
+) -> M {
     let [(m_ul, _), (m_ur, _), _, _] = mass.split(algebraic_indices);
     let [_, _, (j_ll, _), (j_lr, _)] = jac.split(algebraic_indices);
-    let a = M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices);
-    Ok(solve_with_matrix::<LS, _>(&a, dx, false)?)
+    M::combine(&m_ul, &m_ur, &j_ll, &j_lr, algebraic_indices)
+}
+
+/// The dot product of two lanes.
+pub(crate) fn dot<T: Scalar>(a: &[T], b: &[T]) -> T {
+    a.iter().zip(b).fold(T::zero(), |acc, (a, b)| acc + *a * *b)
+}
+
+/// Set `ydd = f_y dy + f_t - Ṁ dy`, the time derivative of the flow `f(y, t) - M(t) dy` along
+/// `(dy, 1)` at constant `dy` (with no mass matrix, `Ṁ dy` is not there).
+pub(crate) fn flow_time_derivative<Eqn>(
+    eqn: &Eqn,
+    y: &Eqn::V,
+    t: Eqn::T,
+    dy: &Eqn::V,
+    ydd: &mut Eqn::V,
+) where
+    Eqn: OdeEquationsImplicitHessian,
+{
+    let rhs = eqn.rhs();
+    let mut tmp = Eqn::V::zeros(ydd.len(), ydd.context().clone());
+    rhs.jac_mul_inplace(y, t, dy, ydd);
+    rhs.time_partial_inplace(y, t, &mut tmp);
+    *ydd += &tmp;
+    if let Some(mass_op) = eqn.mass() {
+        mass_op.time_partial_inplace(dy, t, &mut tmp);
+        *ydd -= &tmp;
+    }
 }
 
 impl<V: Vector> StateRefMut<'_, V> {
@@ -328,12 +461,11 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// - With a mass matrix `M` that has no zero diagonal entries, `dy` is the solution of
     ///   `M dy = f(y, t)`.
     /// - With algebraic states `v` (the zero diagonal entries of `M`), a Newton solve makes `v`
-    ///   satisfy the algebraic constraints `g(t, u, v) = 0` and gives the
-    ///   derivative `du` of the differential states. The differential states `u` do not change.
-    ///   If [crate::InitialConditionSolverOptions::set_alg_dv] is set in the problem's
-    ///   `ic_options`, `dy` is then the solution of `A dy = (f_u; -g_t)`, where `A`
-    ///   has the differential rows of `M` and the algebraic rows of the rhs Jacobian. This gives
-    ///   the consistent `dv`. Otherwise `dv = 0`.
+    ///   satisfy the algebraic constraints `g(t, u, v) = 0`. The differential states `u` do not
+    ///   change. Then `dy` is the solution of `A dy = (f_u; -g_t)`, where `A` has the
+    ///   differential rows of `M` and the algebraic rows of the rhs Jacobian. This gives the
+    ///   derivative `du` of the differential states and the consistent derivative `dv` of the
+    ///   algebraic states (the time derivative of the algebraic constraints).
     ///
     /// If the problem integrates the output, `dg` is set to the output at the new `y`.
     ///
@@ -364,23 +496,18 @@ impl<V: Vector> StateRefMut<'_, V> {
                     self.y,
                     self.dy,
                 )?;
-                if ode_problem.ic_options.set_alg_dv {
-                    let jac = eqn.rhs().jacobian(self.y, t);
-                    let mut neg_g_t = V::zeros(self.y.len(), self.y.context().clone());
-                    eqn.rhs().time_partial_inplace(self.y, t, &mut neg_g_t);
-                    neg_g_t *= scale(-V::T::one());
-                    eqn.rhs().call_inplace(self.y, t, self.dy);
-                    solve_consistent_derivative::<LS, _>(
-                        &mass,
-                        &jac,
-                        &algebraic_indices,
-                        &neg_g_t,
-                        self.dy,
-                    )?;
-                } else {
-                    // dv is not solved for, so we set it to zero
-                    self.dy.assign_at_indices(&algebraic_indices, V::T::zero());
-                }
+                let jac = eqn.rhs().jacobian(self.y, t);
+                let mut neg_g_t = V::zeros(self.y.len(), self.y.context().clone());
+                eqn.rhs().time_partial_inplace(self.y, t, &mut neg_g_t);
+                neg_g_t *= scale(-V::T::one());
+                eqn.rhs().call_inplace(self.y, t, self.dy);
+                solve_consistent_derivative::<LS, _>(
+                    &mass,
+                    &jac,
+                    &algebraic_indices,
+                    &neg_g_t,
+                    self.dy,
+                )?;
             }
         } else {
             eqn.rhs().call_inplace(self.y, t, self.dy);
@@ -424,11 +551,11 @@ impl<V: Vector> StateRefMut<'_, V> {
     ///
     /// - With no mass matrix, `ds = r(s, t)`.
     /// - With a mass matrix that has no zero diagonal entries, `M ds = r(s, t)`.
-    /// - With algebraic states, a Newton solve gives the algebraic part `s_v` and the derivative
-    ///   `ds_u` of the differential part. If `ic_options.set_alg_dv` is set, `ds` is then the solution of
-    ///   `A ds = (r_u; -w)`, where `w` is the time derivative of the algebraic rows of the
-    ///   augmented rhs along the main trajectory (at constant `s`). This needs a consistent `dv`,
-    ///   so call [Self::set_consistent] with the same problem first. Otherwise `ds_v = 0`.
+    /// - With algebraic states, a Newton solve gives the algebraic part `s_v`. Then `ds` is the
+    ///   solution of `A ds = (r_u; -w)`, where `w` is the time derivative of the algebraic rows
+    ///   of the augmented rhs along the main trajectory (at constant `s`). This gives `ds_u` and
+    ///   the consistent `ds_v`. It needs a consistent `dv`, so call [Self::set_consistent] with
+    ///   the same problem first.
     ///
     /// All augmented channels are solved at once. If the augmented equations have an output,
     /// `dsg` is set to the output at the new `s`. The linear and Newton solvers are as for
@@ -437,6 +564,24 @@ impl<V: Vector> StateRefMut<'_, V> {
         &mut self,
         ode_problem: &OdeSolverProblem<Eqn>,
         augmented_eqn: &mut AugmentedEqn,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        self.set_consistent_augmented_with::<LS, _, _>(ode_problem, augmented_eqn, true)
+    }
+
+    /// [Self::set_consistent_augmented], but with algebraic states and `alg_ds` not set, it
+    /// does not solve for the consistent `ds_v` and sets it to 0. This saves a Jacobian of
+    /// the augmented rhs, a total time derivative and a factorisation, where `ds_v` is used only
+    /// as the start of the next step: after each data point of the adjoint backward pass.
+    pub(crate) fn set_consistent_augmented_with<LS, Eqn, AugmentedEqn>(
+        &mut self,
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        alg_ds: bool,
     ) -> Result<(), DiffsolError>
     where
         Eqn: OdeEquationsImplicit<T = V::T, V = V, C = V::C>,
@@ -462,7 +607,7 @@ impl<V: Vector> StateRefMut<'_, V> {
                     self.s,
                     self.ds,
                 )?;
-                if ode_problem.ic_options.set_alg_dv {
+                if alg_ds {
                     let jac = augmented_eqn.rhs().jacobian(self.s, t);
                     let mut neg_w = V::zeros(self.ds.len(), self.ds.context().clone());
                     augmented_eqn.rhs_total_time_derivative(
@@ -477,7 +622,6 @@ impl<V: Vector> StateRefMut<'_, V> {
                         self.ds,
                     )?;
                 } else {
-                    // ds_v is not solved for, so we set it to zero
                     self.ds.assign_at_indices(&algebraic_indices, V::T::zero());
                 }
             }
@@ -525,8 +669,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
     }
 
-    /// A view of this state with the states of the first and the second augmented equations
-    /// (`s`, `ds` and `s2`, `ds2`) changed over, so that the functions for the first augmented
+    /// A view of this state with the states and outputs of the first and the second augmented
+    /// equations (`s`, `ds`, `sg`, `dsg` and `s2`, `ds2`, `sg2`, `dsg2`) changed over, so that the functions for the first augmented
     /// equations apply to the second.
     fn swap_augmented(&mut self) -> StateRefMut<'_, V> {
         StateRefMut {
@@ -536,10 +680,12 @@ impl<V: Vector> StateRefMut<'_, V> {
             dg: &mut *self.dg,
             s: &mut *self.s2,
             ds: &mut *self.ds2,
-            sg: &mut *self.sg,
-            dsg: &mut *self.dsg,
+            sg: &mut *self.sg2,
+            dsg: &mut *self.dsg2,
             s2: &mut *self.s,
             ds2: &mut *self.ds,
+            sg2: &mut *self.sg,
+            dsg2: &mut *self.dsg,
             t: &mut *self.t,
             h: &mut *self.h,
         }
@@ -696,29 +842,26 @@ impl<V: Vector> StateRefMut<'_, V> {
     ) where
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
     {
-        let rhs = problem.eqn.rhs();
-        let t = *self.t;
-        let mut f_t = V::zeros(ydd.len(), ydd.context().clone());
-        rhs.jac_mul_inplace(self.y, t, self.dy, ydd);
-        rhs.time_partial_inplace(self.y, t, &mut f_t);
-        *ydd += &f_t;
+        flow_time_derivative(&problem.eqn, self.y, *self.t, self.dy, ydd);
     }
 
     /// Set `ydd` to the second time derivative `ÿ` of the state. This is the "time
     /// sensitivity" of the state: the time derivative of `M ẏ = f(y, t)` gives
-    /// `M ÿ = f_y ẏ + f_t - Ṁ ẏ`, with `ẏ = dy`. It uses the same rules as
+    /// `M ÿ = f_y ẏ + f_t - Ṁ ẏ`. It uses the same rules as
     /// [Self::set_consistent_augmented]:
     ///
-    /// - With no mass matrix, `ÿ = f_y ẏ + f_t`.
+    /// - With no mass matrix, `ÿ = f_y ẏ + f_t`, with `ẏ = dy`.
     /// - With a mass matrix that has no zero diagonal entries, `ÿ` is the solution of the
-    ///   equation above. `Ṁ ẏ` is from [crate::LinearOp::time_partial_inplace] of the mass
-    ///   matrix.
-    /// - With algebraic states, the second time derivative of the algebraic constraints
-    ///   `0 = g(y, t)` gives the algebraic rows `g_y ÿ = -(g_yy[ẏ, ẏ] + 2 g_yt ẏ + g_tt)`. If
-    ///   `ic_options.set_alg_dv` is not set, the algebraic part of `ÿ` is 0 (the
-    ///   differential part does not depend on it, because the mass matrix is semi-explicit).
+    ///   equation above, with `ẏ = dy`. `Ṁ ẏ` is from [crate::LinearOp::time_partial_inplace]
+    ///   of the mass matrix.
+    /// - With algebraic states `v`, `ẏ` is the consistent derivative, the solution of
+    ///   `A ẏ = (f_u; -g_t)` (see [Self::set_consistent]), and not `dy`: at a root, `dy` is
+    ///   the interpolated derivative of the solver, but the differential rows `f_y ẏ` need the
+    ///   consistent `v̇`. The second time derivative of the algebraic constraints
+    ///   `0 = g(y, t)` gives the algebraic rows `g_y ÿ = -(g_yy[ẏ, ẏ] + 2 g_yt ẏ + g_tt)`.
     ///
-    /// `y` and `dy` must be consistent (for example from [Self::set_consistent]).
+    /// `y` must be consistent (for example from [Self::set_consistent]), and also `dy` if
+    /// there are no algebraic states.
     pub(crate) fn second_time_derivative<LS, Eqn>(
         &self,
         problem: &OdeSolverProblem<Eqn>,
@@ -728,29 +871,40 @@ impl<V: Vector> StateRefMut<'_, V> {
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
         LS: LinearSolver<Eqn::M>,
     {
-        self.second_time_derivative_without_mass(problem, ydd);
         let eqn = &problem.eqn;
         let Some(mass_op) = eqn.mass() else {
+            self.second_time_derivative_without_mass(problem, ydd);
             return Ok(());
         };
         let t = *self.t;
-        let ctx = ydd.context().clone();
-        let n = ydd.len();
-        let one = V::T::one();
-
-        // ydd -= Ṁ ẏ
-        let mut mass_t = V::zeros(n, ctx.clone());
-        mass_op.time_partial_inplace(self.dy, t, &mut mass_t);
-        *ydd -= &mass_t;
-
         let mass = mass_op.matrix(t);
         let (algebraic_indices, _) = mass.partition_indices_by_zero_diagonal();
         if algebraic_indices.is_empty() {
+            flow_time_derivative(eqn, self.y, t, self.dy, ydd);
             solve_with_matrix::<LS, _>(&mass, ydd, false)?;
             return Ok(());
         }
+        let ctx = ydd.context().clone();
+        let n = ydd.len();
+        let one = V::T::one();
         let rhs = eqn.rhs();
         let jac = rhs.jacobian(self.y, t);
+        // both solves below use the same matrix A, so factorise it once
+        let mut ls = LS::default();
+        ls.set_matrix(&consistent_derivative_matrix(
+            &mass,
+            &jac,
+            &algebraic_indices,
+        ))?;
+
+        // the consistent ẏ: A ẏ = (f_u; -g_t)
+        let mut dy = rhs.call(self.y, t);
+        let mut neg_g_t = rhs.time_partial(self.y, t);
+        neg_g_t *= scale(-one);
+        dy.copy_from_indices(&neg_g_t, &algebraic_indices);
+        ls.solve_in_place(&mut dy)?;
+
+        flow_time_derivative(eqn, self.y, t, &dy, ydd);
         // -(f_yy[ẏ, ẏ] + 2 f_yt ẏ + f_tt): the second derivative with time along (ẏ, 0, 1)
         let mut neg_alg = V::zeros(n, ctx.clone());
         let zero_p = V::zeros(rhs.nparams(), ctx.clone());
@@ -759,15 +913,13 @@ impl<V: Vector> StateRefMut<'_, V> {
             &rhs,
             self.y,
             t,
-            (self.dy, &zero_p, &ones),
-            (self.dy, &zero_p, &ones),
+            (&dy, &zero_p, &ones),
+            (&dy, &zero_p, &ones),
             &mut neg_alg,
         );
         neg_alg *= scale(-one);
-        solve_consistent_derivative::<LS, _>(&mass, &jac, &algebraic_indices, &neg_alg, ydd)?;
-        if !problem.ic_options.set_alg_dv {
-            ydd.assign_at_indices(&algebraic_indices, V::T::zero());
-        }
+        ydd.copy_from_indices(&neg_alg, &algebraic_indices);
+        ls.solve_in_place(ydd)?;
         Ok(())
     }
 
@@ -883,7 +1035,8 @@ impl<V: Vector> StateRefMut<'_, V> {
         let nstates = problem.eqn.rhs().nstates();
         let ctx = problem.context().clone();
 
-        // ṡ⁻ from the equations at (y⁻, s⁻), not the interpolated ds, and ÿ⁻
+        // ṡ⁻ from the equations at (y⁻, s⁻), not the interpolated ds, and ÿ⁻. `X_kl` uses all of
+        // ṡ⁻ and ÿ⁻, with their algebraic parts
         consistent_sens(self, &mut sens_eqn)?;
         let ds_minus = self.ds.clone();
         let mut ydd_minus = V::zeros(nstates, ctx.clone());
@@ -918,7 +1071,7 @@ impl<V: Vector> StateRefMut<'_, V> {
     fn sens2_jump<Eqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
-        lanes: &PairLanes<V>,
+        lanes: &Sens2Lanes<V>,
         root_idx: usize,
         event: ResetEvent<V>,
         (ds_minus, ydd_minus): (&V, &V),
@@ -938,15 +1091,15 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut y_dir = event.s_minus;
         y_dir.batched_axpy(&event.tau, &event.f_minus, one);
         let gather = |src: &V, len: usize| {
-            let (mut a, mut b) = (lanes.pair_zeros(len), lanes.pair_zeros(len));
-            lanes.gather_pair_sens(src, &mut a, &mut b);
+            let (mut a, mut b) = (lanes.zeros(len), lanes.zeros(len));
+            lanes.gather_sens(src, &mut a, &mut b);
             (a, b)
         };
         let (y1, y2) = gather(&y_dir, nstates);
         let (ds_minus1, ds_minus2) = gather(ds_minus, nstates);
         let (ds_plus1, ds_plus2) = gather(self.ds, nstates);
         let (mut tau1, mut tau2) = gather(&event.tau, 1);
-        let mut tau12 = lanes.pair_zeros(1);
+        let mut tau12 = lanes.zeros(1);
         tau12.for_each_batch([&tau1, &tau2], |o, [a, b], _| o[0] = a[0] * b[0]);
 
         // X = w⁻ + ṡ⁻_k τ_l + ṡ⁻_l τ_k + ÿ⁻ τ_k τ_l
@@ -955,22 +1108,22 @@ impl<V: Vector> StateRefMut<'_, V> {
         x.batched_axpy(&tau1, &ds_minus2, one);
         x.batched_axpy(&tau12, ydd_minus, one);
 
-        let (v1, v2) = lanes.pair_directions();
+        let (v1, v2) = lanes.directions();
 
         // τ_kl = -(r_y X + D̃²r[ξ_k, ξ_l]) / d
         let nroots = root_op.nout();
-        let mut root_x = lanes.pair_zeros(nroots);
-        let mut d2 = lanes.pair_zeros(nroots);
+        let mut root_x = lanes.zeros(nroots);
+        let mut d2 = lanes.zeros(nroots);
         root_op.jac_mul_inplace(y, t, &x, &mut root_x);
         hess_with_time_mul(&root_op, y, t, (&y1, v1, &tau1), (&y2, v2, &tau2), &mut d2);
         root_x += &d2;
-        let mut tau_kl = lanes.pair_zeros(1);
+        let mut tau_kl = lanes.zeros(1);
         tau_kl.for_each_batch([&root_x, &event.d], |o, [rx, d], _| {
             o[0] = -rx[root_idx] / d[0];
         });
 
         // w⁺ = G_y X + D̃²G[ξ_k, ξ_l] - ṡ⁺_k τ_l - ṡ⁺_l τ_k - ÿ⁺ τ_k τ_l + c τ_kl
-        let mut d2 = lanes.pair_zeros(nstates);
+        let mut d2 = lanes.zeros(nstates);
         hess_with_time_mul(&reset_op, y, t, (&y1, v1, &tau1), (&y2, v2, &tau2), &mut d2);
         let w = &mut *self.s2;
         reset_op.jac_mul_inplace(y, t, &x, w);
@@ -1008,15 +1161,6 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         let nstates = rhs.nstates();
         let nroots = root_op.nout();
-        if root_idx >= nroots {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "root index {root_idx} out of bounds for root function with {nroots} outputs"
-                )
-            ));
-        }
-
         let ctx = rhs.context().clone();
         if self.s.context().nbatch() != ctx.nbatch() * problem.nsens_directions() {
             return Err(ode_solver_error!(StateProblemMismatch));
@@ -1025,24 +1169,19 @@ impl<V: Vector> StateRefMut<'_, V> {
         let y_before = self.y.clone();
         let f_minus = self.dy.clone();
         let s_before = self.s.clone();
-        let reset_t = reset_op.time_partial(&y_before, t);
-        let root_t = root_op.time_partial(&y_before, t);
+        // check the root before the state changes
+        let d = root_flow_denominator(
+            &root_op,
+            root_idx,
+            t,
+            &y_before,
+            &f_minus,
+            "reset sensitivity correction",
+        )?;
 
         reset_state(self)?;
 
-        let mut correction_dir = V::zeros(nstates, ctx.clone());
-        reset_op.jac_mul_inplace(&y_before, t, &f_minus, &mut correction_dir);
-        correction_dir += &reset_t;
-        correction_dir -= &*self.dy;
-
-        let mut root_flow = V::zeros(nroots, ctx.clone());
-        root_op.jac_mul_inplace(&y_before, t, &f_minus, &mut root_flow);
-        check_root_flow(
-            &root_flow,
-            &root_t,
-            root_idx,
-            "reset sensitivity correction",
-        )?;
+        let correction_dir = reset_correction(&reset_op, t, &y_before, &f_minus, &*self.dy);
 
         // apply reset to all sensitivity channels (shared reset/root Jacobians and `correction_dir`).
         let aug_ctx = s_before.context().clone();
@@ -1061,11 +1200,6 @@ impl<V: Vector> StateRefMut<'_, V> {
         root_p.update(&root_op, &y_before, t);
         root_p.add_to(&mut root_s);
 
-        // d = r_x f⁻ + r_t, one scalar per batch
-        let mut d = V::zeros(1, ctx);
-        d.for_each_batch([&root_flow, &root_t], |d, [rflow, rt], _| {
-            d[0] = rflow[root_idx] + rt[root_idx];
-        });
         // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
         tau_p.for_each_batch([&root_s, &d], |tau, [rs, d], _| {
             tau[0] = -rs[root_idx] / d[0];
@@ -1141,98 +1275,45 @@ impl<V: Vector> StateRefMut<'_, V> {
             ode_solver_error!(Other, "No root operator configured for this problem")
         })?;
 
+        // TODO: support a mass matrix (and algebraic states). The adjoint data jump
+        // (`IntegrateDeltaG` in ode_solver/adjoint.rs) already factorises the `M_dd` and `A_aa`
+        // blocks and solves on the algebraic part: make that a separate type and use it here too.
         if eqn.mass().is_some() {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
 
-        let nroots = root_op.nout();
-        if root_idx >= nroots {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "root index {root_idx} out of bounds for root function with {nroots} outputs"
-                )
-            ));
-        }
-
-        let ctx = eqn.context().clone();
         let t_event = fwd_state_minus.t;
         let y_minus = fwd_state_minus.y;
         let y_plus = fwd_state_plus.y;
         let f_minus = fwd_state_minus.dy;
         let f_plus = fwd_state_plus.dy;
         let aug_ctx = self.s.context().clone();
-        let nlanes = aug_ctx.nbatch();
-        let nchannels = nlanes / ctx.nbatch();
         let nstates = y_minus.len();
         let nparams = eqn.rhs().nparams();
 
-        let reset_t = reset_op.time_partial(y_minus, t_event);
-        let root_t = root_op.time_partial(y_minus, t_event);
+        let d = root_flow_denominator(
+            &root_op,
+            root_idx,
+            t_event,
+            y_minus,
+            f_minus,
+            "reset adjoint correction",
+        )?;
+        let correction_dir = reset_correction(&reset_op, t_event, y_minus, f_minus, f_plus);
 
-        let mut correction_dir = V::zeros(nstates, ctx.clone());
-        reset_op.jac_mul_inplace(y_minus, t_event, f_minus, &mut correction_dir);
-        correction_dir += reset_t;
-        correction_dir -= f_plus;
-
-        let mut root_flow = V::zeros(nroots, ctx.clone());
-        root_op.jac_mul_inplace(y_minus, t_event, f_minus, &mut root_flow);
-        check_root_flow(&root_flow, &root_t, root_idx, "reset adjoint correction")?;
-
-        // with no output function the integrated output is the identity on the state
-        let (l_minus, l_plus) = if integrate_out {
-            match eqn.out() {
-                Some(out_op) => (
-                    Some(out_op.call(y_minus, t_event)),
-                    Some(out_op.call(y_plus, t_event)),
-                ),
-                None => (Some(y_minus.clone()), Some(y_plus.clone())),
-            }
-        } else {
-            (None, None)
-        };
-
-        let mut root_basis = V::zeros(nroots, aug_ctx.clone());
+        let root_basis = adjoint_reset_root_basis(
+            eqn,
+            root_idx,
+            t_event,
+            (y_minus, y_plus),
+            (&correction_dir, &d),
+            self.s,
+            integrate_out,
+        );
         let mut reset_adj = V::zeros(nstates, aug_ctx.clone());
         let mut root_adj = V::zeros(nstates, aug_ctx.clone());
         let mut reset_sens_adj = V::zeros(nparams, aug_ctx.clone());
         let mut root_sens_adj = V::zeros(nparams, aug_ctx);
-
-        // alpha = (lambda^+ · c + l^- - l^+) / d. The running-cost jump is only there when outputs
-        // are being integrated.
-        match (&l_minus, &l_plus) {
-            (Some(l_minus), Some(l_plus)) => root_basis.for_each_batch(
-                [
-                    self.s,
-                    &correction_dir,
-                    &root_flow,
-                    &root_t,
-                    l_minus,
-                    l_plus,
-                ],
-                |basis, [lambda, cdir, rflow, rt, l_minus, l_plus], lane| {
-                    //`lane % nchannels` is this lane's output channel.
-                    let i = lane % nchannels;
-                    let alpha_num = lambda
-                        .iter()
-                        .zip(cdir.iter())
-                        .fold(V::T::zero(), |acc, (l, c)| acc + *l * *c)
-                        + l_minus[i]
-                        - l_plus[i];
-                    basis[root_idx] = alpha_num / (rflow[root_idx] + rt[root_idx]);
-                },
-            ),
-            _ => root_basis.for_each_batch(
-                [self.s, &correction_dir, &root_flow, &root_t],
-                |basis, [lambda, cdir, rflow, rt], _| {
-                    let alpha_num = lambda
-                        .iter()
-                        .zip(cdir.iter())
-                        .fold(V::T::zero(), |acc, (l, c)| acc + *l * *c);
-                    basis[root_idx] = alpha_num / (rflow[root_idx] + rt[root_idx]);
-                },
-            ),
-        }
 
         reset_op.jac_transpose_mul_inplace(y_minus, t_event, self.s, &mut reset_adj);
         reset_op.sens_transpose_mul_inplace(y_minus, t_event, self.s, &mut reset_sens_adj);
@@ -1298,27 +1379,16 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
 
         let nroots = root_op.nout();
-        if root_idx >= nroots {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "root index {root_idx} out of bounds for root function with {nroots} outputs"
-                )
-            ));
-        }
-
-        let ctx = eqn.context().clone();
         let out = match eqn.out() {
             Some(out_op) => out_op.call(forward.y, forward.t),
             None => forward.y.clone(),
         };
-        let root_t = root_op.time_partial(forward.y, forward.t);
-        let mut root_flow = V::zeros(nroots, ctx.clone());
-        root_op.jac_mul_inplace(forward.y, forward.t, forward.dy, &mut root_flow);
-        check_root_flow(
-            &root_flow,
-            &root_t,
+        let d = root_flow_denominator(
+            &root_op,
             root_idx,
+            forward.t,
+            forward.y,
+            forward.dy,
             "terminal root adjoint correction",
         )?;
 
@@ -1330,12 +1400,9 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut q_corr = V::zeros(nparams, aug_ctx);
         // one output component per lane, so the whole terminal contribution is two batched
         // transpose products with the root basis vector
-        root_basis.for_each_batch(
-            [&out, &root_flow, &root_t],
-            |basis, [out, rflow, rt], lane| {
-                basis[root_idx] = out[lane % nout] / (rflow[root_idx] + rt[root_idx]);
-            },
-        );
+        root_basis.for_each_batch([&out, &d], |basis, [out, d], lane| {
+            basis[root_idx] = out[lane % nout] / d[0];
+        });
         root_op.jac_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut lambda_corr);
         root_op.sens_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut q_corr);
         *self.s += &lambda_corr;
@@ -1462,7 +1529,7 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let mut z = self.clone();
         let zm = z.as_mut();
         for v in [
-            zm.y, zm.dy, zm.g, zm.dg, zm.s, zm.ds, zm.sg, zm.dsg, zm.s2, zm.ds2,
+            zm.y, zm.dy, zm.g, zm.dg, zm.s, zm.ds, zm.sg, zm.dsg, zm.s2, zm.ds2, zm.sg2, zm.dsg2,
         ] {
             *v = zeros_with_directions(v, ndirections)?;
         }
@@ -1495,16 +1562,16 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         augmented_eqn: &AugmentedEqn,
         aug2: &Aug2,
     ) -> Result<(), DiffsolError> {
-        if !augmented_eqn.integrate_main_eqn() {
+        if aug2.integrate_main_eqn() != augmented_eqn.integrate_main_eqn() {
             return Err(ode_solver_error!(
                 Other,
-                "The first augmented equations must integrate the main equations if there are second augmented equations"
+                "The second augmented equations must integrate the main equations if and only if the first augmented equations do"
             ));
         }
-        if aug2.out().is_some() || !aug2.integrate_main_eqn() || aug2.include_in_error_control() {
+        if aug2.include_in_error_control() || aug2.include_out_in_error_control() {
             return Err(ode_solver_error!(
                 Other,
-                "The second augmented equations must integrate the main equations, and must have no output and no error control"
+                "The second augmented equations and their output must not be in error control"
             ));
         }
         let state = self.as_ref();
@@ -1512,6 +1579,12 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         let nstates = problem.eqn.rhs().nstates();
         for v in [state.s2, state.ds2] {
             if v.context().nbatch() != nlanes || v.len() != nstates {
+                return Err(ode_solver_error!(StateProblemMismatch));
+            }
+        }
+        let nout = aug2.out().map_or(0, |out| out.nout());
+        for v in [state.sg2, state.dsg2] {
+            if v.len() != nout || (nout > 0 && v.context().nbatch() != nlanes) {
                 return Err(ode_solver_error!(StateProblemMismatch));
             }
         }
@@ -1573,9 +1646,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     /// Create a new solver state from an ODE problem, consistent with the equations of the
     /// problem: see [`StateRefMut::set_consistent`]. This takes the mass matrix into account
     /// (`dy = M^-1 f` if `M` has no zero diagonal entries) and solves for the algebraic states,
-    /// using a default nonlinear solver. The `set_alg_dv` option in
-    /// [crate::InitialConditionSolverOptions] selects if the derivative of the algebraic states is
-    /// calculated as well.
+    /// using a default nonlinear solver. It also calculates the derivative of the algebraic
+    /// states.
     /// It will also set the initial step size based on the given solver.
     /// If you want to create a state without this default initialisation, use [Self::new_without_initialise] instead.
     /// You can then use [`StateRefMut::set_consistent`] and [StateRefMut::set_step_size] to set the state up if you need to.
@@ -1751,6 +1823,8 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
             dsg: zeros(0),
             s2: zeros(0),
             ds2: zeros(0),
+            sg2: zeros(0),
+            dsg2: zeros(0),
             y,
             t,
             h,
@@ -1834,16 +1908,48 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         AugmentedEqn: AugmentedOdeEquations<Eqn>,
         Aug2: AugmentedOdeEquations2<Eqn>,
     {
-        let mut state =
+        let state =
             Self::new_without_initialise_augmented(ode_problem, augmented_eqn)?.into_common();
+        Ok(Self::initialise_augmented2_state(aug2, state))
+    }
+
+    /// As [Self::new_without_initialise_augmented2], at the time `t` (see
+    /// [Self::new_without_initialise_augmented_at]).
+    fn new_without_initialise_augmented2_at<Eqn, AugmentedEqn, Aug2>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+        augmented_eqn: &mut AugmentedEqn,
+        aug2: &mut Aug2,
+        t: V::T,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        AugmentedEqn: AugmentedOdeEquations<Eqn>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
+        let state =
+            Self::new_without_initialise_augmented_at(ode_problem, augmented_eqn, t)?.into_common();
+        Ok(Self::initialise_augmented2_state(aug2, state))
+    }
+
+    /// Allocate the part of `state` for the second augmented equations `aug2`, set `s2` from the
+    /// initial operator of `aug2`, and set `ds2` and `dsg2` as if `aug2` has no mass matrix,
+    /// with the state `s` of the first augmented equations.
+    fn initialise_augmented2_state<Eqn, Aug2>(aug2: &mut Aug2, mut state: StateCommon<V>) -> Self
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+        Aug2: AugmentedOdeEquations2<Eqn>,
+    {
         let nstates = aug2.rhs().nstates();
+        let nout = aug2.out().map_or(0, |out| out.nout());
         let aug_ctx = aug2.aug_context().clone();
         state.s2 = V::zeros(nstates, aug_ctx.clone());
         aug2.init().call_inplace(state.t, &mut state.s2);
-        state.ds2 = V::zeros(nstates, aug_ctx);
+        state.ds2 = V::zeros(nstates, aug_ctx.clone());
+        state.sg2 = V::zeros(nout, aug_ctx.clone());
+        state.dsg2 = V::zeros(nout, aug_ctx);
         let mut state = Self::new_from_common(state);
         state.as_mut().set_consistent_augmented2_without_mass(aug2);
-        Ok(state)
+        state
     }
 
     /// [Self::set_initial_step_size], then cap the step size with the options of `ode_problem`.
@@ -1984,9 +2090,8 @@ mod test {
         fd *= crate::scale(0.5 / e);
         ydd.assert_eq_st(&fd, 1e-8);
 
-        for set_alg_dv in [true, false] {
-            let mut problem = model_problem::<LogisticDaeReset, M>(&p, 1e-8, 1e-8);
-            problem.ic_options.set_alg_dv = set_alg_dv;
+        {
+            let problem = model_problem::<LogisticDaeReset, M>(&p, 1e-8, 1e-8);
             let mut state = BdfState::<V>::new_and_consistent::<LS, _>(&problem, 1).unwrap();
             let mut ydd = V::zeros(2, *problem.context());
             state
@@ -1994,14 +2099,11 @@ mod test {
                 .second_time_derivative::<LS, _>(&problem, &mut ydd)
                 .unwrap();
             let (r, k) = (p[0], p[1]);
-            let (x, dx, dz) = (state.y[0], state.dy[0], state.dy[1]);
+            let (x, dx) = (state.y[0], state.dy[0]);
+            let dz = 2.0 * x * dx / k;
+            assert!((state.dy[1] - dz).abs() < 1e-10);
             let ddx = r * (dx - dz);
-            let ddz = if set_alg_dv {
-                2.0 * (dx * dx + x * ddx) / k
-            } else {
-                assert_eq!(dz, 0.0);
-                0.0
-            };
+            let ddz = 2.0 * (dx * dx + x * ddx) / k;
             ydd.assert_eq_st(&V::from_vec(vec![ddx, ddz], *problem.context()), 1e-10);
         }
     }
@@ -2106,42 +2208,37 @@ mod test {
         );
     }
 
-    /// With algebraic states, dv and ds_v are zero unless set_alg_dv is set. For
+    /// With algebraic states, dv and ds_v are the consistent values. For
     /// `dy/dt = -k y`, `0 = z - y`: `dz = dy_1 = -k y_1` and `ds_z = ds_1 = -y_1` (s = 0).
     fn consistent_algebraic_derivatives<
         M: Matrix<T = f64>,
         S: OdeSolverState<M::V>,
         LS: LinearSolver<M>,
     >() {
-        let (mut problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
-        for set_alg_dv in [false, true] {
-            problem.ic_options.set_alg_dv = set_alg_dv;
-            let (dz, ds_z) = if set_alg_dv { (-0.1, -1.0) } else { (0.0, 0.0) };
+        let (problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
+        let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
+        s.as_ref().y.assert_eq_st(
+            &M::V::from_vec(vec![1.0, 1.0, 1.0], s.as_ref().y.context().clone()),
+            1e-6,
+        );
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.1, -0.1, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
 
-            let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-            s.as_ref().y.assert_eq_st(
-                &M::V::from_vec(vec![1.0, 1.0, 1.0], s.as_ref().y.context().clone()),
-                1e-6,
-            );
-            s.as_ref().dy.assert_eq_st(
-                &M::V::from_vec(vec![-0.1, -0.1, dz], s.as_ref().dy.context().clone()),
-                1e-6,
-            );
-
-            let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
-            s.as_ref().dy.assert_eq_st(
-                &M::V::from_vec(vec![-0.1, -0.1, dz], s.as_ref().dy.context().clone()),
-                1e-6,
-            );
-            s.as_ref().s.assert_eq_st(
-                &M::V::from_vec(vec![0.0, 0.0, 0.0], s.as_ref().s.context().clone()),
-                1e-6,
-            );
-            s.as_ref().ds.assert_eq_st(
-                &M::V::from_vec(vec![-1.0, -1.0, ds_z], s.as_ref().ds.context().clone()),
-                1e-6,
-            );
-        }
+        let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-0.1, -0.1, -0.1], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
+        s.as_ref().s.assert_eq_st(
+            &M::V::from_vec(vec![0.0, 0.0, 0.0], s.as_ref().s.context().clone()),
+            1e-6,
+        );
+        s.as_ref().ds.assert_eq_st(
+            &M::V::from_vec(vec![-1.0, -1.0, -1.0], s.as_ref().ds.context().clone()),
+            1e-6,
+        );
     }
 
     /// M(t) = diag(t, 0), du/dt = -u + v - 1, 0 = u - v - v^3 at t = 2: u = 2, v = 1, du = -1 and
@@ -2151,21 +2248,18 @@ mod test {
         S: OdeSolverState<M::V>,
         LS: LinearSolver<M>,
     >() {
-        let mut problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
-        for (set_alg_dv, dv) in [(false, 0.0), (true, -0.25)] {
-            problem.ic_options.set_alg_dv = set_alg_dv;
-            let mut s = S::new_without_initialise(&problem).unwrap();
-            *s.as_mut().t = M::T::from_f64(2.0).unwrap();
-            s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
-            s.as_ref().y.assert_eq_st(
-                &M::V::from_vec(vec![2.0, 1.0], s.as_ref().y.context().clone()),
-                1e-6,
-            );
-            s.as_ref().dy.assert_eq_st(
-                &M::V::from_vec(vec![-1.0, dv], s.as_ref().dy.context().clone()),
-                1e-6,
-            );
-        }
+        let problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
+        let mut s = S::new_without_initialise(&problem).unwrap();
+        *s.as_mut().t = M::T::from_f64(2.0).unwrap();
+        s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
+        s.as_ref().y.assert_eq_st(
+            &M::V::from_vec(vec![2.0, 1.0], s.as_ref().y.context().clone()),
+            1e-6,
+        );
+        s.as_ref().dy.assert_eq_st(
+            &M::V::from_vec(vec![-1.0, -0.25], s.as_ref().dy.context().clone()),
+            1e-6,
+        );
     }
 
     /// new_without_initialise_augmented assumes M = I: ds = f_y s + f_p.
@@ -2203,8 +2297,9 @@ mod test {
                 problem.context().clone(),
             )
         };
+        // du = -u + v - 1 = -2 and dv = du / (1 + 3 v^2) = -0.5
         let y_expect = from([2.0, 1.0]);
-        let dy_expect = from([-2.0, 0.0]);
+        let dy_expect = from([-2.0, -0.5]);
 
         for line_search in [false, true] {
             problem.ic_options.use_linesearch = line_search;
@@ -2240,7 +2335,8 @@ mod test {
             .assert_eq_norm(&from([1.0, 1.0]), &problem.atol, problem.rtol, tol);
         s.as_ref()
             .dy
-            .assert_eq_norm(&from([-1.0, 0.0]), &problem.atol, problem.rtol, tol);
+            // du = -u = -1 and dv = du / (10 v^9) = -0.1
+            .assert_eq_norm(&from([-1.0, -0.1]), &problem.atol, problem.rtol, tol);
     }
 
     #[test]
@@ -2546,6 +2642,8 @@ mod test {
             dsg,
             s2: TestVec::zeros(0, ctx),
             ds2: TestVec::zeros(0, ctx),
+            sg2: TestVec::zeros(0, ctx),
+            dsg2: TestVec::zeros(0, ctx),
             t,
             h: 0.0,
         })
@@ -3180,6 +3278,8 @@ mod test {
             dsg: TestVec::zeros(2, crate::NalgebraContext::default()),
             s2: TestVec::zeros(0, crate::NalgebraContext::default()),
             ds2: TestVec::zeros(0, crate::NalgebraContext::default()),
+            sg2: TestVec::zeros(0, crate::NalgebraContext::default()),
+            dsg2: TestVec::zeros(0, crate::NalgebraContext::default()),
             t: 0.0,
             h: 0.0,
         };

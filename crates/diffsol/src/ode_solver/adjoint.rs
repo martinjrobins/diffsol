@@ -98,6 +98,13 @@ where
         Eqn::M: DefaultSolver,
     {
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
+        let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
+        // the adjoint reset does not support a mass matrix (see
+        // [crate::StateRefMut::apply_reset_with_adjoint]): fail before the backward solve, not at the
+        // first reset
+        if checkpointing_len > 1 && self.problem().eqn.mass().is_some() {
+            return Err(ode_solver_error!(MassMatrixNotSupported));
+        }
 
         let mut integrate_delta_g = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = self.augmented_eqn().unwrap().aug_context().clone();
@@ -114,7 +121,6 @@ where
         };
         let problem_t0 = self.problem().t0;
         let solve_t1 = self.state().t;
-        let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
         let (first_checkpoint_t, _) = self.augmented_eqn().unwrap().checkpointing_bounds(0);
         let (_, last_checkpoint_t) = self
             .augmented_eqn()
@@ -138,10 +144,29 @@ where
                 &mut self,
                 segment_first_t,
                 segment_end_t,
-                segment_index + 1 < checkpointing_len,
+                segment_index > 0,
                 t_eval,
-                dgdu_eval,
-                integrate_delta_g.as_mut(),
+                |solver, i| match integrate_delta_g.as_mut() {
+                    Some(integrate_delta_g) => {
+                        let dgdu_i = dgdu_eval.iter().map(|dgdu| dgdu.column(i));
+                        integrate_delta_g.integrate_delta_g(solver, dgdu_i)?;
+                        // the jump changes s, so calculate ds and dsg again: the first step
+                        // after the jump uses them (BDF, and Runge-Kutta methods with an
+                        // explicit first stage). The consistent ds_v of a DAE costs a Jacobian
+                        // and a factorisation at each data point, which can double the cost of
+                        // the backward pass, and it is only the start of the next step: ds_v is
+                        // set to 0
+                        let problem = solver.problem();
+                        let (mut state, adjoint_eqn) =
+                            solver.state_and_augmented_eqn_mut().unwrap();
+                        state.set_consistent_augmented_with::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                            problem,
+                            adjoint_eqn,
+                            false,
+                        )
+                    }
+                    None => Ok(()),
+                },
             )?;
 
             if segment_index > 0 {
@@ -186,7 +211,7 @@ where
 
 /// The largest magnitude of each lane's cost gradients in `dgdus` (one matrix per channel), as a
 /// batched scalar on the adjoint context `aug_ctx`, or 1 where that is zero or not finite.
-fn cost_gradient_scale<V>(aug_ctx: &V::C, dgdus: &[&<V as DefaultDenseMatrix>::M]) -> V
+pub(crate) fn cost_gradient_scale<V>(aug_ctx: &V::C, dgdus: &[&<V as DefaultDenseMatrix>::M]) -> V
 where
     V: Vector + DefaultDenseMatrix,
 {
@@ -225,7 +250,7 @@ where
 
 /// The tolerance `atol`, broadcast over the lanes of the batched scalar `scale` and multiplied in
 /// each by its value.
-fn scale_atol<V: Vector>(atol: &V, scale: &V) -> V {
+pub(crate) fn scale_atol<V: Vector>(atol: &V, scale: &V) -> V {
     let aug_ctx = scale.context();
     let nlanes = aug_ctx.nbatch();
     let lanes_per_atol_batch = nlanes / atol.context().nbatch();
@@ -239,7 +264,7 @@ fn scale_atol<V: Vector>(atol: &V, scale: &V) -> V {
     scaled
 }
 
-fn validate_adjoint_backwards_inputs<'a, Eqn, Solver, AdjointSolver>(
+pub(crate) fn validate_adjoint_backwards_inputs<'a, Eqn, Solver, AdjointSolver>(
     solver: &AdjointSolver,
     t_eval: &[Eqn::T],
     dgdu_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
@@ -305,19 +330,23 @@ where
     Ok(have_neqn)
 }
 
-fn solve_adjoint_backwards_segment<'a, Eqn, Solver, AdjointSolver>(
+/// Solve the adjoint backwards from `solve_t1` to `solve_t0`, and stop at each time of `t_eval`
+/// in that interval (except `solve_t0` if `exclude_t0`) to call `jump(solver, i)` with the index
+/// `i` of the time.
+///
+/// A segment that starts at a reset uses `exclude_t0`: the dense forward solve writes the output
+/// at a reset time before it applies the reset, so the data at that time is applied in the
+/// earlier segment, after the adjoint reset.
+pub(crate) fn solve_adjoint_backwards_segment<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
     solve_t0: Eqn::T,
     solve_t1: Eqn::T,
-    exclude_t1: bool,
+    exclude_t0: bool,
     t_eval: &[Eqn::T],
-    dgdu_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
-    mut integrate_delta_g: Option<&mut IntegrateDeltaG<Eqn::M, <Eqn::M as DefaultSolver>::LS>>,
+    mut jump: impl FnMut(&mut AdjointSolver, usize) -> Result<(), DiffsolError>,
 ) -> Result<(), DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
-    Eqn::V: DefaultDenseMatrix,
-    Eqn::M: DefaultSolver,
     Solver: OdeSolverMethod<'a, Eqn>,
     AdjointSolver: AdjointOdeSolverMethod<'a, Eqn, Solver>,
 {
@@ -326,18 +355,14 @@ where
         .enumerate()
         .rev()
         .filter(|(_, t)| **t <= solve_t1 && **t >= solve_t0)
-        .filter(|(_, t)| !(exclude_t1 && **t == solve_t1))
+        .filter(|(_, t)| !(exclude_t0 && **t == solve_t0))
     {
         match solver.set_stop_time(*t) {
             Ok(_) => while solver.step()? != OdeSolverStopReason::TstopReached {},
             Err(DiffsolError::OdeSolverError(OdeSolverError::StopTimeAtCurrentTime)) => {}
             e => e?,
         }
-
-        if let Some(integrate_delta_g) = integrate_delta_g.as_deref_mut() {
-            let dudg_i = dgdu_eval.iter().map(|dgdu| dgdu.column(i));
-            integrate_delta_g.integrate_delta_g(solver, dudg_i)?;
-        }
+        jump(solver, i)?;
     }
 
     match solver.set_stop_time(solve_t0) {
@@ -584,18 +609,35 @@ fn apply_delta_g_no_out<M: Matrix>(buf: &DeltaGBuf<'_, M>, s_i: &mut M::V) {
     s_i.add_assign(&*buf.tmp_nout);
 }
 
-struct IntegrateDeltaG<M: Matrix, LS: LinearSolver<M>> {
-    pub rhs_jac_aa: Option<BlockInfoSol<M, LS>>,
-    pub rhs_jac_ad: Option<BlockInfo<M>>,
-    pub mass_dd: Option<BlockInfoSol<M, LS>>,
-    pub partition: Option<PartitionInfo<<M::V as Vector>::Index>>,
-    pub tmp_algebraic: M::V,
-    pub tmp_differential: M::V,
-    pub tmp_differential2: M::V,
-    pub tmp_nparams: M::V,
-    pub tmp_nstates: M::V,
-    pub tmp_nstates2: M::V,
-    pub tmp_nout: M::V,
+/// Copy each vector of `channels` (one lane per problem batch `b`) into the lanes
+/// `b * nchannels + i` of `dst`, where `i` is the index of the vector.
+pub(crate) fn scatter_channels<'b, V: Vector + 'b>(
+    channels: impl Iterator<Item = V::View<'b>>,
+    nchannels: usize,
+    dst: &mut V,
+) {
+    let nbatch = dst.context().nbatch() / nchannels;
+    for (i, channel) in channels.enumerate() {
+        let channel = channel.into_owned();
+        for b in 0..nbatch {
+            dst.get_batch_mut(b * nchannels + i)
+                .copy_from_view(&channel.get_batch(b));
+        }
+    }
+}
+
+pub(crate) struct IntegrateDeltaG<M: Matrix, LS: LinearSolver<M>> {
+    rhs_jac_aa: Option<BlockInfoSol<M, LS>>,
+    rhs_jac_ad: Option<BlockInfo<M>>,
+    mass_dd: Option<BlockInfoSol<M, LS>>,
+    partition: Option<PartitionInfo<<M::V as Vector>::Index>>,
+    tmp_algebraic: M::V,
+    tmp_differential: M::V,
+    tmp_differential2: M::V,
+    tmp_nparams: M::V,
+    tmp_nstates: M::V,
+    tmp_nstates2: M::V,
+    tmp_nout: M::V,
 }
 
 impl<M, LS> IntegrateDeltaG<M, LS>
@@ -607,7 +649,7 @@ where
     /// scratch buffer that holds per-channel data (all of them except the interpolated forward
     /// state). The block solvers stay at the problem's batch count and their factorisations are
     /// broadcast over the channels.
-    fn new<'a, Eqn, Solver>(solver: &Solver, aug_ctx: M::C) -> Result<Self, DiffsolError>
+    pub(crate) fn new<'a, Eqn, Solver>(solver: &Solver, aug_ctx: M::C) -> Result<Self, DiffsolError>
     where
         Eqn: OdeEquations<M = M, V = M::V, T = M::T, C = M::C> + 'a,
         Solver: OdeSolverMethod<'a, Eqn>,
@@ -687,7 +729,21 @@ where
             tmp_nstates2,
         })
     }
-    fn integrate_delta_g<'a, 'b, Eqn, S1, Solver>(
+    /// The forward state at the time of the last [Self::integrate_delta_g].
+    pub(crate) fn forward_state(&self) -> &M::V {
+        &self.tmp_nstates
+    }
+
+    /// Apply `M_dd^{-1}` (the differential block of the mass matrix, factorised by the last
+    /// [Self::integrate_delta_g]) to `x` in place. Does nothing if there is no mass matrix.
+    pub(crate) fn mass_solve_in_place(&self, x: &mut M::V) -> Result<(), DiffsolError> {
+        match self.mass_dd.as_ref() {
+            Some(mass_dd) => Ok(mass_dd.solver.solve_in_place(x)?),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn integrate_delta_g<'a, 'b, Eqn, S1, Solver>(
         &mut self,
         solver: &mut Solver,
         dgdus: impl Iterator<Item = <M::V as Vector>::View<'b>>,
@@ -740,15 +796,7 @@ where
         let state_mut = solver.state_mut();
         // gather the per-channel cost gradients into the channel lanes, then apply the jump to
         // every channel in one pass
-        let nbatch = self.tmp_nout.context().nbatch() / nchannels;
-        for (i, dgdu) in dgdus.enumerate() {
-            let dgdu = dgdu.into_owned();
-            for b in 0..nbatch {
-                self.tmp_nout
-                    .get_batch_mut(b * nchannels + i)
-                    .copy_from_view(&dgdu.get_batch(b));
-            }
-        }
+        scatter_channels(dgdus, nchannels, &mut self.tmp_nout);
         {
             let s_i = &mut *state_mut.s;
             let sg_i = &mut *state_mut.sg;

@@ -22,7 +22,9 @@ use log::trace;
 use num_traits::{abs, FromPrimitive, One, ToPrimitive, Zero};
 
 use super::jacobian_update::SolverState;
-use super::method::{check_interpolate_bounds, check_interpolate_shape, check_interpolate_time};
+use super::method::{
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
+};
 use super::pi_controller::pi_controller_raw;
 use super::OdeSolverStatistics;
 use std::collections::HashMap;
@@ -67,6 +69,8 @@ where
     sgdiff: M,
     /// The stage increments of the state of the second augmented equations, if any
     s2diff: M,
+    /// the stage derivatives of the output of the second augmented equations, if any
+    sg2diff: M,
     gdiff: M,
     /// The state at the start of the last step, and the scratch state the next step attempt is
     /// built in, stage increments included, until it is accepted and swapped with `state`.
@@ -120,6 +124,7 @@ where
             sdiff: self.sdiff.clone(),
             sgdiff: self.sgdiff.clone(),
             s2diff: self.s2diff.clone(),
+            sg2diff: self.sg2diff.clone(),
             gdiff: self.gdiff.clone(),
             error: self.error.clone(),
             out_error: self.out_error.clone(),
@@ -210,6 +215,7 @@ where
             sdiff: M::zeros(0, 0, ctx.clone()),
             sgdiff: M::zeros(0, 0, ctx.clone()),
             s2diff: M::zeros(0, tableau.s(), ctx.clone()),
+            sg2diff: M::zeros(0, 0, ctx.clone()),
             error,
             out_error,
             sens_error: None,
@@ -270,6 +276,8 @@ where
             .check_sens2_consistent_with_problem(self.problem, augmented_eqn, aug2)?;
         let nstates = aug2.rhs().nstates();
         self.s2diff = M::zeros(nstates, self.tableau.s(), aug2.aug_context().clone());
+        let nout2 = aug2.out().map_or(0, |out| out.nout());
+        self.sg2diff = M::zeros(nout2, self.tableau.s(), aug2.aug_context().clone());
         Ok(())
     }
 
@@ -469,51 +477,62 @@ where
     }
 
     pub(crate) fn state_mut_back(&mut self, t: M::T) -> Result<(), DiffsolError> {
-        let integrate_out = self.problem.integrate_out;
-        let nstates = self.state.y.len();
-        let ctx = self.state.y.context().clone();
-        let mut y = Eqn::V::zeros(nstates, ctx.clone());
-        self.interpolate_inplace(t, &mut y)?;
-        let mut dy = Eqn::V::zeros(nstates, ctx.clone());
-        self.interpolate_dy_inplace(t, &mut dy)?;
-        let g = if integrate_out {
-            let nout = self.state.g.len();
-            let mut g = Eqn::V::zeros(nout, ctx.clone());
-            self.interpolate_out_inplace(t, &mut g)?;
-            Some(g)
-        } else {
-            None
+        if self.is_state_mutated {
+            if t != self.state.t {
+                return Err(ode_solver_error!(InterpolationTimeOutsideCurrentStep));
+            }
+            // already at the requested time, nothing to do
+            return Ok(());
+        }
+        check_interpolate_bounds(t, self.state.t, self.state.h, Some(self.old_state.t))?;
+        // a value and its time derivative at `t`, from the start `s0` and the end `s1` (with
+        // the derivative `ds1`) of the step and its stage increments `diff`
+        let back = |s0: &M::V, s1: &M::V, ds1: &M::V, diff: &M| {
+            let mut x = M::V::zeros(s1.len(), s1.context().clone());
+            let mut dx = M::V::zeros(s1.len(), s1.context().clone());
+            self.interpolate_value(t, s0, s1, diff, &mut x);
+            self.interpolate_derivative(t, s0, s1, ds1, diff, &mut dx);
+            (x, dx)
         };
-        let s_interp = if self.state.s.len() > 0 {
-            let mut s = Eqn::V::zeros(nstates, self.state.s.context().clone());
-            self.interpolate_sens_inplace(t, &mut s)?;
-            Some(s)
-        } else {
-            None
-        };
+        let (old, new) = (&*self.old_state, &*self.state);
+        let y = back(&old.y, &new.y, &new.dy, &new.diff);
+        let g = self
+            .problem
+            .integrate_out
+            .then(|| back(&old.g, &new.g, &new.dg, &self.gdiff));
+        let s = (self.sdiff.nrows() > 0).then(|| back(&old.s, &new.s, &new.ds, &self.sdiff));
+        let sg = (self.sgdiff.nrows() > 0).then(|| back(&old.sg, &new.sg, &new.dsg, &self.sgdiff));
         // the state can hold a state of second augmented equations that the solver does not
         // solve: it is then not changed, as in the other solvers
-        let s2_interp = if self.has_aug2() {
-            let mut s2 = Eqn::V::zeros(nstates, self.state.s2.context().clone());
-            self.interpolate_sens2_inplace(t, &mut s2)?;
-            Some(s2)
-        } else {
-            None
-        };
+        let s2 = self
+            .has_aug2()
+            .then(|| back(&old.s2, &new.s2, &new.ds2, &self.s2diff));
+        let sg2 =
+            (self.sg2diff.nrows() > 0).then(|| back(&old.sg2, &new.sg2, &new.dsg2, &self.sg2diff));
+
         let state = self.state_mut();
         // the state is no longer the end of the recorded step
         state.last_step = None;
-        state.y.copy_from(&y);
-        state.dy.copy_from(&dy);
         state.t = t;
-        if let Some(g) = g.as_ref() {
-            state.g.copy_from(g);
+        let set = |(x, dx): (M::V, M::V), to: &mut M::V, dto: &mut M::V| {
+            to.copy_from(&x);
+            dto.copy_from(&dx);
+        };
+        set(y, &mut state.y, &mut state.dy);
+        if let Some(g) = g {
+            set(g, &mut state.g, &mut state.dg);
         }
-        if let Some(s) = s_interp.as_ref() {
-            state.s.copy_from(s);
+        if let Some(s) = s {
+            set(s, &mut state.s, &mut state.ds);
         }
-        if let Some(s2) = s2_interp.as_ref() {
-            state.s2.copy_from(s2);
+        if let Some(sg) = sg {
+            set(sg, &mut state.sg, &mut state.dsg);
+        }
+        if let Some(s2) = s2 {
+            set(s2, &mut state.s2, &mut state.ds2);
+        }
+        if let Some(sg2) = sg2 {
+            set(sg2, &mut state.sg2, &mut state.dsg2);
         }
         Ok(())
     }
@@ -621,6 +640,11 @@ where
                     self.s2diff
                         .column_mut(0)
                         .axpy(h, &self.state.ds2, Eqn::T::zero());
+                    if self.sg2diff.nrows() > 0 {
+                        self.sg2diff
+                            .column_mut(0)
+                            .axpy(h, &self.state.dsg2, Eqn::T::zero());
+                    }
                 }
             }
 
@@ -725,6 +749,14 @@ where
             self.s2diff
                 .column_mut(i)
                 .axpy(h, &self.old_state.ds2, Eqn::T::zero());
+
+            // calculate dsg2 and store in sg2diff
+            if let Some(out) = aug2.out() {
+                out.call_inplace(&self.old_state.s2, t, &mut self.old_state.dsg2);
+                self.sg2diff
+                    .column_mut(i)
+                    .axpy(h, &self.old_state.dsg2, Eqn::T::zero());
+            }
         }
     }
 
@@ -882,12 +914,16 @@ where
         op.get_f_eval(ds, s);
         diff.column_mut(i).copy_from(ds);
 
-        // calculate sdg and store in sgdiff (the second augmented equations have no output)
+        // calculate the derivative of the output and store it in its stage derivatives
         if let Some(out) = op.eqn().out() {
-            out.call_inplace(&self.old_state.s, t, &mut self.old_state.dsg);
-            self.sgdiff
-                .column_mut(i)
-                .axpy(h, &self.old_state.dsg, Eqn::T::zero());
+            let new = &mut *self.old_state;
+            let (s, dsg, sgdiff) = if second {
+                (&new.s2, &mut new.dsg2, &mut self.sg2diff)
+            } else {
+                (&new.s, &mut new.dsg, &mut self.sgdiff)
+            };
+            out.call_inplace(s, t, dsg);
+            sgdiff.column_mut(i).axpy(h, dsg, Eqn::T::zero());
         }
         Ok(())
     }
@@ -898,8 +934,7 @@ where
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         let state = &mut self.state;
         // check if the we are at tstop
-        let troundoff =
-            Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(state.t) + abs(state.h));
+        let troundoff = tstop_roundoff(tstop, state.h);
         if abs(state.t - tstop) <= troundoff {
             state.t = tstop;
             return Ok(Some(OdeSolverStopReason::TstopReached));
@@ -1089,6 +1124,17 @@ where
                 self.tableau.b().as_slice(),
                 Eqn::T::one(),
                 &mut self.old_state.sg,
+            );
+        }
+        if self.sg2diff.nrows() > 0 {
+            self.old_state.sg2.copy_from(&self.state.sg2);
+            self.sg2diff.gemv_cols(
+                0,
+                s,
+                Eqn::T::one(),
+                self.tableau.b().as_slice(),
+                Eqn::T::one(),
+                &mut self.old_state.sg2,
             );
         }
 
@@ -1289,27 +1335,7 @@ where
         )? {
             return Ok(());
         }
-
-        let theta = Self::interpolate_theta(t, self.old_state.t, self.state.t);
-        let scale_diff = Eqn::T::one();
-        if let Some(beta_t) = self.tableau.beta_t() {
-            let beta_f = Self::interpolate_beta_weights(theta, beta_t, scale_diff);
-            Self::interpolate_from_diff(
-                &self.old_state.y,
-                beta_f.as_slice(),
-                &self.state.diff,
-                ret,
-            );
-        } else {
-            Self::interpolate_hermite(
-                scale_diff,
-                theta,
-                &self.old_state.y,
-                &self.state.y,
-                &self.state.diff,
-                ret,
-            );
-        }
+        self.interpolate_value(t, &self.old_state.y, &self.state.y, &self.state.diff, ret);
         Ok(())
     }
 
@@ -1330,38 +1356,14 @@ where
         )? {
             return Ok(());
         }
-
-        let dt = self.state.t - self.old_state.t;
-        if dt == M::T::zero() {
-            dy.copy_from(&self.state.dy);
-            return Ok(());
-        }
-        // dt is non-zero here, so this is Self::interpolate_theta without its zero check
-        let theta = (t - self.old_state.t) / dt;
-        let scale_diff = Eqn::T::one();
-        if let Some(beta_t) = self.tableau.beta_t() {
-            // dy/dt = (scale_diff / dt) * diff * d_beta_f, with the scalar folded into the
-            // weights so no extra pass is needed
-            let d_beta_f = Self::interpolate_beta_weights_deriv(theta, beta_t, scale_diff / dt);
-            self.state.diff.gemv_cols(
-                0,
-                d_beta_f.len(),
-                M::T::one(),
-                d_beta_f.as_slice(),
-                M::T::zero(),
-                dy,
-            );
-        } else {
-            Self::interpolate_hermite_deriv(
-                scale_diff,
-                theta,
-                dt,
-                &self.old_state.y,
-                &self.state.y,
-                &self.state.diff,
-                dy,
-            );
-        }
+        self.interpolate_derivative(
+            t,
+            &self.old_state.y,
+            &self.state.y,
+            &self.state.dy,
+            &self.state.diff,
+            dy,
+        );
         Ok(())
     }
 
@@ -1382,22 +1384,7 @@ where
         )? {
             return Ok(());
         }
-
-        let theta = Self::interpolate_theta(t, self.old_state.t, self.state.t);
-        let scale_diff = Eqn::T::one();
-        if let Some(beta_t) = self.tableau.beta_t() {
-            let beta_f = Self::interpolate_beta_weights(theta, beta_t, scale_diff);
-            Self::interpolate_from_diff(&self.old_state.g, beta_f.as_slice(), &self.gdiff, g);
-        } else {
-            Self::interpolate_hermite(
-                scale_diff,
-                theta,
-                &self.old_state.g,
-                &self.state.g,
-                &self.gdiff,
-                g,
-            );
-        }
+        self.interpolate_value(t, &self.old_state.g, &self.state.g, &self.gdiff, g);
         Ok(())
     }
 
@@ -1443,7 +1430,14 @@ where
         )? {
             return Ok(());
         }
+        self.interpolate_value(t, s0, s1, diff, ret);
+        Ok(())
+    }
 
+    /// The value at `t` of the interpolant of the last step, for a state with the value `s0` at
+    /// the start of the step, `s1` at the end, and the stage increments `diff`. The caller
+    /// checks that `t` is in the step.
+    fn interpolate_value(&self, t: Eqn::T, s0: &M::V, s1: &M::V, diff: &M, ret: &mut M::V) {
         let theta = Self::interpolate_theta(t, self.old_state.t, self.state.t);
         let scale_diff = Eqn::T::one();
         if let Some(beta_t) = self.tableau.beta_t() {
@@ -1452,7 +1446,42 @@ where
         } else {
             Self::interpolate_hermite(scale_diff, theta, s0, s1, diff, ret);
         }
-        Ok(())
+    }
+
+    /// The time derivative at `t` of the interpolant of [Self::interpolate_value]. `ds1` is the
+    /// time derivative at the end of the step, for a step of zero length.
+    fn interpolate_derivative(
+        &self,
+        t: Eqn::T,
+        s0: &M::V,
+        s1: &M::V,
+        ds1: &M::V,
+        diff: &M,
+        ret: &mut M::V,
+    ) {
+        let dt = self.state.t - self.old_state.t;
+        if dt == M::T::zero() {
+            ret.copy_from(ds1);
+            return;
+        }
+        // dt is non-zero here, so this is Self::interpolate_theta without its zero check
+        let theta = (t - self.old_state.t) / dt;
+        let scale_diff = Eqn::T::one();
+        if let Some(beta_t) = self.tableau.beta_t() {
+            // ds/dt = (scale_diff / dt) * diff * d_beta_f, with the scalar folded into the
+            // weights so no extra pass is needed
+            let d_beta_f = Self::interpolate_beta_weights_deriv(theta, beta_t, scale_diff / dt);
+            diff.gemv_cols(
+                0,
+                d_beta_f.len(),
+                M::T::one(),
+                d_beta_f.as_slice(),
+                M::T::zero(),
+                ret,
+            );
+        } else {
+            Self::interpolate_hermite_deriv(scale_diff, theta, dt, s0, s1, diff, ret);
+        }
     }
 }
 

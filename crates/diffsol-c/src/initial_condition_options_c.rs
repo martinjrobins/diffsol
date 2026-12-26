@@ -102,17 +102,3 @@ c_setter_simple!(
     f64,
     armijo_constant
 );
-
-c_getter_simple!(
-    diffsol_ic_options,
-    InitialConditionSolverOptions,
-    i32,
-    set_alg_dv
-);
-
-c_setter_simple!(
-    diffsol_ic_options,
-    InitialConditionSolverOptions,
-    i32,
-    set_alg_dv
-);

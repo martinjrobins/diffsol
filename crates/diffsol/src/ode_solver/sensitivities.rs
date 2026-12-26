@@ -1,12 +1,15 @@
 use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
-    ode_solver::method::write_state_out,
+    ode_solver::method::{
+        allocate_return, dense_allocate_return, solve, solve_dense, write_state_out,
+        CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
+    },
     ode_solver::solution::{Solution, SolutionMode},
-    ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Context, DefaultDenseMatrix,
-    DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian, OdeEquations,
-    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason, Op,
-    SensEquations, StateRef, Vector, VectorViewMut,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, CheckpointingPath, Context,
+    DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
+    OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason,
+    Op, SensEquations, StateRef, Vector, VectorViewMut,
 };
 
 pub trait SensitivitiesOdeSolverMethod<'a, Eqn>:
@@ -203,6 +206,93 @@ where
         }
         Ok((ret, ret_sens, stop_reason))
     }
+
+    /// As [OdeSolverMethod::solve_with_checkpointing], but the checkpoints also hold the forward
+    /// sensitivities (see [crate::Checkpointing::interpolate_sens]). Use the returned path and
+    /// this solver (as the replay solver) for the second-order adjoint
+    /// ([crate::Adjoint2OdeSolverMethod]).
+    ///
+    /// If the problem has a reset operator, the reset is applied at each root with
+    /// [OdeSolverMethod::apply_reset_with_sens] and the solve continues. The path then has one
+    /// segment for each part of the solve between the resets.
+    #[allow(clippy::type_complexity)]
+    fn solve_with_sens_checkpointing(
+        &mut self,
+        final_time: Eqn::T,
+        max_steps_between_checkpoints: Option<usize>,
+    ) -> Result<
+        (
+            CheckpointingPath<Eqn, Self::State>,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            Vec<Eqn::T>,
+            OdeSolverStopReason<Eqn::T>,
+        ),
+        DiffsolError,
+    >
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let mut ret_t = Vec::new();
+        let (mut ret_y, mut tmp_nout) = allocate_return(self)?;
+        let (stop_reason, checkpointers) = solve(
+            &mut ret_y,
+            &mut ret_t,
+            &mut tmp_nout,
+            self,
+            final_time,
+            true,
+            reset_with_sens,
+            CheckpointMode::StatesAndSens,
+            max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS),
+        )?;
+        ret_y.resize_cols(ret_t.len());
+        Ok((checkpointers.unwrap(), ret_y, ret_t, stop_reason))
+    }
+
+    /// As [OdeSolverMethod::solve_dense_with_checkpointing], but the checkpoints also hold the
+    /// forward sensitivities. See [Self::solve_with_sens_checkpointing].
+    #[allow(clippy::type_complexity)]
+    fn solve_dense_with_sens_checkpointing(
+        &mut self,
+        t_eval: &[Eqn::T],
+        max_steps_between_checkpoints: Option<usize>,
+    ) -> Result<
+        (
+            CheckpointingPath<Eqn, Self::State>,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            OdeSolverStopReason<Eqn::T>,
+        ),
+        DiffsolError,
+    >
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let (mut ret, mut tmp_nout, mut tmp_nstates) = dense_allocate_return(self, t_eval)?;
+        let (stop_reason, _, checkpointers) = solve_dense(
+            &mut ret,
+            t_eval,
+            &mut tmp_nout,
+            &mut tmp_nstates,
+            self,
+            0,
+            true,
+            reset_with_sens,
+            CheckpointMode::StatesAndSens,
+            max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS),
+        )?;
+        Ok((checkpointers.unwrap(), ret, stop_reason))
+    }
+}
+
+/// The reset of the solvers of the forward sensitivities, for the internal solve functions.
+fn reset_with_sens<'a, Eqn, S>(s: &mut S, root_idx: usize) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSens + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    s.apply_reset_with_sens(root_idx)
 }
 
 /// The step loop of the dense solvers: step the solver to `t_eval[t_eval.len()-1]`, and call
@@ -646,6 +736,47 @@ mod tests {
             )
             .build()
             .unwrap()
+    }
+
+    /// The solve with the sensitivity checkpoints applies the reset with the sensitivities and
+    /// continues, as `solve_dense_sensitivities` does, and the path has one segment for each
+    /// side of the reset.
+    #[test]
+    fn sens_checkpointing_continues_through_reset() {
+        let problem = event_problem();
+        let t_eval = [0.0, 1.0, 6.0, 8.0];
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        let (ys, _, stop_reason) = solver.solve_dense_sensitivities(&t_eval).unwrap();
+        assert!(matches!(stop_reason, OdeSolverStopReason::TstopReached));
+        let (y_end, s_end) = (solver.state().y.clone(), solver.state().s.clone());
+
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        let (path, ys_ckpt, stop_reason) = solver
+            .solve_dense_with_sens_checkpointing(&t_eval, None)
+            .unwrap();
+        assert!(matches!(stop_reason, OdeSolverStopReason::TstopReached));
+        assert_eq!(flatten(&[ys_ckpt]), flatten(&[ys]));
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].terminal_reset_root_idx(), Some(0));
+        assert_eq!(path[1].terminal_reset_root_idx(), None);
+        assert_eq!(solver.state().y.clone_as_vec(), y_end.clone_as_vec());
+        assert_eq!(solver.state().s.clone_as_vec(), s_end.clone_as_vec());
+        // the new segment starts from the state after the reset, with its sensitivities
+        let after = path[1].first_checkpoint().as_ref();
+        let before = path[0].last_checkpoint().as_ref();
+        assert_eq!(after.t, before.t);
+        let mut expected = before.s.clone();
+        let mut state = solver.state_clone();
+        {
+            let mut state = state.as_mut();
+            state.y.copy_from(before.y);
+            state.dy.copy_from(before.dy);
+            state.s.copy_from(before.s);
+            *state.t = before.t;
+            state.apply_reset_with_sens(&problem, 0).unwrap();
+            expected.copy_from(state.s);
+        }
+        assert_eq!(after.s.clone_as_vec(), expected.clone_as_vec());
     }
 
     /// `solve_soln_sensitivities` stops at the root, and `truncate_sens` writes the seeded

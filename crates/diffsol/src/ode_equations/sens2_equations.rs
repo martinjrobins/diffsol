@@ -14,8 +14,9 @@ use crate::{
     ode_solver_error,
     op::nonlinear_op::NonLinearOpJacobian,
     AugmentedOdeEquations, AugmentedOdeEquations2, ConstantOpHessian, Context, Matrix, NonLinearOp,
-    NonLinearOpHessian, OdeEquations, OdeEquationsImplicitHessian, OdeEquationsRef,
-    OdeSolverProblem, Op, Vector, VectorIndex, VectorViewMut,
+    NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsImplicitHessian, OdeEquationsRef, OdeSolverProblem, Op, Vector, VectorIndex,
+    VectorViewMut,
 };
 
 /// Check that `pairs` holds at least one pair, and that each index is less than `ndirections`.
@@ -33,13 +34,60 @@ pub(crate) fn check_sens_pairs(pairs: &[(usize, usize)], ndirections: usize) -> 
     Ok(())
 }
 
+/// The sensitivity directions of `problem`, one lane per (batch, direction): lane `b * K + k`
+/// is direction `v_k` of batch `b`. These are the directions of [`OdeSolverProblem::sens_seed`],
+/// or with no seed the unit vectors of the parameters.
+pub(crate) fn sens_directions<Eqn>(problem: &OdeSolverProblem<Eqn>) -> Result<Eqn::V, DiffsolError>
+where
+    Eqn: OdeEquations,
+{
+    if let Some(seed) = problem.sens_seed.as_ref() {
+        return Ok(seed.clone());
+    }
+    let ctx = problem.context();
+    let nbatch = ctx.nbatch();
+    let ndirections = problem.nsens_directions();
+    let mut seed = Eqn::V::zeros(
+        problem.eqn.rhs().nparams(),
+        ctx.clone_with_nbatch(nbatch * ndirections)?,
+    );
+    for b in 0..nbatch {
+        for k in 0..ndirections {
+            seed.get_batch_mut(b * ndirections + k)
+                .fill_index(k, Eqn::T::one());
+        }
+    }
+    Ok(seed)
+}
+
+/// A lane map of a second-order system, whose lanes are the combinations `combos` of two
+/// first-order indices in each batch: lane `b * combos.len() + c` holds combination `c` of batch
+/// `b`. For each of these lanes, the map gives the lane `b * src_lanes + pick(combos[c])` of a
+/// source vector with `src_lanes` lanes per batch. Use it with [Vector::gather_batches].
+pub(crate) fn combination_lanes<V: Vector, C>(
+    ctx: &V::C,
+    combos: &[C],
+    src_lanes: usize,
+    pick: impl Fn(&C) -> usize,
+) -> V::Index {
+    let lanes = (0..ctx.nbatch())
+        .flat_map(|b| {
+            combos
+                .iter()
+                .map(|c| b * src_lanes + pick(c))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    V::Index::from_vec(lanes, ctx.clone())
+}
+
 /// The pairs of the second-order sensitivities, and the parameter directions of each pair.
 ///
 /// The first-order sensitivities have `K` channels `s_1 .. s_K`: channel `k` of problem batch `b`
 /// is in lane `b * K + k`. The second-order sensitivities have `P` channels `w_1 .. w_P`, one per
 /// pair `(k, l)`: channel `p` of problem batch `b` is in lane `b * P + p` (see
 /// [`AugmentedOdeEquations`]).
-pub(crate) struct PairLanes<V: Vector> {
+pub(crate) struct Sens2Lanes<V: Vector> {
     /// the number of first-order channels `K`
     ndirections: usize,
     pairs: Vec<(usize, usize)>,
@@ -55,7 +103,7 @@ pub(crate) struct PairLanes<V: Vector> {
     pair_ctx: V::C,
 }
 
-impl<V: Vector> PairLanes<V> {
+impl<V: Vector> Sens2Lanes<V> {
     /// The pairs of `problem`, with the directions of its seed or, with no seed, unit vectors.
     ///
     /// # Errors
@@ -72,36 +120,14 @@ impl<V: Vector> PairLanes<V> {
         check_sens_pairs(&pairs, ndirections).map_err(|msg| ode_solver_error!(Other, msg))?;
         let npairs = pairs.len();
         let pair_ctx = ctx.clone_with_nbatch(nbatch * npairs)?;
-        let lane_map = |dir: fn(&(usize, usize)) -> usize| {
-            let lanes = (0..nbatch)
-                .flat_map(|b| pairs.iter().map(move |pair| b * ndirections + dir(pair)))
-                .collect();
-            V::Index::from_vec(lanes, ctx.clone())
-        };
-        let lanes_k = lane_map(|&(k, _)| k);
-        let lanes_l = lane_map(|&(_, l)| l);
+        let lanes_k = combination_lanes::<V, _>(ctx, &pairs, ndirections, |&(k, _)| k);
+        let lanes_l = combination_lanes::<V, _>(ctx, &pairs, ndirections, |&(_, l)| l);
 
-        // the directions, one lane per (batch, direction): the seed, or with no seed the unit
-        // vectors of the parameters
-        let unit_seed;
-        let seed = match problem.sens_seed.as_ref() {
-            Some(seed) => seed,
-            None => {
-                let mut seed = V::zeros(nparams, ctx.clone_with_nbatch(nbatch * ndirections)?);
-                for b in 0..nbatch {
-                    for k in 0..ndirections {
-                        seed.get_batch_mut(b * ndirections + k)
-                            .fill_index(k, V::T::one());
-                    }
-                }
-                unit_seed = seed;
-                &unit_seed
-            }
-        };
+        let seed = sens_directions(problem)?;
         let mut v1 = V::zeros(nparams, pair_ctx.clone());
         let mut v2 = V::zeros(nparams, pair_ctx.clone());
-        v1.gather_batches(seed, &lanes_k);
-        v2.gather_batches(seed, &lanes_l);
+        v1.gather_batches(&seed, &lanes_k);
+        v2.gather_batches(&seed, &lanes_l);
         Ok(Self {
             ndirections,
             pairs,
@@ -124,24 +150,24 @@ impl<V: Vector> PairLanes<V> {
     }
 
     /// The context of a vector with one lane per (batch, pair).
-    pub(crate) fn pair_context(&self) -> &V::C {
+    pub(crate) fn context(&self) -> &V::C {
         &self.pair_ctx
     }
 
     /// The directions `v_k` and `v_l` of each pair, one lane per (batch, pair).
-    pub(crate) fn pair_directions(&self) -> (&V, &V) {
+    pub(crate) fn directions(&self) -> (&V, &V) {
         (&self.v1, &self.v2)
     }
 
     /// A vector of zeros with one lane per (batch, pair).
-    pub(crate) fn pair_zeros(&self, n: usize) -> V {
+    pub(crate) fn zeros(&self, n: usize) -> V {
         V::zeros(n, self.pair_ctx.clone())
     }
 
     /// Copy the first-order sensitivities `s_k` and `s_l` of each pair out of `sens` (one lane
     /// per (batch, first-order channel)) into `s1` and `s2` (one lane per (batch, pair)). This
     /// works for any vector with one lane per (batch, first-order channel).
-    pub(crate) fn gather_pair_sens(&self, sens: &V, s1: &mut V, s2: &mut V) {
+    pub(crate) fn gather_sens(&self, sens: &V, s1: &mut V, s2: &mut V) {
         s1.gather_batches(sens, &self.lanes_k);
         s2.gather_batches(sens, &self.lanes_l);
     }
@@ -155,11 +181,11 @@ pub(crate) struct PairTemps<V> {
 }
 
 impl<V: Vector> PairTemps<V> {
-    pub(crate) fn new(lanes: &PairLanes<V>, nstates: usize, nout: usize) -> Self {
+    pub(crate) fn new(lanes: &Sens2Lanes<V>, nstates: usize, nout: usize) -> Self {
         Self {
-            s1: lanes.pair_zeros(nstates),
-            s2: lanes.pair_zeros(nstates),
-            hess: lanes.pair_zeros(nout),
+            s1: lanes.zeros(nstates),
+            s2: lanes.zeros(nstates),
+            hess: lanes.zeros(nout),
         }
     }
 }
@@ -169,7 +195,7 @@ impl<V: Vector> PairTemps<V> {
 /// first-order channel)).
 pub(crate) fn add_pair_hessian<O>(
     op: &O,
-    lanes: &PairLanes<O::V>,
+    lanes: &Sens2Lanes<O::V>,
     x: &O::V,
     t: O::T,
     sens: &O::V,
@@ -178,7 +204,7 @@ pub(crate) fn add_pair_hessian<O>(
 ) where
     O: NonLinearOpHessian,
 {
-    lanes.gather_pair_sens(sens, &mut tmp.s1, &mut tmp.s2);
+    lanes.gather_sens(sens, &mut tmp.s1, &mut tmp.s2);
     op.hess_mul_inplace(x, t, &tmp.s1, &lanes.v1, &tmp.s2, &lanes.v2, &mut tmp.hess);
     *dst += &tmp.hess;
 }
@@ -218,13 +244,60 @@ pub(crate) fn hess_with_time_mul<O>(
     y.batched_axpy(&a12, &time2, one);
 }
 
+/// The state part of the derivative of the adjoint product `-F_x^T λ` along the direction with
+/// time `(u, v, a)` in `(x, p, t)` space, in `y`:
+///
+/// ```text
+/// y = -(F_xx[u] + F_xp[v] + a F_xt)^T λ
+/// ```
+///
+/// `lambda`, `u`, `v` and `y` have the lanes of the directions, `x` has the lanes of the state
+/// (see the [lane rule for directions](crate#lanes-of-directions)). `a` has one value (length 1)
+/// for each lane of the directions.
+pub(crate) fn hess_with_time_transpose_mul<O>(
+    op: &O,
+    x: &O::V,
+    t: O::T,
+    lambda: &O::V,
+    (u, v, a): (&O::V, &O::V, &O::V),
+    y: &mut O::V,
+) where
+    O: NonLinearOpHessianAdjoint,
+{
+    let mut time = O::V::zeros(y.len(), y.context().clone());
+    op.hess_transpose_mul_inplace(x, t, lambda, u, v, y);
+    op.hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
+    y.batched_axpy(a, &time, O::T::one());
+}
+
+/// The parameter part of [hess_with_time_transpose_mul]:
+///
+/// ```text
+/// y = -(F_px[u] + F_pp[v] + a F_pt)^T λ
+/// ```
+pub(crate) fn sens_hess_with_time_transpose_mul<O>(
+    op: &O,
+    x: &O::V,
+    t: O::T,
+    lambda: &O::V,
+    (u, v, a): (&O::V, &O::V, &O::V),
+    y: &mut O::V,
+) where
+    O: NonLinearOpSensHessianAdjoint,
+{
+    let mut time = O::V::zeros(y.len(), y.context().clone());
+    op.sens_hess_transpose_mul_inplace(x, t, lambda, u, v, y);
+    op.sens_hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
+    y.batched_axpy(a, &time, O::T::one());
+}
+
 /// Initial condition of the second-order sensitivity equations, `w_kl(0) = y0_pp[v_k, v_l]`.
 pub struct Sens2Init<'a, Eqn>
 where
     Eqn: OdeEquations,
 {
     eqn: &'a Eqn,
-    lanes: Rc<PairLanes<Eqn::V>>,
+    lanes: Rc<Sens2Lanes<Eqn::V>>,
 }
 
 impl<Eqn> Op for Sens2Init<'_, Eqn>
@@ -277,7 +350,7 @@ where
     Eqn: OdeEquations,
 {
     eqn: &'a Eqn,
-    lanes: Rc<PairLanes<Eqn::V>>,
+    lanes: Rc<Sens2Lanes<Eqn::V>>,
     /// the state of the main equations
     y: Eqn::V,
     /// the first-order sensitivities `s_k` and `s_l` of each pair, one lane per (batch, pair)
@@ -293,14 +366,14 @@ impl<'a, Eqn> Sens2Rhs<'a, Eqn>
 where
     Eqn: OdeEquationsImplicitHessian,
 {
-    fn new(eqn: &'a Eqn, lanes: Rc<PairLanes<Eqn::V>>) -> Self {
+    fn new(eqn: &'a Eqn, lanes: Rc<Sens2Lanes<Eqn::V>>) -> Self {
         let n = eqn.rhs().nstates();
         Self {
             eqn,
             y: <Eqn::V as Vector>::zeros(n, eqn.context().clone()),
-            s1: lanes.pair_zeros(n),
-            s2: lanes.pair_zeros(n),
-            forcing: RefCell::new(lanes.pair_zeros(n)),
+            s1: lanes.zeros(n),
+            s2: lanes.zeros(n),
+            forcing: RefCell::new(lanes.zeros(n)),
             forcing_t: Cell::new(None),
             lanes,
         }
@@ -322,8 +395,7 @@ where
 
     /// Set the first-order sensitivities (one lane per (batch, first-order channel)).
     fn set_sens(&mut self, sens: &Eqn::V) {
-        self.lanes
-            .gather_pair_sens(sens, &mut self.s1, &mut self.s2);
+        self.lanes.gather_sens(sens, &mut self.s1, &mut self.s2);
         self.forcing_t.set(None);
     }
 }
@@ -417,7 +489,7 @@ where
     Eqn: OdeEquations,
 {
     eqn: &'a Eqn,
-    lanes: Rc<PairLanes<Eqn::V>>,
+    lanes: Rc<Sens2Lanes<Eqn::V>>,
     rhs: Sens2Rhs<'a, Eqn>,
     init: Sens2Init<'a, Eqn>,
     /// the time derivatives of the first-order sensitivities of each pair (as the `s1` and `s2`
@@ -471,7 +543,7 @@ where
             ));
         }
         let eqn = &problem.eqn;
-        let lanes = Rc::new(PairLanes::new(problem)?);
+        let lanes = Rc::new(Sens2Lanes::new(problem)?);
         Ok(Self {
             eqn,
             rhs: Sens2Rhs::new(eqn, lanes.clone()),
@@ -485,7 +557,7 @@ where
     }
 
     /// The pairs and their directions.
-    pub(crate) fn lanes(&self) -> &PairLanes<Eqn::V> {
+    pub(crate) fn lanes(&self) -> &Sens2Lanes<Eqn::V> {
         &self.lanes
     }
 }
@@ -580,7 +652,7 @@ impl<Eqn: OdeEquationsImplicitHessian> AugmentedOdeEquations<Eqn> for Sens2Equat
         self.lanes.npairs()
     }
     fn aug_context(&self) -> &Eqn::C {
-        self.lanes.pair_context()
+        self.lanes.context()
     }
     fn update_rhs_out_state(&mut self, y: &Eqn::V, _dy: &Eqn::V, _t: Eqn::T) {
         self.rhs.set_y(y);
@@ -628,7 +700,7 @@ impl<Eqn: OdeEquationsImplicitHessian> AugmentedOdeEquations2<Eqn> for Sens2Equa
                 .dsens
                 .take()
                 .unwrap_or_else(|| (self.rhs.s1.clone(), self.rhs.s2.clone()));
-            self.lanes.gather_pair_sens(ds, &mut ds1, &mut ds2);
+            self.lanes.gather_sens(ds, &mut ds1, &mut ds2);
             (ds1, ds2)
         });
     }
@@ -809,5 +881,60 @@ mod tests {
         let ctx = crate::NalgebraContext::default();
         check(|p| ModelRoot::<LogisticReset, M>::new(p, ctx));
         check(|p| ModelReset::<LogisticReset, M>::new(p, ctx));
+    }
+
+    /// The transposed second derivatives with time against a central difference of
+    /// `-F_x^T λ` and `-F_p^T λ` along `(u, v, a)`, for the root and the reset of a model, with
+    /// the exact and the finite-difference time-mixed derivatives.
+    #[test]
+    fn hess_with_time_transpose_mul_matches_finite_differences() {
+        use super::{hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul};
+        use crate::ode_equations::test_models::hessian_models::{
+            LogisticReset, LogisticResetFd, ModelReset, ModelRoot,
+        };
+
+        fn check<O>(make: impl Fn(&[f64]) -> O)
+        where
+            O: crate::NonLinearOpHessianAdjoint<T = f64, V = V, C = crate::NalgebraContext>
+                + crate::NonLinearOpSensHessianAdjoint<T = f64, V = V, C = crate::NalgebraContext>,
+        {
+            let op = make(&P);
+            let ctx = *op.context();
+            let v = |a: &[f64]| V::from_vec(a.to_vec(), ctx);
+            let lambda: Vec<f64> = (0..op.nout()).map(|i| 0.8 - 0.3 * i as f64).collect();
+            let (x, t) = ([0.7], 1.3);
+            let (u, dp, a) = ([-0.9], [0.2, 0.7, -0.4], [1.1]);
+            // (-F_x^T λ, -F_p^T λ) at (x + e u, p + e v, t + e a)
+            let first = |e: f64| {
+                let p: Vec<f64> = P.iter().zip(&dp).map(|(p, d)| p + e * d).collect();
+                let op = make(&p);
+                let x = v(&[x[0] + e * u[0]]);
+                let te = t + e * a[0];
+                let mut yx = V::zeros(op.nstates(), ctx);
+                let mut yp = V::zeros(op.nparams(), ctx);
+                op.jac_transpose_mul_inplace(&x, te, &v(&lambda), &mut yx);
+                op.sens_transpose_mul_inplace(&x, te, &v(&lambda), &mut yp);
+                (yx, yp)
+            };
+            let h = 1e-5;
+            let ((mut fdx, mut fdp), (mx, mp)) = (first(h), first(-h));
+            fdx -= &mx;
+            fdp -= &mp;
+            fdx *= crate::scale(0.5 / h);
+            fdp *= crate::scale(0.5 / h);
+
+            let dir = (&v(&u), &v(&dp), &v(&a));
+            let mut yx = V::zeros(op.nstates(), ctx);
+            let mut yp = V::zeros(op.nparams(), ctx);
+            hess_with_time_transpose_mul(&op, &v(&x), t, &v(&lambda), dir, &mut yx);
+            sens_hess_with_time_transpose_mul(&op, &v(&x), t, &v(&lambda), dir, &mut yp);
+            yx.assert_eq_st(&fdx, 1e-6);
+            yp.assert_eq_st(&fdp, 1e-6);
+        }
+        let ctx = crate::NalgebraContext::default();
+        check(|p| ModelRoot::<LogisticReset, M>::new(p, ctx));
+        check(|p| ModelReset::<LogisticReset, M>::new(p, ctx));
+        check(|p| ModelRoot::<LogisticResetFd, M>::new(p, ctx));
+        check(|p| ModelReset::<LogisticResetFd, M>::new(p, ctx));
     }
 }

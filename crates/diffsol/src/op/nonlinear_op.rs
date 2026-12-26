@@ -382,6 +382,22 @@ pub trait NonLinearOpHessianAdjoint: NonLinearOpAdjoint {
         v: &Self::V,
         y: &mut Self::V,
     );
+
+    /// Compute `y = -F_xt^T λ`, the time derivative of
+    /// [NonLinearOpAdjoint::jac_transpose_mul_inplace].
+    ///
+    /// `lambda` has size [Op::nout] and `y` has size [Op::nstates]. The default implementation
+    /// is a central difference in `t`, with the step `h = (1 + |t|) * EPSILON^(1/3)`. Override
+    /// this method to supply an exact value.
+    fn hess_time_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        y: &mut Self::V,
+    ) {
+        central_time_difference(t, y, |t, y| self.jac_transpose_mul_inplace(x, t, lambda, y));
+    }
 }
 
 /// The parameter part of the second derivatives of the operator `F(x, p, t)`, in
@@ -405,6 +421,24 @@ pub trait NonLinearOpSensHessianAdjoint: NonLinearOpSensAdjoint {
         v: &Self::V,
         y: &mut Self::V,
     );
+
+    /// Compute `y = -F_pt^T λ`, the time derivative of
+    /// [NonLinearOpSensAdjoint::sens_transpose_mul_inplace].
+    ///
+    /// `lambda` has size [Op::nout] and `y` has size [Op::nparams]. The default implementation
+    /// is a central difference in `t`, with the step `h = (1 + |t|) * EPSILON^(1/3)`. Override
+    /// this method to supply an exact value.
+    fn sens_hess_time_transpose_mul_inplace(
+        &self,
+        x: &Self::V,
+        t: Self::T,
+        lambda: &Self::V,
+        y: &mut Self::V,
+    ) {
+        central_time_difference(t, y, |t, y| {
+            self.sens_transpose_mul_inplace(x, t, lambda, y)
+        });
+    }
 }
 
 #[cfg(test)]

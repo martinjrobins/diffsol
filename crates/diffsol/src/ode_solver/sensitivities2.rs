@@ -6,7 +6,7 @@ use crate::{
     matrix::MatrixRef,
     ode_equations::{
         augmented_channel,
-        sens2_equations::{add_pair_hessian, PairLanes, PairTemps},
+        sens2_equations::{add_pair_hessian, PairTemps, Sens2Lanes},
         sens_equations::ParamTerm,
     },
     ode_solver::sensitivities::dense_loop,
@@ -85,7 +85,7 @@ where
         let nstates = problem.eqn.rhs().nstates();
         let mut y = Eqn::V::zeros(nstates, ctx.clone());
         let mut s = Eqn::V::zeros(nstates, sens_eqn.aug_context().clone());
-        let mut w = lanes.pair_zeros(nstates);
+        let mut w = lanes.zeros(nstates);
 
         let write = |solver: &Self, t, col| {
             solver.interpolate_inplace(t, &mut y)?;
@@ -160,7 +160,7 @@ where
     fn new(
         problem: &'p OdeSolverProblem<Eqn>,
         sens_eqn: &SensEquations<'_, Eqn>,
-        lanes: &PairLanes<Eqn::V>,
+        lanes: &Sens2Lanes<Eqn::V>,
     ) -> Self {
         let ctx = problem.context().clone();
         let nstates = problem.eqn.rhs().nstates();
@@ -171,7 +171,7 @@ where
             tmp_nout: Eqn::V::zeros(nout, ctx.clone()),
             tmp_nstates: Eqn::V::zeros(nstates, ctx),
             tmp_sens_out: Eqn::V::zeros(nout, sens_eqn.aug_context().clone()),
-            tmp_pair_out: lanes.pair_zeros(nout),
+            tmp_pair_out: lanes.zeros(nout),
             tmp_pairs: PairTemps::new(lanes, nstates, nout),
         }
     }
@@ -181,7 +181,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn write(
         &mut self,
-        lanes: &PairLanes<Eqn::V>,
+        lanes: &Sens2Lanes<Eqn::V>,
         (y, s, w): (&Eqn::V, &Eqn::V, &Eqn::V),
         t: Eqn::T,
         col: usize,
@@ -569,11 +569,10 @@ mod tests {
     /// Check the second-order sensitivities of all solvers through several resets against
     /// central differences of the first-order sensitivities (which already go through the
     /// resets).
-    fn check_reset_model<D: HessModel>(name: &str, set_alg_dv: bool, rtol: f64) {
+    fn check_reset_model<D: HessModel>(name: &str, rtol: f64) {
         let p = RESET_P;
         let make_tol = |q: &[f64], tol: f64| {
             let mut problem = model_problem::<D, M>(q, tol, tol);
-            problem.ic_options.set_alg_dv = set_alg_dv;
             set_relative_seed(&mut problem, &p);
             problem
         };
@@ -602,19 +601,19 @@ mod tests {
 
     #[test]
     fn logistic_reset_matches_finite_differences() {
-        check_reset_model::<LogisticReset>("logistic reset", false, 1e-4);
+        check_reset_model::<LogisticReset>("logistic reset", 1e-4);
     }
 
     /// The finite-difference defaults of the time-mixed second derivatives of the root and the
     /// reset give the same result, within their accuracy.
     #[test]
     fn logistic_reset_with_fd_time_terms_matches_finite_differences() {
-        check_reset_model::<LogisticResetFd>("logistic reset fd", false, 1e-4);
+        check_reset_model::<LogisticResetFd>("logistic reset fd", 1e-4);
     }
 
     #[test]
     fn dae_reset_matches_finite_differences() {
-        check_reset_model::<LogisticDaeReset>("dae reset", true, 1e-4);
+        check_reset_model::<LogisticDaeReset>("dae reset", 1e-4);
     }
 
     /// The pairs `(k, l)` and `(l, k)` give the same second-order sensitivity through resets.

@@ -692,6 +692,49 @@ pub fn exponential_decay_with_single_reset_root_problem_adjoint<M: Matrix + 'sta
     (problem, soln)
 }
 
+/// The problem of [exponential_decay_with_single_reset_root_problem_adjoint] with an identity
+/// mass matrix, which the adjoint reset does not support.
+#[allow(clippy::type_complexity)]
+pub fn exponential_decay_with_single_reset_root_problem_adjoint_with_mass<M: Matrix + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>> {
+    OdeBuilder::<M>::new()
+        .p([0.1, 0.25])
+        .rhs_adjoint_implicit(
+            exponential_decay::<M>,
+            exponential_decay_jacobian::<M>,
+            exponential_decay_jacobian_adjoint_batched::<M>,
+            exponential_decay_sens_transpose_batched::<M>,
+        )
+        .mass_adjoint(exponential_decay_mass::<M>, exponential_decay_mass::<M>)
+        .init_adjoint(
+            exponential_decay_fixed_init::<M>,
+            exponential_decay_fixed_init_sens_adjoint::<M>,
+            2,
+        )
+        .out_adjoint_implicit(
+            exponential_decay_out_first_state::<M>,
+            exponential_decay_out_first_state_jac::<M>,
+            exponential_decay_out_first_state_adj::<M>,
+            exponential_decay_out_first_state_sens_adj::<M>,
+            1,
+        )
+        .root_adjoint_implicit(
+            exponential_decay_root_single_half::<M>,
+            exponential_decay_root_single_half_jac::<M>,
+            exponential_decay_root_single_half_adj::<M>,
+            exponential_decay_root_single_half_sens_adj::<M>,
+            1,
+        )
+        .reset_adjoint_implicit(
+            exponential_decay_reset_y_plus_2r::<M>,
+            exponential_decay_reset_y_plus_2r_jac::<M>,
+            exponential_decay_reset_y_plus_2r_adj::<M>,
+            exponential_decay_reset_y_plus_2r_sens_adj::<M>,
+        )
+        .build()
+        .unwrap()
+}
+
 #[allow(clippy::type_complexity)]
 pub fn exponential_decay_problem_sens<M: Matrix + 'static>(
     use_coloring: bool,
