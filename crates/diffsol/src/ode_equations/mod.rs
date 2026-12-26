@@ -580,25 +580,33 @@ impl<T> OdeEquationsImplicitHessian for T where
 /// [ConstantOpSensHessianAdjoint]. The forward sensitivities are also necessary, because the
 /// second-order adjoint uses the sensitivities of the forward solution. The mass matrix must not
 /// depend on the parameters. The root and reset functions get no second-order bounds.
-pub trait OdeEquationsImplicitSecondOrderAdjoint: OdeEquationsImplicitSens
+pub trait OdeEquationsImplicitSecondOrderAdjoint: OdeEquationsImplicitHessian
     + OdeEquationsImplicitAdjoint<
         Rhs: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
                  + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
         Out: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
                  + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
         Init: ConstantOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+        Root: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
+                  + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
+        Reset: NonLinearOpHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>
+                   + NonLinearOpSensHessianAdjoint<M = Self::M, V = Self::V, T = Self::T, C = Self::C>,
     >
 {
 }
 
 impl<T> OdeEquationsImplicitSecondOrderAdjoint for T where
-    T: OdeEquationsImplicitSens
+    T: OdeEquationsImplicitHessian
         + OdeEquationsImplicitAdjoint<
             Rhs: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
                      + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
             Out: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
                      + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
             Init: ConstantOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+            Root: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
+                      + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
+            Reset: NonLinearOpHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>
+                       + NonLinearOpSensHessianAdjoint<M = T::M, V = T::V, T = T::T, C = T::C>,
         >
 {
 }

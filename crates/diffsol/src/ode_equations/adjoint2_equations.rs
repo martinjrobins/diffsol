@@ -216,10 +216,12 @@ where
         self.data.borrow().version
     }
 
-    /// Mark the cached forcing terms as out of date, for example after a change of the
-    /// parameters.
+    /// Mark the cached forcing terms and the cached forward sensitivities as out of date, for
+    /// example after a change of the parameters, or of the segment of the forward solution.
     fn invalidate(&self) {
-        self.data.borrow_mut().version += 1;
+        let mut data = self.data.borrow_mut();
+        data.version += 1;
+        data.s_t = None;
     }
 
     /// Gather `λ` (one lane per (batch, output)) and its time derivative into the lanes of `μ`.
@@ -540,6 +542,13 @@ where
             rhs,
             out,
         }
+    }
+
+    /// Mark the cached values of the forward solution as out of date. Call this after the
+    /// first-order adjoint equations pop a segment of the forward solution: at a reset, the
+    /// earlier segment ends at the same time, but with a different state and sensitivities.
+    pub(crate) fn forward_segment_changed(&self) {
+        self.context.invalidate();
     }
 
     /// The lanes of the equations and their directions.

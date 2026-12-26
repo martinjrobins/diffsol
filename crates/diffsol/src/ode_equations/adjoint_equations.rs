@@ -98,6 +98,10 @@ where
         if self.active_checkpointer == self.checkpointers.len() - 1 {
             self.active_checkpointer = self.active_checkpointer.saturating_sub(1);
         }
+        // at a reset the earlier segment ends at the same time as the popped one starts, but
+        // with a different state: the cached state is not correct for the earlier segment
+        self.last_t = None;
+        self.s_t = None;
         self.checkpointers.pop()
     }
 
@@ -770,6 +774,10 @@ where
     pub fn pop_last_checkpointing(
         &mut self,
     ) -> Result<crate::Checkpointing<Eqn, Method::State>, DiffsolError> {
+        // the cached output adjoints are for the state of the popped segment (see
+        // [AdjointContext::pop_last_checkpointing])
+        self.rhs.cached_t.set(None);
+        self.out.cached_t.set(None);
         let mut context = self.context.borrow_mut();
         context
             .pop_last_checkpointing()

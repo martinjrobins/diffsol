@@ -368,6 +368,7 @@ where
             self,
             final_time,
             true,
+            reset_state,
             false,
             0,
         )?;
@@ -458,6 +459,7 @@ where
                     &mut self,
                     t_final,
                     false,
+                    reset_state,
                     false,
                     0,
                 )?;
@@ -476,6 +478,7 @@ where
                     &mut self,
                     start_col,
                     false,
+                    reset_state,
                     false,
                     0,
                 )?;
@@ -526,6 +529,7 @@ where
                     &mut self,
                     t_final,
                     false,
+                    reset_state,
                     true,
                     max_steps_between_checkpoints,
                 )?;
@@ -545,6 +549,7 @@ where
                     &mut self,
                     start_col,
                     false,
+                    reset_state,
                     true,
                     max_steps_between_checkpoints,
                 )?;
@@ -611,6 +616,7 @@ where
             self,
             0,
             true,
+            reset_state,
             false,
             0,
         )?;
@@ -672,6 +678,7 @@ where
             self,
             final_time,
             true,
+            reset_state,
             true,
             max_steps_between_checkpoints,
         )?;
@@ -734,12 +741,21 @@ where
             self,
             0,
             true,
+            reset_state,
             true,
             max_steps_between_checkpoints,
         )?;
 
         Ok((checkpointers.unwrap(), ret, stop_reason))
     }
+}
+
+/// The reset of the solvers with no sensitivities: [OdeSolverMethod::apply_reset].
+pub(crate) fn reset_state<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+    s: &mut S,
+    _root_idx: usize,
+) -> Result<(), DiffsolError> {
+    s.apply_reset()
 }
 
 /// What a solve records for the adjoint pass.
@@ -814,9 +830,11 @@ where
         self.record_sample(solver);
     }
 
-    fn start_segment_from_current(&mut self, solver: &Method) {
+    fn start_segment_from_current(&mut self, solver: &mut Method) {
         self.checkpoints.clear();
-        self.checkpoints.push(solver.state_clone());
+        // (not `state_clone`: after a reset, a checkpoint starts the replay from the state that
+        // the next step starts from, see [OdeSolverMethod::checkpoint])
+        self.checkpoints.push(solver.checkpoint());
         self.reset_samples_from_current(solver);
     }
 
@@ -872,6 +890,7 @@ pub(crate) fn solve_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn
     s: &mut S,
     start_col: usize,
     continue_after_reset: bool,
+    mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
     checkpointing: impl Into<CheckpointMode>,
     max_steps_between_checkpoints: usize,
 ) -> Result<
@@ -930,9 +949,9 @@ where
                     if let Some(checkpointing) = checkpointing.as_mut() {
                         checkpointing.finish_segment(Some(root_idx));
                     }
-                    s.apply_reset()?;
+                    reset(s, root_idx)?;
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.start_segment_from_current(&*s);
+                        checkpointing.start_segment_from_current(s);
                         nsteps = 0;
                     }
                     if s.state().t < final_time {
@@ -1031,6 +1050,7 @@ pub(crate) fn solve<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     s: &mut S,
     final_time: Eqn::T,
     continue_after_reset: bool,
+    mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
     checkpointing: impl Into<CheckpointMode>,
     max_steps_between_checkpoints: usize,
 ) -> Result<
@@ -1074,10 +1094,10 @@ where
                     if let Some(checkpointing) = checkpointing.as_mut() {
                         checkpointing.finish_segment(Some(root_idx));
                     }
-                    s.apply_reset()?;
+                    reset(s, root_idx)?;
                     write_out(s, ret_y, ret_t, tmp_nout);
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.start_segment_from_current(&*s);
+                        checkpointing.start_segment_from_current(s);
                         nsteps = 0;
                     }
                     if s.state().t < final_time {

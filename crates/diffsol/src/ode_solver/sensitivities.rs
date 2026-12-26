@@ -212,8 +212,9 @@ where
     /// this solver (as the replay solver) for the second-order adjoint
     /// ([crate::Adjoint2OdeSolverMethod]).
     ///
-    /// A reset does not continue the solve: the solve stops at a root (the sensitivities of a
-    /// reset are not in the checkpoints).
+    /// If the problem has a reset operator, the reset is applied at each root with
+    /// [OdeSolverMethod::apply_reset_with_sens] and the solve continues. The path then has one
+    /// segment for each part of the solve between the resets.
     #[allow(clippy::type_complexity)]
     fn solve_with_sens_checkpointing(
         &mut self,
@@ -240,7 +241,8 @@ where
             &mut tmp_nout,
             self,
             final_time,
-            false,
+            true,
+            reset_with_sens,
             CheckpointMode::StatesAndSens,
             max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS),
         )?;
@@ -275,12 +277,22 @@ where
             &mut tmp_nstates,
             self,
             0,
-            false,
+            true,
+            reset_with_sens,
             CheckpointMode::StatesAndSens,
             max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS),
         )?;
         Ok((checkpointers.unwrap(), ret, stop_reason))
     }
+}
+
+/// The reset of the solvers of the forward sensitivities, for the internal solve functions.
+fn reset_with_sens<'a, Eqn, S>(s: &mut S, root_idx: usize) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSens + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    s.apply_reset_with_sens(root_idx)
 }
 
 /// The step loop of the dense solvers: step the solver to `t_eval[t_eval.len()-1]`, and call
@@ -724,6 +736,47 @@ mod tests {
             )
             .build()
             .unwrap()
+    }
+
+    /// The solve with the sensitivity checkpoints applies the reset with the sensitivities and
+    /// continues, as `solve_dense_sensitivities` does, and the path has one segment for each
+    /// side of the reset.
+    #[test]
+    fn sens_checkpointing_continues_through_reset() {
+        let problem = event_problem();
+        let t_eval = [0.0, 1.0, 6.0, 8.0];
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        let (ys, _, stop_reason) = solver.solve_dense_sensitivities(&t_eval).unwrap();
+        assert!(matches!(stop_reason, OdeSolverStopReason::TstopReached));
+        let (y_end, s_end) = (solver.state().y.clone(), solver.state().s.clone());
+
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        let (path, ys_ckpt, stop_reason) = solver
+            .solve_dense_with_sens_checkpointing(&t_eval, None)
+            .unwrap();
+        assert!(matches!(stop_reason, OdeSolverStopReason::TstopReached));
+        assert_eq!(flatten(&[ys_ckpt]), flatten(&[ys]));
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].terminal_reset_root_idx(), Some(0));
+        assert_eq!(path[1].terminal_reset_root_idx(), None);
+        assert_eq!(solver.state().y.clone_as_vec(), y_end.clone_as_vec());
+        assert_eq!(solver.state().s.clone_as_vec(), s_end.clone_as_vec());
+        // the new segment starts from the state after the reset, with its sensitivities
+        let after = path[1].first_checkpoint().as_ref();
+        let before = path[0].last_checkpoint().as_ref();
+        assert_eq!(after.t, before.t);
+        let mut expected = before.s.clone();
+        let mut state = solver.state_clone();
+        {
+            let mut state = state.as_mut();
+            state.y.copy_from(before.y);
+            state.dy.copy_from(before.dy);
+            state.s.copy_from(before.s);
+            *state.t = before.t;
+            state.apply_reset_with_sens(&problem, 0).unwrap();
+            expected.copy_from(state.s);
+        }
+        assert_eq!(after.s.clone_as_vec(), expected.clone_as_vec());
     }
 
     /// `solve_soln_sensitivities` stops at the root, and `truncate_sens` writes the seeded

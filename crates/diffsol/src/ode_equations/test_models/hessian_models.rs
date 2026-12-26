@@ -15,6 +15,10 @@
 //!   parameters and `t`.
 //! - [LogisticDaeReset]: [Logistic] as a semi-explicit DAE with an algebraic state, with a root
 //!   and a reset.
+//! - [LogisticRoot]: [LogisticReset] with no reset, so a solve stops at the root.
+//! - [LogisticResetQuad]: [LogisticReset] with the integral of its output as a second state,
+//!   which the reset does not change. Its output is the integral, so a loss on the output at
+//!   the last time is the integral of the output of [LogisticReset].
 //!
 //! The operators also give the adjoint traits (first order and forward-over-reverse second
 //! order), from the same formulas: column `j` of a transpose is the forward formula along the
@@ -496,6 +500,94 @@ macro_rules! model_hessian_adjoint {
 model_hessian_adjoint!(ModelRhs, D::N, rhs_hess);
 model_hessian_adjoint!(ModelOut, D::NOUT, out_hess);
 
+/// The forward-over-reverse traits of a root or a reset operator, with the second derivative
+/// formula `$hess` (arguments `(x, p, t, a, va, b, vb, y)`) and the time-mixed formula
+/// `$hess_time` (`F_xt u + F_pt v`, arguments `(x, p, t, u, v, y)`).
+macro_rules! model_event_hessian_adjoint {
+    ($ty:ident, $nout:expr, $hess:ident, $hess_time:ident) => {
+        impl<D: HessModel, M: Matrix> NonLinearOpHessianAdjoint for $ty<D, M> {
+            fn hess_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                lambda: &M::V,
+                u: &M::V,
+                v: &M::V,
+                y: &mut M::V,
+            ) {
+                let p = &self.p;
+                let zp = vec![M::T::zero(); D::NP];
+                y.for_each_batch_host([x, lambda, u, v], |y, [x, lambda, u, v], _| {
+                    neg_transpose(D::N, $nout, lambda, y, |e, out| {
+                        D::$hess(x, p, t, e, &zp, u, v, out)
+                    })
+                });
+            }
+            fn hess_time_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                lambda: &M::V,
+                y: &mut M::V,
+            ) {
+                if !D::EXACT_EVENT_TIME {
+                    return crate::op::nonlinear_op::central_time_difference(t, y, |t, y| {
+                        self.jac_transpose_mul_inplace(x, t, lambda, y)
+                    });
+                }
+                let p = &self.p;
+                let zp = vec![M::T::zero(); D::NP];
+                y.for_each_batch_host([x, lambda], |y, [x, lambda], _| {
+                    neg_transpose(D::N, $nout, lambda, y, |e, out| {
+                        D::$hess_time(x, p, t, e, &zp, out)
+                    })
+                });
+            }
+        }
+        impl<D: HessModel, M: Matrix> NonLinearOpSensHessianAdjoint for $ty<D, M> {
+            fn sens_hess_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                lambda: &M::V,
+                u: &M::V,
+                v: &M::V,
+                y: &mut M::V,
+            ) {
+                let p = &self.p;
+                let zx = vec![M::T::zero(); D::N];
+                y.for_each_batch_host([x, lambda, u, v], |y, [x, lambda, u, v], _| {
+                    neg_transpose(D::NP, $nout, lambda, y, |e, out| {
+                        D::$hess(x, p, t, &zx, e, u, v, out)
+                    })
+                });
+            }
+            fn sens_hess_time_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                lambda: &M::V,
+                y: &mut M::V,
+            ) {
+                if !D::EXACT_EVENT_TIME {
+                    return crate::op::nonlinear_op::central_time_difference(t, y, |t, y| {
+                        self.sens_transpose_mul_inplace(x, t, lambda, y)
+                    });
+                }
+                let p = &self.p;
+                let zx = vec![M::T::zero(); D::N];
+                y.for_each_batch_host([x, lambda], |y, [x, lambda], _| {
+                    neg_transpose(D::NP, $nout, lambda, y, |e, out| {
+                        D::$hess_time(x, p, t, &zx, e, out)
+                    })
+                });
+            }
+        }
+    };
+}
+model_event_hessian_adjoint!(ModelRoot, D::NROOT, root_hess, root_hess_time);
+model_event_hessian_adjoint!(ModelReset, D::N, reset_hess, reset_hess_time);
+
 impl<D: HessModel, M: Matrix> ConstantOpSensAdjoint for ModelInit<D, M> {
     fn sens_transpose_mul_inplace(&self, _t: M::T, lambda: &M::V, y: &mut M::V) {
         let p = &self.p;
@@ -945,6 +1037,217 @@ impl<const EXACT: bool> HessModel for LogisticResetT<EXACT> {
     fn reset_time2<T: Scalar>(x: &[T], p: &[T], _t: T, y: &mut [T]) {
         let (k, y0, x) = (p[1], p[2], x[0]);
         y[0] = y0 * x * x / k / f(10.0);
+    }
+}
+
+/// [LogisticReset] with the same root and no reset: a solve stops at the root.
+pub struct LogisticRoot;
+
+impl HessModel for LogisticRoot {
+    const N: usize = 1;
+    const NP: usize = 3;
+    const NOUT: usize = 1;
+
+    fn rhs<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        LogisticReset::rhs(x, p, y)
+    }
+    fn rhs_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::rhs_jac(x, p, v, y)
+    }
+    fn rhs_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::rhs_sens(x, p, v, y)
+    }
+    fn rhs_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        LogisticReset::rhs_hess(x, p, a, va, b, vb, y)
+    }
+    fn init<T: Scalar>(p: &[T], y: &mut [T]) {
+        LogisticReset::init(p, y)
+    }
+    fn init_sens<T: Scalar>(p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::init_sens(p, v, y)
+    }
+    fn init_hess<T: Scalar>(p: &[T], v1: &[T], v2: &[T], y: &mut [T]) {
+        LogisticReset::init_hess(p, v1, v2, y)
+    }
+    fn out<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        LogisticReset::out(x, p, y)
+    }
+    fn out_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::out_jac(x, p, v, y)
+    }
+    fn out_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::out_sens(x, p, v, y)
+    }
+    fn out_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        LogisticReset::out_hess(x, p, a, va, b, vb, y)
+    }
+
+    const NROOT: usize = 1;
+    fn root<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root(x, p, t, y)
+    }
+    fn root_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::root_jac(x, p, t, v, y)
+    }
+    fn root_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::root_sens(x, p, t, v, y)
+    }
+    fn root_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        LogisticReset::root_hess(x, p, t, a, va, b, vb, y)
+    }
+    fn root_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root_time(x, p, t, y)
+    }
+    fn root_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::root_hess_time(x, p, t, u, v, y)
+    }
+    fn root_time2<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root_time2(x, p, t, y)
+    }
+}
+
+/// [LogisticReset] with the integral `z` of its output `g(x) = x²` as a second state:
+/// ```text
+/// x' = r x (1 - x / k)    x(0) = y0
+/// z' = x²                 z(0) = 0
+/// root:   r(x, p, t) as [LogisticReset]
+/// reset:  (G(x, p, t), z) with G of [LogisticReset]
+/// output: z
+/// ```
+pub struct LogisticResetQuad;
+
+impl HessModel for LogisticResetQuad {
+    const N: usize = 2;
+    const NP: usize = 3;
+    const NOUT: usize = 1;
+
+    fn rhs<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        LogisticReset::rhs(&x[..1], p, &mut y[..1]);
+        y[1] = x[0] * x[0];
+    }
+    fn rhs_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::rhs_jac(&x[..1], p, &v[..1], &mut y[..1]);
+        y[1] = f::<T>(2.0) * x[0] * v[0];
+    }
+    fn rhs_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::rhs_sens(&x[..1], p, v, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn rhs_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        LogisticReset::rhs_hess(&x[..1], p, &a[..1], va, &b[..1], vb, &mut y[..1]);
+        y[1] = f::<T>(2.0) * a[0] * b[0];
+    }
+    fn init<T: Scalar>(p: &[T], y: &mut [T]) {
+        LogisticReset::init(p, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn init_sens<T: Scalar>(p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::init_sens(p, v, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn init_hess<T: Scalar>(p: &[T], v1: &[T], v2: &[T], y: &mut [T]) {
+        LogisticReset::init_hess(p, v1, v2, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn out<T: Scalar>(x: &[T], _p: &[T], y: &mut [T]) {
+        y[0] = x[1];
+    }
+    fn out_jac<T: Scalar>(_x: &[T], _p: &[T], v: &[T], y: &mut [T]) {
+        y[0] = v[1];
+    }
+    fn out_sens<T: Scalar>(_x: &[T], _p: &[T], _v: &[T], y: &mut [T]) {
+        y[0] = T::zero();
+    }
+    fn out_hess<T: Scalar>(
+        _x: &[T],
+        _p: &[T],
+        _a: &[T],
+        _va: &[T],
+        _b: &[T],
+        _vb: &[T],
+        y: &mut [T],
+    ) {
+        y[0] = T::zero();
+    }
+
+    const NROOT: usize = 1;
+    fn root<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root(&x[..1], p, t, y)
+    }
+    fn root_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::root_jac(&x[..1], p, t, &v[..1], y)
+    }
+    fn root_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::root_sens(&x[..1], p, t, v, y)
+    }
+    fn root_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        LogisticReset::root_hess(&x[..1], p, t, &a[..1], va, &b[..1], vb, y)
+    }
+    fn root_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root_time(&x[..1], p, t, y)
+    }
+    fn root_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::root_hess_time(&x[..1], p, t, &u[..1], v, y)
+    }
+    fn root_time2<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root_time2(&x[..1], p, t, y)
+    }
+
+    const HAS_RESET: bool = true;
+    fn reset<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::reset(&x[..1], p, t, &mut y[..1]);
+        y[1] = x[1];
+    }
+    fn reset_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::reset_jac(&x[..1], p, t, &v[..1], &mut y[..1]);
+        y[1] = v[1];
+    }
+    fn reset_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::reset_sens(&x[..1], p, t, v, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn reset_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        LogisticReset::reset_hess(&x[..1], p, t, &a[..1], va, &b[..1], vb, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn reset_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::reset_time(&x[..1], p, t, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn reset_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::reset_hess_time(&x[..1], p, t, &u[..1], v, &mut y[..1]);
+        y[1] = T::zero();
+    }
+    fn reset_time2<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::reset_time2(&x[..1], p, t, &mut y[..1]);
+        y[1] = T::zero();
     }
 }
 

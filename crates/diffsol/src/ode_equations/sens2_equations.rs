@@ -14,8 +14,9 @@ use crate::{
     ode_solver_error,
     op::nonlinear_op::NonLinearOpJacobian,
     AugmentedOdeEquations, AugmentedOdeEquations2, ConstantOpHessian, Context, Matrix, NonLinearOp,
-    NonLinearOpHessian, OdeEquations, OdeEquationsImplicitHessian, OdeEquationsRef,
-    OdeSolverProblem, Op, Vector, VectorIndex, VectorViewMut,
+    NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsImplicitHessian, OdeEquationsRef, OdeSolverProblem, Op, Vector, VectorIndex,
+    VectorViewMut,
 };
 
 /// Check that `pairs` holds at least one pair, and that each index is less than `ndirections`.
@@ -241,6 +242,53 @@ pub(crate) fn hess_with_time_mul<O>(
     let mut a12 = O::V::zeros(1, dir_ctx);
     a12.for_each_batch([a1, a2], |a12, [a1, a2], _| a12[0] = a1[0] * a2[0]);
     y.batched_axpy(&a12, &time2, one);
+}
+
+/// The state part of the derivative of the adjoint product `-F_x^T λ` along the direction with
+/// time `(u, v, a)` in `(x, p, t)` space, in `y`:
+///
+/// ```text
+/// y = -(F_xx[u] + F_xp[v] + a F_xt)^T λ
+/// ```
+///
+/// `lambda`, `u`, `v` and `y` have the lanes of the directions, `x` has the lanes of the state
+/// (see the [lane rule for directions](crate#lanes-of-directions)). `a` has one value (length 1)
+/// for each lane of the directions.
+pub(crate) fn hess_with_time_transpose_mul<O>(
+    op: &O,
+    x: &O::V,
+    t: O::T,
+    lambda: &O::V,
+    (u, v, a): (&O::V, &O::V, &O::V),
+    y: &mut O::V,
+) where
+    O: NonLinearOpHessianAdjoint,
+{
+    let mut time = O::V::zeros(y.len(), y.context().clone());
+    op.hess_transpose_mul_inplace(x, t, lambda, u, v, y);
+    op.hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
+    y.batched_axpy(a, &time, O::T::one());
+}
+
+/// The parameter part of [hess_with_time_transpose_mul]:
+///
+/// ```text
+/// y = -(F_px[u] + F_pp[v] + a F_pt)^T λ
+/// ```
+pub(crate) fn sens_hess_with_time_transpose_mul<O>(
+    op: &O,
+    x: &O::V,
+    t: O::T,
+    lambda: &O::V,
+    (u, v, a): (&O::V, &O::V, &O::V),
+    y: &mut O::V,
+) where
+    O: NonLinearOpSensHessianAdjoint,
+{
+    let mut time = O::V::zeros(y.len(), y.context().clone());
+    op.sens_hess_transpose_mul_inplace(x, t, lambda, u, v, y);
+    op.sens_hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
+    y.batched_axpy(a, &time, O::T::one());
 }
 
 /// Initial condition of the second-order sensitivity equations, `w_kl(0) = y0_pp[v_k, v_l]`.
@@ -833,5 +881,60 @@ mod tests {
         let ctx = crate::NalgebraContext::default();
         check(|p| ModelRoot::<LogisticReset, M>::new(p, ctx));
         check(|p| ModelReset::<LogisticReset, M>::new(p, ctx));
+    }
+
+    /// The transposed second derivatives with time against a central difference of
+    /// `-F_x^T λ` and `-F_p^T λ` along `(u, v, a)`, for the root and the reset of a model, with
+    /// the exact and the finite-difference time-mixed derivatives.
+    #[test]
+    fn hess_with_time_transpose_mul_matches_finite_differences() {
+        use super::{hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul};
+        use crate::ode_equations::test_models::hessian_models::{
+            LogisticReset, LogisticResetFd, ModelReset, ModelRoot,
+        };
+
+        fn check<O>(make: impl Fn(&[f64]) -> O)
+        where
+            O: crate::NonLinearOpHessianAdjoint<T = f64, V = V, C = crate::NalgebraContext>
+                + crate::NonLinearOpSensHessianAdjoint<T = f64, V = V, C = crate::NalgebraContext>,
+        {
+            let op = make(&P);
+            let ctx = *op.context();
+            let v = |a: &[f64]| V::from_vec(a.to_vec(), ctx);
+            let lambda: Vec<f64> = (0..op.nout()).map(|i| 0.8 - 0.3 * i as f64).collect();
+            let (x, t) = ([0.7], 1.3);
+            let (u, dp, a) = ([-0.9], [0.2, 0.7, -0.4], [1.1]);
+            // (-F_x^T λ, -F_p^T λ) at (x + e u, p + e v, t + e a)
+            let first = |e: f64| {
+                let p: Vec<f64> = P.iter().zip(&dp).map(|(p, d)| p + e * d).collect();
+                let op = make(&p);
+                let x = v(&[x[0] + e * u[0]]);
+                let te = t + e * a[0];
+                let mut yx = V::zeros(op.nstates(), ctx);
+                let mut yp = V::zeros(op.nparams(), ctx);
+                op.jac_transpose_mul_inplace(&x, te, &v(&lambda), &mut yx);
+                op.sens_transpose_mul_inplace(&x, te, &v(&lambda), &mut yp);
+                (yx, yp)
+            };
+            let h = 1e-5;
+            let ((mut fdx, mut fdp), (mx, mp)) = (first(h), first(-h));
+            fdx -= &mx;
+            fdp -= &mp;
+            fdx *= crate::scale(0.5 / h);
+            fdp *= crate::scale(0.5 / h);
+
+            let dir = (&v(&u), &v(&dp), &v(&a));
+            let mut yx = V::zeros(op.nstates(), ctx);
+            let mut yp = V::zeros(op.nparams(), ctx);
+            hess_with_time_transpose_mul(&op, &v(&x), t, &v(&lambda), dir, &mut yx);
+            sens_hess_with_time_transpose_mul(&op, &v(&x), t, &v(&lambda), dir, &mut yp);
+            yx.assert_eq_st(&fdx, 1e-6);
+            yp.assert_eq_st(&fdp, 1e-6);
+        }
+        let ctx = crate::NalgebraContext::default();
+        check(|p| ModelRoot::<LogisticReset, M>::new(p, ctx));
+        check(|p| ModelReset::<LogisticReset, M>::new(p, ctx));
+        check(|p| ModelRoot::<LogisticResetFd, M>::new(p, ctx));
+        check(|p| ModelReset::<LogisticResetFd, M>::new(p, ctx));
     }
 }

@@ -1490,6 +1490,14 @@ where
             self.u = Self::_compute_r(self.state.order, Eqn::T::one());
         }
 
+        // the root finder must start from the new state, not from the last step of the solver
+        // (for example when a replay solver moves to a checkpoint)
+        if let (Some(root_fn), Some(root_finder)) =
+            (self.ode_problem.eqn.root(), self.root_finder.as_ref())
+        {
+            root_finder.init(&root_fn, &self.state.y, self.state.t);
+        }
+
         // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
         // the next step
         let _ = self._jacobian_updates_at(
@@ -1659,6 +1667,16 @@ where
             SolverState::Checkpoint,
             None,
         );
+        // after a change of the state (for example a reset) the differences are not yet those
+        // of the new state: the next step makes them first order. A solver that starts from the
+        // checkpoint (see [OdeSolverMethod::set_state]) must start from the same differences, so
+        // make them first order now. The flag stays set: the next step must still reinitialise
+        // the root finder, `c`, the Jacobians and the stop time (and it makes the same
+        // differences again).
+        if self.is_state_modified {
+            self.initialise_to_first_order();
+            self.is_state_modified = true;
+        }
         self.state.clone()
     }
 

@@ -157,7 +157,7 @@ pub(crate) struct ResetEvent<V: Vector> {
 ///
 /// # Errors
 /// Returns an error if `root_idx` is not an output of `root_op`, or if `d` is zero in a batch.
-fn root_flow_denominator<V, R>(
+pub(crate) fn root_flow_denominator<V, R>(
     root_op: &R,
     root_idx: usize,
     t: V::T,
@@ -199,7 +199,13 @@ where
 /// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
 /// `f⁺` the time derivatives of the state before and after the reset. The forward and the
 /// adjoint corrections at a reset both use it.
-fn reset_correction<V, G>(reset_op: &G, t: V::T, y_minus: &V, f_minus: &V, f_plus: &V) -> V
+pub(crate) fn reset_correction<V, G>(
+    reset_op: &G,
+    t: V::T,
+    y_minus: &V,
+    f_minus: &V,
+    f_plus: &V,
+) -> V
 where
     V: Vector,
     G: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
@@ -209,6 +215,54 @@ where
     c += reset_op.time_partial(y_minus, t);
     c -= f_plus;
     c
+}
+
+/// The root basis vector of the adjoint correction at a reset (see
+/// [StateRefMut::apply_reset_with_adjoint]), one lane per adjoint channel (lane `b * I + i` for
+/// output `i` of batch `b`): entry `root_idx` is
+/// `α = (λ⁺ · c + l⁻ - l⁺) / d`, and the other entries are 0. The running-cost jump `l⁻ - l⁺` is
+/// only there if `integrate_out` (with no output function the output is the state).
+pub(crate) fn adjoint_reset_root_basis<Eqn>(
+    eqn: &Eqn,
+    root_idx: usize,
+    t: Eqn::T,
+    (y_minus, y_plus): (&Eqn::V, &Eqn::V),
+    (c, d): (&Eqn::V, &Eqn::V),
+    lambda: &Eqn::V,
+    integrate_out: bool,
+) -> Eqn::V
+where
+    Eqn: OdeEquations,
+{
+    let aug_ctx = lambda.context().clone();
+    let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
+    let nroots = eqn.root().map_or(0, |root| root.nout());
+    let mut root_basis = Eqn::V::zeros(nroots, aug_ctx);
+    let dot = |lambda: &[Eqn::T], c: &[Eqn::T]| {
+        lambda
+            .iter()
+            .zip(c.iter())
+            .fold(Eqn::T::zero(), |acc, (l, c)| acc + *l * *c)
+    };
+    if integrate_out {
+        let (l_minus, l_plus) = match eqn.out() {
+            Some(out_op) => (out_op.call(y_minus, t), out_op.call(y_plus, t)),
+            None => (y_minus.clone(), y_plus.clone()),
+        };
+        root_basis.for_each_batch(
+            [lambda, c, d, &l_minus, &l_plus],
+            |basis, [lambda, c, d, l_minus, l_plus], lane| {
+                // `lane % nchannels` is the output channel of the lane
+                let i = lane % nchannels;
+                basis[root_idx] = (dot(lambda, c) + l_minus[i] - l_plus[i]) / d[0];
+            },
+        );
+    } else {
+        root_basis.for_each_batch([lambda, c, d], |basis, [lambda, c, d], _| {
+            basis[root_idx] = dot(lambda, c) / d[0];
+        });
+    }
+    root_basis
 }
 
 /// Make sure that the mass matrix has no non-zero entries in the rows or columns of the
@@ -1179,16 +1233,12 @@ impl<V: Vector> StateRefMut<'_, V> {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
 
-        let nroots = root_op.nout();
-        let ctx = eqn.context().clone();
         let t_event = fwd_state_minus.t;
         let y_minus = fwd_state_minus.y;
         let y_plus = fwd_state_plus.y;
         let f_minus = fwd_state_minus.dy;
         let f_plus = fwd_state_plus.dy;
         let aug_ctx = self.s.context().clone();
-        let nlanes = aug_ctx.nbatch();
-        let nchannels = nlanes / ctx.nbatch();
         let nstates = y_minus.len();
         let nparams = eqn.rhs().nparams();
 
@@ -1202,53 +1252,19 @@ impl<V: Vector> StateRefMut<'_, V> {
         )?;
         let correction_dir = reset_correction(&reset_op, t_event, y_minus, f_minus, f_plus);
 
-        // with no output function the integrated output is the identity on the state
-        let (l_minus, l_plus) = if integrate_out {
-            match eqn.out() {
-                Some(out_op) => (
-                    Some(out_op.call(y_minus, t_event)),
-                    Some(out_op.call(y_plus, t_event)),
-                ),
-                None => (Some(y_minus.clone()), Some(y_plus.clone())),
-            }
-        } else {
-            (None, None)
-        };
-
-        let mut root_basis = V::zeros(nroots, aug_ctx.clone());
+        let root_basis = adjoint_reset_root_basis(
+            eqn,
+            root_idx,
+            t_event,
+            (y_minus, y_plus),
+            (&correction_dir, &d),
+            self.s,
+            integrate_out,
+        );
         let mut reset_adj = V::zeros(nstates, aug_ctx.clone());
         let mut root_adj = V::zeros(nstates, aug_ctx.clone());
         let mut reset_sens_adj = V::zeros(nparams, aug_ctx.clone());
         let mut root_sens_adj = V::zeros(nparams, aug_ctx);
-
-        // alpha = (lambda^+ · c + l^- - l^+) / d. The running-cost jump is only there when outputs
-        // are being integrated.
-        match (&l_minus, &l_plus) {
-            (Some(l_minus), Some(l_plus)) => root_basis.for_each_batch(
-                [self.s, &correction_dir, &d, l_minus, l_plus],
-                |basis, [lambda, cdir, d, l_minus, l_plus], lane| {
-                    //`lane % nchannels` is this lane's output channel.
-                    let i = lane % nchannels;
-                    let alpha_num = lambda
-                        .iter()
-                        .zip(cdir.iter())
-                        .fold(V::T::zero(), |acc, (l, c)| acc + *l * *c)
-                        + l_minus[i]
-                        - l_plus[i];
-                    basis[root_idx] = alpha_num / d[0];
-                },
-            ),
-            _ => root_basis.for_each_batch(
-                [self.s, &correction_dir, &d],
-                |basis, [lambda, cdir, d], _| {
-                    let alpha_num = lambda
-                        .iter()
-                        .zip(cdir.iter())
-                        .fold(V::T::zero(), |acc, (l, c)| acc + *l * *c);
-                    basis[root_idx] = alpha_num / d[0];
-                },
-            ),
-        }
 
         reset_op.jac_transpose_mul_inplace(y_minus, t_event, self.s, &mut reset_adj);
         reset_op.sens_transpose_mul_inplace(y_minus, t_event, self.s, &mut reset_sens_adj);
