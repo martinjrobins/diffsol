@@ -1388,6 +1388,191 @@ impl HessModel for LogisticDaeReset {
     }
 }
 
+/// [LogisticReset] with the mass matrix `M = 2` and the rhs `2 r x (1 - x / k)`: the same
+/// solution, root and reset, for the tests of the adjoint reset with a mass matrix (and no
+/// algebraic states).
+pub struct LogisticResetMass;
+
+impl HessModel for LogisticResetMass {
+    const N: usize = 1;
+    const NP: usize = 3;
+    const NOUT: usize = 1;
+
+    fn rhs<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        LogisticReset::rhs(x, p, y);
+        y[0] = f::<T>(2.0) * y[0];
+    }
+    fn rhs_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::rhs_jac(x, p, v, y);
+        y[0] = f::<T>(2.0) * y[0];
+    }
+    fn rhs_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::rhs_sens(x, p, v, y);
+        y[0] = f::<T>(2.0) * y[0];
+    }
+    fn rhs_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        LogisticReset::rhs_hess(x, p, a, va, b, vb, y);
+        y[0] = f::<T>(2.0) * y[0];
+    }
+    fn init<T: Scalar>(p: &[T], y: &mut [T]) {
+        LogisticReset::init(p, y)
+    }
+    fn init_sens<T: Scalar>(p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::init_sens(p, v, y)
+    }
+    fn init_hess<T: Scalar>(p: &[T], v1: &[T], v2: &[T], y: &mut [T]) {
+        LogisticReset::init_hess(p, v1, v2, y)
+    }
+    fn out<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        LogisticReset::out(x, p, y)
+    }
+    fn out_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::out_jac(x, p, v, y)
+    }
+    fn out_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::out_sens(x, p, v, y)
+    }
+    fn out_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        LogisticReset::out_hess(x, p, a, va, b, vb, y)
+    }
+
+    fn mass_diag<T: Scalar>() -> Option<Vec<T>> {
+        Some(vec![f(2.0)])
+    }
+
+    const NROOT: usize = 1;
+    fn root<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root(x, p, t, y)
+    }
+    fn root_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::root_jac(x, p, t, v, y)
+    }
+    fn root_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::root_sens(x, p, t, v, y)
+    }
+    fn root_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        LogisticReset::root_hess(x, p, t, a, va, b, vb, y)
+    }
+    fn root_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root_time(x, p, t, y)
+    }
+    fn root_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::root_hess_time(x, p, t, u, v, y)
+    }
+    fn root_time2<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::root_time2(x, p, t, y)
+    }
+
+    const HAS_RESET: bool = true;
+    fn reset<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::reset(x, p, t, y)
+    }
+    fn reset_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::reset_jac(x, p, t, v, y)
+    }
+    fn reset_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticReset::reset_sens(x, p, t, v, y)
+    }
+    fn reset_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        LogisticReset::reset_hess(x, p, t, a, va, b, vb, y)
+    }
+    fn reset_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::reset_time(x, p, t, y)
+    }
+    fn reset_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        LogisticReset::reset_hess_time(x, p, t, u, v, y)
+    }
+    fn reset_time2<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticReset::reset_time2(x, p, t, y)
+    }
+}
+
+/// [LogisticDaeReset] with the same root and no reset: a solve stops at the root, which
+/// depends on the algebraic state.
+pub struct LogisticDaeRoot;
+
+impl HessModel for LogisticDaeRoot {
+    const N: usize = 2;
+    const NP: usize = 3;
+    const NOUT: usize = 0;
+
+    fn rhs<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+        LogisticDaeReset::rhs(x, p, y)
+    }
+    fn rhs_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticDaeReset::rhs_jac(x, p, v, y)
+    }
+    fn rhs_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+        LogisticDaeReset::rhs_sens(x, p, v, y)
+    }
+    fn rhs_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+        LogisticDaeReset::rhs_hess(x, p, a, va, b, vb, y)
+    }
+    fn init<T: Scalar>(p: &[T], y: &mut [T]) {
+        LogisticDaeReset::init(p, y)
+    }
+    fn init_sens<T: Scalar>(p: &[T], v: &[T], y: &mut [T]) {
+        LogisticDaeReset::init_sens(p, v, y)
+    }
+    fn init_hess<T: Scalar>(p: &[T], v1: &[T], v2: &[T], y: &mut [T]) {
+        LogisticDaeReset::init_hess(p, v1, v2, y)
+    }
+
+    fn mass_diag<T: Scalar>() -> Option<Vec<T>> {
+        LogisticDaeReset::mass_diag()
+    }
+
+    const NROOT: usize = 1;
+    fn root<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticDaeReset::root(x, p, t, y)
+    }
+    fn root_jac<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticDaeReset::root_jac(x, p, t, v, y)
+    }
+    fn root_sens<T: Scalar>(x: &[T], p: &[T], t: T, v: &[T], y: &mut [T]) {
+        LogisticDaeReset::root_sens(x, p, t, v, y)
+    }
+    fn root_hess<T: Scalar>(
+        x: &[T],
+        p: &[T],
+        t: T,
+        a: &[T],
+        va: &[T],
+        b: &[T],
+        vb: &[T],
+        y: &mut [T],
+    ) {
+        LogisticDaeReset::root_hess(x, p, t, a, va, b, vb, y)
+    }
+    fn root_time<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticDaeReset::root_time(x, p, t, y)
+    }
+    fn root_hess_time<T: Scalar>(x: &[T], p: &[T], t: T, u: &[T], v: &[T], y: &mut [T]) {
+        LogisticDaeReset::root_hess_time(x, p, t, u, v, y)
+    }
+    fn root_time2<T: Scalar>(x: &[T], p: &[T], t: T, y: &mut [T]) {
+        LogisticDaeReset::root_time2(x, p, t, y)
+    }
+}
+
 /// The time factor `c(t) = 1 + t² / 20` of the reset of [LogisticReset].
 fn reset_c<T: Scalar>(t: T) -> T {
     T::one() + t * t / f(20.0)

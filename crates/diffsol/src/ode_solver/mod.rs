@@ -1623,13 +1623,23 @@ pub(crate) mod tests {
             let mut reset_adjoint =
                 build_adjoint_from_state(reset_adjoint_state, reset_adjoint_eqn).unwrap();
             let s_before = reset_adjoint.state().s.clone();
-            reset_adjoint
-                .apply_reset_with_adjoint(
-                    reset_root_idx,
-                    fwd_state_minus.as_ref(),
-                    fwd_state_plus.as_ref(),
-                )
-                .unwrap();
+            if problem.eqn.mass().is_some() {
+                reset_adjoint
+                    .apply_reset_with_adjoint_mass::<<Eqn::M as DefaultSolver>::LS>(
+                        reset_root_idx,
+                        fwd_state_minus.as_ref(),
+                        fwd_state_plus.as_ref(),
+                    )
+                    .unwrap();
+            } else {
+                reset_adjoint
+                    .apply_reset_with_adjoint(
+                        reset_root_idx,
+                        fwd_state_minus.as_ref(),
+                        fwd_state_plus.as_ref(),
+                    )
+                    .unwrap();
+            }
             let (state, adjoint_eqn) = reset_adjoint.state_and_augmented_eqn_mut().unwrap();
             assert_ne!(
                 state.s.clone_as_vec(),

@@ -4,7 +4,7 @@ use num_traits::{One, Pow, Signed, Zero};
 
 use crate::error::NonLinearSolverError;
 use crate::ode_equations::sens_equations::ParamTerm;
-use crate::ode_solver::adjoint::scatter_channels;
+use crate::ode_solver::adjoint::{scatter_channels, AdjointMassProjection};
 use crate::Scalar;
 use crate::{
     error::DiffsolError,
@@ -1276,7 +1276,9 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// [Self::set_consistent_augmented] with those adjoint equations after this function.
     /// [crate::AdjointOdeSolverMethod::apply_reset_with_adjoint] does this for you.
     ///
-    /// Note: mass matrix equations are not supported for this operation.
+    /// # Errors
+    /// Returns an error if the equations have a mass matrix: use
+    /// [Self::apply_reset_with_adjoint_mass] for them.
     pub fn apply_reset_with_adjoint<Eqn>(
         &mut self,
         eqn: &Eqn,
@@ -1288,19 +1290,111 @@ impl<V: Vector> StateRefMut<'_, V> {
     where
         Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
     {
+        if eqn.mass().is_some() {
+            return Err(ode_solver_error!(MassMatrixNotSupported));
+        }
+        let lambda = self.s.clone();
+        let w = self.reset_adjoint_jump(
+            eqn,
+            root_idx,
+            fwd_state_minus,
+            fwd_state_plus,
+            integrate_out,
+            &lambda,
+        )?;
+        self.s.copy_from(&w);
+        Ok(())
+    }
+
+    /// [Self::apply_reset_with_adjoint] for equations with or without a mass matrix, and with
+    /// or without algebraic states. `adjoint_eqn` are the adjoint equations of the segment before
+    /// the reset: they must give the forward state `y⁻` at the reset time (as the adjoint
+    /// equations of the backward pass do after the segment after the reset is removed).
+    ///
+    /// The adjoint pairs with the forward sensitivities only through `μ = Mᵀλ`, and the
+    /// sensitivities of the algebraic states follow from the differential ones (the forward
+    /// reset solves the algebraic states again). Thus, with the values of
+    /// [Self::apply_reset_with_adjoint]:
+    ///
+    /// ```text
+    /// μ⁺ = Mᵀ λ⁺
+    /// α  = (μ⁺ · c + l⁻ - l⁺) / d
+    /// w  = G_xᵀ μ⁺ - r_{x,k}ᵀ α
+    /// q⁻ = q⁺ + G_pᵀ μ⁺ - r_{p,k}ᵀ α
+    /// ```
+    ///
+    /// and `λ⁻` is the solution of `Mᵀ λ⁻ = w` on the differential states, with the algebraic
+    /// part of `w` moved onto the differential states by the algebraic constraint (this also
+    /// adds a term to `q⁻`). Then [Self::set_consistent_augmented] gives the algebraic part of
+    /// `λ⁻`, `ds` and `dsg`. With no mass matrix, `μ = λ` and this is
+    /// [Self::apply_reset_with_adjoint], followed by [Self::set_consistent_augmented].
+    pub fn apply_reset_with_adjoint_mass<LS, Eqn, AugEqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        adjoint_eqn: &mut AugEqn,
+        root_idx: usize,
+        fwd_state_minus: StateRef<'_, V>,
+        fwd_state_plus: StateRef<'_, V>,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
+        AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        let eqn = &problem.eqn;
+        let (t, y_minus) = (fwd_state_minus.t, fwd_state_minus.y);
+        let aug_ctx = self.s.context().clone();
+        // μ⁺ = Mᵀ λ⁺, with the adjoint mass matrix Mᵀ
+        let mu = match adjoint_eqn.mass() {
+            Some(adj_mass) => {
+                let mut mu = V::zeros(self.s.len(), aug_ctx.clone());
+                adj_mass.gemv_inplace(self.s, t, V::T::zero(), &mut mu);
+                mu
+            }
+            None => self.s.clone(),
+        };
+        let mut w = self.reset_adjoint_jump(
+            eqn,
+            root_idx,
+            fwd_state_minus,
+            fwd_state_plus,
+            problem.integrate_out,
+            &mu,
+        )?;
+        let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
+        let mut projection = AdjointMassProjection::<Eqn::M, LS>::new_updated(
+            mass.as_ref(),
+            || Ok::<_, DiffsolError>(adjoint_eqn.rhs().jacobian(self.s, t)),
+            eqn.rhs().nparams(),
+            aug_ctx,
+        )?;
+        self.s.fill(V::T::zero());
+        projection.project_add(&mut w, self.s, self.sg, &eqn.rhs(), y_minus, t)?;
+        self.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)
+    }
+
+    /// The shared part of [Self::apply_reset_with_adjoint] and
+    /// [Self::apply_reset_with_adjoint_mass]: with `mu` the post-event adjoint (`λ⁺`, or `Mᵀλ⁺`
+    /// with a mass matrix), add `G_pᵀ μ⁺ - r_{p,k}ᵀ α` to `sg` and return
+    /// `w = G_xᵀ μ⁺ - r_{x,k}ᵀ α`. `self.s` does not change.
+    fn reset_adjoint_jump<Eqn>(
+        &mut self,
+        eqn: &Eqn,
+        root_idx: usize,
+        fwd_state_minus: StateRef<'_, V>,
+        fwd_state_plus: StateRef<'_, V>,
+        integrate_out: bool,
+        mu: &V,
+    ) -> Result<V, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
+    {
         let reset_op = eqn.reset().ok_or_else(|| {
             ode_solver_error!(Other, "No reset operator configured for this problem")
         })?;
         let root_op = eqn.root().ok_or_else(|| {
             ode_solver_error!(Other, "No root operator configured for this problem")
         })?;
-
-        // TODO: support a mass matrix (and algebraic states). The adjoint data jump
-        // (`IntegrateDeltaG` in ode_solver/adjoint.rs) already factorises the `M_dd` and `A_aa`
-        // blocks and solves on the algebraic part: make that a separate type and use it here too.
-        if eqn.mass().is_some() {
-            return Err(ode_solver_error!(MassMatrixNotSupported));
-        }
 
         let t_event = fwd_state_minus.t;
         let y_minus = fwd_state_minus.y;
@@ -1327,7 +1421,7 @@ impl<V: Vector> StateRefMut<'_, V> {
             t_event,
             (y_minus, y_plus),
             (&correction_dir, &d),
-            self.s,
+            mu,
             integrate_out,
         );
         let mut reset_adj = V::zeros(nstates, aug_ctx.clone());
@@ -1335,16 +1429,17 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut reset_sens_adj = V::zeros(nparams, aug_ctx.clone());
         let mut root_sens_adj = V::zeros(nparams, aug_ctx);
 
-        reset_op.jac_transpose_mul_inplace(y_minus, t_event, self.s, &mut reset_adj);
-        reset_op.sens_transpose_mul_inplace(y_minus, t_event, self.s, &mut reset_sens_adj);
+        // the adjoint methods give the negative transpose
+        reset_op.jac_transpose_mul_inplace(y_minus, t_event, mu, &mut reset_adj);
+        reset_op.sens_transpose_mul_inplace(y_minus, t_event, mu, &mut reset_sens_adj);
         root_op.jac_transpose_mul_inplace(y_minus, t_event, &root_basis, &mut root_adj);
         root_op.sens_transpose_mul_inplace(y_minus, t_event, &root_basis, &mut root_sens_adj);
 
-        self.s.copy_from(&root_adj);
-        self.s.axpy(-V::T::one(), &reset_adj, V::T::one());
+        // w = G_xᵀ μ⁺ - r_xᵀ α
+        root_adj.axpy(-V::T::one(), &reset_adj, V::T::one());
         *self.sg -= &reset_sens_adj;
         *self.sg += &root_sens_adj;
-        Ok(())
+        Ok(root_adj)
     }
 
     /// Add the stop-time correction to the adjoint state at the end of a forward solve that
@@ -1370,7 +1465,8 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// last segment of its path ends at a stop ([crate::SegmentEnd::Stop]).
     ///
     /// # Errors
-    /// Returns an error if the equations have a mass matrix, if `root_idx` is out of bounds or
+    /// Returns an error if the equations have a mass matrix (use
+    /// [Self::state_mut_adjoint_terminal_root_mass] for them), if `root_idx` is out of bounds or
     /// if `d` is zero.
     ///
     /// # Panics
@@ -1399,11 +1495,103 @@ impl<V: Vector> StateRefMut<'_, V> {
         if eqn.mass().is_some() {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
+        if let Some((lambda_corr, q_corr)) =
+            self.terminal_root_correction(eqn, root_idx, forward, integrate_out, dgdu_at_root)?
+        {
+            *self.s += &lambda_corr;
+            *self.sg += &q_corr;
+        }
+        Ok(())
+    }
+
+    /// [Self::state_mut_adjoint_terminal_root] for equations with or without a mass matrix,
+    /// and with or without algebraic states, followed by [Self::set_consistent_augmented] with
+    /// `adjoint_eqn` (the adjoint equations of the last segment, at the stop time).
+    ///
+    /// The correction `r_{y,k}ᵀ α` is a change of `μ = Mᵀλ`, the part of the adjoint that pairs
+    /// with the forward sensitivities. Thus `λ` changes by the solution of `Mᵀ Δλ = r_{y,k}ᵀ α`
+    /// on the differential states, with the algebraic part of `r_{y,k}ᵀ α` moved onto the
+    /// differential states by the algebraic constraint (this also adds a term to `q`). With no
+    /// mass matrix, this is [Self::state_mut_adjoint_terminal_root].
+    ///
+    /// # Errors
+    /// As [Self::state_mut_adjoint_terminal_root], but a mass matrix is supported.
+    ///
+    /// # Panics
+    /// As [Self::state_mut_adjoint_terminal_root].
+    pub fn state_mut_adjoint_terminal_root_mass<'b, LS, Eqn, AugEqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        adjoint_eqn: &mut AugEqn,
+        root_idx: usize,
+        forward: StateRef<'_, V>,
+        dgdu_at_root: Option<impl Iterator<Item = V::View<'b>>>,
+    ) -> Result<(), DiffsolError>
+    where
+        V: 'b,
+        Eqn: OdeEquationsImplicitAdjoint<
+            T = V::T,
+            V = V,
+            C = V::C,
+            Root: NonLinearOpJacobian<T = V::T, V = V, M = Eqn::M, C = V::C>
+                      + NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>
+                      + NonLinearOpSensAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
+            Out: NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
+        >,
+        AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        let eqn = &problem.eqn;
+        let (t, y) = (forward.t, forward.y);
+        if let Some((mut lambda_corr, q_corr)) = self.terminal_root_correction(
+            eqn,
+            root_idx,
+            forward,
+            problem.integrate_out,
+            dgdu_at_root,
+        )? {
+            *self.sg += &q_corr;
+            let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
+            let mut projection = AdjointMassProjection::<Eqn::M, LS>::new_updated(
+                mass.as_ref(),
+                || Ok::<_, DiffsolError>(adjoint_eqn.rhs().jacobian(self.s, t)),
+                eqn.rhs().nparams(),
+                self.s.context().clone(),
+            )?;
+            projection.project_add(&mut lambda_corr, self.s, self.sg, &eqn.rhs(), y, t)?;
+        }
+        self.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)
+    }
+
+    /// The shared part of [Self::state_mut_adjoint_terminal_root] and
+    /// [Self::state_mut_adjoint_terminal_root_mass]: the corrections `(r_{y,k}ᵀ α, r_{p,k}ᵀ α)`
+    /// (with the sign of [NonLinearOpAdjoint::jac_transpose_mul_inplace]), or `None` if there is
+    /// no correction.
+    fn terminal_root_correction<'b, Eqn>(
+        &self,
+        eqn: &Eqn,
+        root_idx: usize,
+        forward: StateRef<'_, V>,
+        integrate_out: bool,
+        dgdu_at_root: Option<impl Iterator<Item = V::View<'b>>>,
+    ) -> Result<Option<(V, V)>, DiffsolError>
+    where
+        V: 'b,
+        Eqn: OdeEquationsAdjoint<
+            T = V::T,
+            V = V,
+            C = V::C,
+            Root: NonLinearOpJacobian<T = V::T, V = V, M = Eqn::M, C = V::C>
+                      + NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>
+                      + NonLinearOpSensAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
+            Out: NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
+        >,
+    {
         if dgdu_at_root.is_none() && !integrate_out {
-            return Ok(());
+            return Ok(None);
         }
         let Some(root_op) = eqn.root() else {
-            return Ok(());
+            return Ok(None);
         };
 
         let nbatch = eqn.context().nbatch();
@@ -1488,9 +1676,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         let mut q_corr = V::zeros(nparams, aug_ctx);
         root_op.jac_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut lambda_corr);
         root_op.sens_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut q_corr);
-        *self.s += &lambda_corr;
-        *self.sg += &q_corr;
-        Ok(())
+        Ok(Some((lambda_corr, q_corr)))
     }
 
     /// compute size of first step based on alg in Hairer, Norsett, Wanner
