@@ -271,6 +271,24 @@ where
 /// segment. If not, it re-solves the ODE between the appropriate checkpoints to create
 /// a new segment, then interpolates within that segment.
 ///
+/// How a checkpointing segment ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentEnd {
+    /// At the stop time of the solve.
+    Time,
+    /// At root `root_idx`, where a reset was applied. The next segment of the path starts after
+    /// the reset.
+    Reset(usize),
+    /// At root `root_idx`, where the solve stopped (with no reset). The stop time changes with
+    /// the parameters, and the first-order adjoint pass includes this change
+    /// ([crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass]).
+    ///
+    /// A staged solve ([crate::OdeSolverMethod::solve_soln_with_checkpointing]) stops at each
+    /// root and records this end. If the staged solve then continues on the same path, the end
+    /// becomes [SegmentEnd::Reset].
+    Stop(usize),
+}
+
 pub struct Checkpointing<Eqn, State>
 where
     Eqn: OdeEquations,
@@ -279,7 +297,7 @@ where
     checkpoints: Vec<State>,
     segment: RefCell<HermiteInterpolator<Eqn::V>>,
     previous_segment: RefCell<Option<HermiteInterpolator<Eqn::V>>>,
-    terminal_reset_root_idx: Option<usize>,
+    end: SegmentEnd,
 }
 
 pub type CheckpointingPath<Eqn, State> = Vec<Checkpointing<Eqn, State>>;
@@ -294,7 +312,7 @@ where
             checkpoints: self.checkpoints.clone(),
             segment: RefCell::new(self.segment.borrow().clone()),
             previous_segment: RefCell::new(self.previous_segment.borrow().clone()),
-            terminal_reset_root_idx: self.terminal_reset_root_idx,
+            end: self.end,
         }
     }
 }
@@ -348,24 +366,32 @@ where
             checkpoints,
             segment,
             previous_segment,
-            terminal_reset_root_idx: None,
+            end: SegmentEnd::Time,
         }
     }
 
-    pub(crate) fn set_terminal_reset_root_idx(&mut self, root_idx: usize) {
-        self.terminal_reset_root_idx = Some(root_idx);
+    pub(crate) fn set_end(&mut self, end: SegmentEnd) {
+        self.end = end;
     }
 
-    #[cfg(test)]
-    pub(crate) fn clear_terminal_reset_root_idx(&mut self) {
-        self.terminal_reset_root_idx = None;
+    /// The solve continued after the end of this segment: a stop at a root becomes a reset.
+    pub(crate) fn continue_after_end(&mut self) {
+        if let SegmentEnd::Stop(root_idx) = self.end {
+            self.end = SegmentEnd::Reset(root_idx);
+        }
     }
 
-    /// Returns the root index when this checkpointing segment ended at a root.
-    ///
-    /// `None` means the segment ended at a configured stop time.
+    /// How this segment ends.
+    pub fn end(&self) -> SegmentEnd {
+        self.end
+    }
+
+    /// The root index if this segment ends at a root where a reset was applied.
     pub fn terminal_reset_root_idx(&self) -> Option<usize> {
-        self.terminal_reset_root_idx
+        match self.end {
+            SegmentEnd::Reset(root_idx) => Some(root_idx),
+            _ => None,
+        }
     }
 
     pub fn first_checkpoint(&self) -> &State {

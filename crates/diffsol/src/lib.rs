@@ -468,6 +468,7 @@ pub use ode_solver::{
     checkpointing::Checkpointing,
     checkpointing::CheckpointingPath,
     checkpointing::HermiteInterpolator,
+    checkpointing::SegmentEnd,
     config::{
         BdfConfig, ExplicitRkConfig, OdeSolverConfig, OdeSolverConfigMut, OdeSolverConfigRef,
         SdirkConfig,

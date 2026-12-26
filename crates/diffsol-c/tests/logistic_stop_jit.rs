@@ -4,8 +4,8 @@ mod common;
 use common::lane_matrix;
 
 use common::{
-    assert_close, lane_f64, logistic_integral, logistic_state_dr, matrix_tensor, vector_tensor,
-    ASSERT_TOL, LOGISTIC_X0,
+    assert_close, lane_f64, logistic_integral, matrix_tensor, vector_tensor, ASSERT_TOL,
+    LOGISTIC_X0,
 };
 use diffsol_c::{
     JitBackendType, LinearSolverType, MatrixType, OdeSolverType, OdeWrapper, ScalarType,
@@ -44,6 +44,17 @@ fn logistic_stop_time(x0: f64, r: f64, k: f64, y_stop: f64) -> f64 {
     let initial_odds = x0 / (k - x0);
     let stop_odds = y_stop / (k - y_stop);
     (stop_odds / initial_odds).ln() / r
+}
+
+/// The gradient of `J = ∫₀^τ r x dt` with respect to `(r, k, x0)`, with the stop time `τ` at
+/// `x(τ) = y_stop`. As `r x dt = dx / (1 - x / k)`, `J = k ln((k - x0) / (k - y_stop))`, which
+/// does not depend on `r`.
+fn logistic_stop_integral_grad(x0: f64, k: f64, y_stop: f64) -> [f64; 3] {
+    [
+        0.0,
+        ((k - x0) / (k - y_stop)).ln() + k / (k - x0) - k / (k - y_stop),
+        -k / (k - x0),
+    ]
 }
 
 #[test]
@@ -105,14 +116,18 @@ fn bdf_no_reset_stop_terminates_forward_solves_at_first_root() {
     assert_eq!(sens_ys.ncols(), sens_ts.len());
     assert_eq!(sens.len(), params.len());
     let sens_r = lane_matrix(&sens[0], 0);
+    // at the stop x(τ) = 0.6 for all r, so the total derivative of the output r x(τ) is x(τ)
     assert_close(
         sens_r[(0, sens_r.ncols() - 1)],
-        0.6 + params[0] * logistic_state_dr(LOGISTIC_X0, params[0], root_time),
+        0.6,
         5e-4,
         "sensitivity stop value",
     );
-    for sens_component in sens {
-        let sens_component = lane_matrix(&sens_component, 0);
+    let sens: Vec<_> = sens
+        .iter()
+        .map(|sens_component| lane_matrix(sens_component, 0))
+        .collect();
+    for sens_component in &sens {
         assert_eq!(sens_component.ncols(), sens_ts.len());
     }
 
@@ -128,6 +143,15 @@ fn bdf_no_reset_stop_terminates_forward_solves_at_first_root() {
         "continuous adjoint stop integral",
     );
     assert_eq!(gradient.shape(), &[params.len(), 1]);
+    let expected = logistic_stop_integral_grad(LOGISTIC_X0, params[1], 0.6);
+    for (j, expected) in expected.iter().enumerate() {
+        assert_close(
+            gradient[(j, 0)],
+            *expected,
+            5e-4,
+            &format!("continuous adjoint stop gradient {j}"),
+        );
+    }
 
     let (adjoint_solution, checkpoint) = ode
         .solve_adjoint_fwd(vector_tensor(&params).view(), vector_tensor(&t_eval).view())
@@ -149,4 +173,28 @@ fn bdf_no_reset_stop_terminates_forward_solves_at_first_root() {
         )
         .unwrap();
     assert_eq!(lane_matrix(&gradient, 0).shape(), &[params.len(), 1]);
+
+    // a loss with data at every time, the stop time too: the adjoint gradient is the sum of the
+    // forward sensitivities with the same weights
+    let weights = [0.3, -0.5, 1.0];
+    assert_eq!(weights.len(), adjoint_ts.len());
+    let gradient = ode
+        .solve_adjoint_bkwd(
+            &adjoint_solution,
+            &checkpoint,
+            matrix_tensor(1, weights.len(), &weights).view(),
+        )
+        .unwrap();
+    let gradient = lane_matrix(&gradient, 0);
+    for (j, sens_component) in sens.iter().enumerate() {
+        let expected: f64 = (0..weights.len())
+            .map(|c| weights[c] * sens_component[(0, c)])
+            .sum();
+        assert_close(
+            gradient[(j, 0)],
+            expected,
+            5e-4,
+            &format!("split adjoint stop gradient {j}"),
+        );
+    }
 }

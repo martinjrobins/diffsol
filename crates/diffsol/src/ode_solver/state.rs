@@ -4,13 +4,14 @@ use num_traits::{One, Pow, Signed, Zero};
 
 use crate::error::NonLinearSolverError;
 use crate::ode_equations::sens_equations::ParamTerm;
+use crate::ode_solver::adjoint::scatter_channels;
 use crate::Scalar;
 use crate::{
     error::DiffsolError,
     nonlinear_solver::{convergence::Convergence, NonLinearSolver},
     ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquations2,
     AugmentedOdeEquationsImplicit, ConstantOp, Context, InitOp, LinearOp, LinearSolver, Matrix,
-    NewtonNonlinearSolver, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian,
+    NewtonNonlinearSolver, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
     NonLinearOpSensAdjoint, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
     OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, SensEquations,
     Vector, VectorIndex, VectorView,
@@ -194,6 +195,37 @@ where
         }
     }
     Ok(d)
+}
+
+/// The derivative of the time of root `root_idx` with respect to the parameters, one value per
+/// sensitivity lane: `τ_p = -[r_y s + r_p e]_k / d`, with `s` the sensitivities (one lane per
+/// batch and direction), `e` the directions (`seed`, or the unit vectors if there is no seed) and
+/// `d` from [root_flow_denominator].
+pub(crate) fn root_time_sens<M, R>(
+    root_op: &R,
+    root_idx: usize,
+    t: M::T,
+    y: &M::V,
+    s: &M::V,
+    seed: Option<&M::V>,
+    d: &M::V,
+) -> M::V
+where
+    M: Matrix,
+    R: NonLinearOpJacobian<M = M, V = M::V, T = M::T, C = M::C>
+        + NonLinearOpSens<M = M, V = M::V, T = M::T, C = M::C>,
+{
+    let aug_ctx = s.context().clone();
+    let mut root_s = M::V::zeros(root_op.nout(), aug_ctx.clone());
+    root_op.jac_mul_inplace(y, t, s, &mut root_s);
+    let mut root_p = ParamTerm::<M>::new(root_op, seed);
+    root_p.update(root_op, y, t);
+    root_p.add_to(&mut root_s);
+    let mut tau_p = M::V::zeros(1, aug_ctx);
+    tau_p.for_each_batch([&root_s, d], |tau, [rs, d], _| {
+        tau[0] = -rs[root_idx] / d[0];
+    });
+    tau_p
 }
 
 /// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
@@ -1160,7 +1192,6 @@ impl<V: Vector> StateRefMut<'_, V> {
         })?;
 
         let nstates = rhs.nstates();
-        let nroots = root_op.nout();
         let ctx = rhs.context().clone();
         if self.s.context().nbatch() != ctx.nbatch() * problem.nsens_directions() {
             return Err(ode_solver_error!(StateProblemMismatch));
@@ -1184,26 +1215,15 @@ impl<V: Vector> StateRefMut<'_, V> {
         let correction_dir = reset_correction(&reset_op, t, &y_before, &f_minus, &*self.dy);
 
         // apply reset to all sensitivity channels (shared reset/root Jacobians and `correction_dir`).
-        let aug_ctx = s_before.context().clone();
-        let mut root_s = V::zeros(nroots, aug_ctx.clone());
-        let mut tau_p = V::zeros(1, aug_ctx.clone());
-        let mut s_plus = V::zeros(nstates, aug_ctx);
+        let mut s_plus = V::zeros(nstates, s_before.context().clone());
         let seed = problem.sens_seed.as_ref();
         let mut reset_p = ParamTerm::<Eqn::M>::new(&reset_op, seed);
-        let mut root_p = ParamTerm::<Eqn::M>::new(&root_op, seed);
 
         reset_op.jac_mul_inplace(&y_before, t, &s_before, &mut s_plus);
         reset_p.update(&reset_op, &y_before, t);
         reset_p.add_to(&mut s_plus);
 
-        root_op.jac_mul_inplace(&y_before, t, &s_before, &mut root_s);
-        root_p.update(&root_op, &y_before, t);
-        root_p.add_to(&mut root_s);
-
-        // tau = -(r_x s + r_p) / d, one scalar per sensitivity lane
-        tau_p.for_each_batch([&root_s, &d], |tau, [rs, d], _| {
-            tau[0] = -rs[root_idx] / d[0];
-        });
+        let tau_p = root_time_sens(&root_op, root_idx, t, &y_before, &s_before, seed, &d);
         s_plus.batched_axpy(&tau_p, &correction_dir, V::T::one());
         self.s.copy_from(&s_plus);
 
@@ -1327,21 +1347,45 @@ impl<V: Vector> StateRefMut<'_, V> {
         Ok(())
     }
 
+    /// Add the stop-time correction to the adjoint state at the end of a forward solve that
+    /// stopped at root `root_idx` of the root function `r(y, t, p)` (with no reset).
     ///
-    /// Given a forward terminal state satisfying the active root condition
-    /// `r_k(y_f, t_f, p) = 0`, this method adds the terminal contribution
-    /// `lambda_f += r_{x,k}^T * (u_k / d)` and `q_f += r_{p,k}^T * (u_k / d)` to each adjoint
-    /// channel, where `u_k` is the corresponding model output component and
-    /// `d = [r_x f_f]_k + [r_t]_k`.
+    /// The stop time `τ(p)` changes with the parameters, so the loss terms at `τ` give the extra
+    /// gradient `C τ_p`, with `τ_p = -(r_y s(τ) + r_p) / d` and `d = [r_y f]_k + [r_t]_k`
+    /// (`f` the time derivative of the forward state, `k = root_idx`). For each adjoint channel,
+    /// with `α = C / d` at entry `k` of the root basis vector, this method adds
+    /// `lambda += r_{y,k}^T α` and `q += r_{p,k}^T α` (with the sign of
+    /// [NonLinearOpAdjoint::jac_transpose_mul_inplace], which gives `-J^T v`).
     ///
-    pub fn state_mut_adjoint_terminal_root<Eqn, State>(
+    /// The loss term `C` of each channel is:
+    /// - with `dgdu_at_root`, the data term `C = dgdu · u̇`, with `u̇ = u_y f + u_t`
+    ///   (`u̇ = f` with no output function). `dgdu_at_root` holds one vector for each adjoint
+    ///   channel: the gradient of the loss at `τ` with respect to the output.
+    /// - with no `dgdu_at_root` and `integrate_out`, the integral term `C = u(τ)` (one output
+    ///   component per channel).
+    /// - otherwise there is no correction.
+    ///
+    /// This function does not change `ds` and `dsg`: call [Self::set_consistent_augmented]
+    /// after it. [crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass] does both, if the
+    /// last segment of its path ends at a stop ([crate::SegmentEnd::Stop]).
+    ///
+    /// # Errors
+    /// Returns an error if the equations have a mass matrix, if `root_idx` is out of bounds or
+    /// if `d` is zero.
+    ///
+    /// # Panics
+    /// Panics if the number of adjoint channels does not agree with `dgdu_at_root` (or with the
+    /// number of outputs for the integral term).
+    pub fn state_mut_adjoint_terminal_root<'b, Eqn>(
         &mut self,
         eqn: &Eqn,
         root_idx: usize,
-        forward: &State,
+        forward: StateRef<'_, V>,
         integrate_out: bool,
+        dgdu_at_root: Option<impl Iterator<Item = V::View<'b>>>,
     ) -> Result<(), DiffsolError>
     where
+        V: 'b,
         Eqn: OdeEquationsAdjoint<
             T = V::T,
             V = V,
@@ -1349,40 +1393,31 @@ impl<V: Vector> StateRefMut<'_, V> {
             Root: NonLinearOpJacobian<T = V::T, V = V, M = Eqn::M, C = V::C>
                       + NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>
                       + NonLinearOpSensAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
-            Out: NonLinearOp<T = V::T, V = V, M = Eqn::M, C = V::C>,
+            Out: NonLinearOpAdjoint<T = V::T, V = V, M = Eqn::M, C = V::C>,
         >,
-        State: OdeSolverState<V>,
     {
         if eqn.mass().is_some() {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
-
-        if !integrate_out {
+        if dgdu_at_root.is_none() && !integrate_out {
             return Ok(());
         }
-
         let Some(root_op) = eqn.root() else {
             return Ok(());
         };
-        let forward = forward.as_ref();
 
-        // with no output function the integrated output is the identity on the state
-        let nout = eqn
-            .out()
-            .map_or(eqn.rhs().nstates(), |out_op| out_op.nout());
         let nbatch = eqn.context().nbatch();
-        if self.s.context().nbatch() != nbatch * nout
-            || self.sg.context().nbatch() != nbatch * nout
-            || self.dsg.context().nbatch() != nbatch * nout
-        {
-            return Ok(());
-        }
+        let aug_ctx = self.s.context().clone();
+        let nlanes = aug_ctx.nbatch();
+        assert!(
+            nlanes.is_multiple_of(nbatch)
+                && self.sg.context().nbatch() == nlanes
+                && self.dsg.context().nbatch() == nlanes,
+            "adjoint state lanes do not agree with the problem batch count"
+        );
+        let nchannels = nlanes / nbatch;
 
         let nroots = root_op.nout();
-        let out = match eqn.out() {
-            Some(out_op) => out_op.call(forward.y, forward.t),
-            None => forward.y.clone(),
-        };
         let d = root_flow_denominator(
             &root_op,
             root_idx,
@@ -1391,18 +1426,66 @@ impl<V: Vector> StateRefMut<'_, V> {
             forward.dy,
             "terminal root adjoint correction",
         )?;
+        let mut root_basis = V::zeros(nroots, aug_ctx.clone());
+        match dgdu_at_root {
+            Some(dgdu_at_root) => {
+                let dgdu_at_root: Vec<_> = dgdu_at_root.collect();
+                assert_eq!(
+                    dgdu_at_root.len(),
+                    nchannels,
+                    "one dgdu vector is necessary for each adjoint channel"
+                );
+                let f = forward.dy;
+                // with no output function the output is the state
+                let mut dgdu = V::zeros(eqn.nout(), aug_ctx.clone());
+                scatter_channels(dgdu_at_root.into_iter(), nchannels, &mut dgdu);
+                match eqn.out() {
+                    Some(out_op) => {
+                        // -u_y^T dgdu
+                        let mut neg_uy_dgdu = V::zeros(eqn.rhs().nstates(), aug_ctx.clone());
+                        out_op.jac_transpose_mul_inplace(
+                            forward.y,
+                            forward.t,
+                            &dgdu,
+                            &mut neg_uy_dgdu,
+                        );
+                        let u_t = out_op.time_partial(forward.y, forward.t);
+                        root_basis.for_each_batch(
+                            [&dgdu, &neg_uy_dgdu, f, &u_t, &d],
+                            |basis, [dgdu, neg_uy_dgdu, f, u_t, d], _| {
+                                basis[root_idx] = (dot(dgdu, u_t) - dot(neg_uy_dgdu, f)) / d[0];
+                            },
+                        );
+                    }
+                    None => {
+                        root_basis.for_each_batch([&dgdu, f, &d], |basis, [dgdu, f, d], _| {
+                            basis[root_idx] = dot(dgdu, f) / d[0];
+                        });
+                    }
+                }
+            }
+            None => {
+                // with no output function the integrated output is the identity on the state
+                let out = match eqn.out() {
+                    Some(out_op) => out_op.call(forward.y, forward.t),
+                    None => forward.y.clone(),
+                };
+                let nout = out.len();
+                assert_eq!(
+                    nchannels, nout,
+                    "the integral term needs one adjoint channel for each output"
+                );
+                // one output component per lane
+                root_basis.for_each_batch([&out, &d], |basis, [out, d], lane| {
+                    basis[root_idx] = out[lane % nout] / d[0];
+                });
+            }
+        }
 
         let nstates = eqn.rhs().nstates();
         let nparams = eqn.rhs().nparams();
-        let aug_ctx = self.s.context().clone();
-        let mut root_basis = V::zeros(nroots, aug_ctx.clone());
         let mut lambda_corr = V::zeros(nstates, aug_ctx.clone());
         let mut q_corr = V::zeros(nparams, aug_ctx);
-        // one output component per lane, so the whole terminal contribution is two batched
-        // transpose products with the root basis vector
-        root_basis.for_each_batch([&out, &d], |basis, [out, d], lane| {
-            basis[root_idx] = out[lane % nout] / d[0];
-        });
         root_op.jac_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut lambda_corr);
         root_op.sens_transpose_mul_inplace(forward.y, forward.t, &root_basis, &mut q_corr);
         *self.s += &lambda_corr;
