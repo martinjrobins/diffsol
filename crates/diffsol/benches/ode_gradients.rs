@@ -15,7 +15,7 @@ use diffsol::{
     error::DiffsolError,
     ode_equations::test_models::{
         exponential_decay::exponential_decay_problem_adjoint,
-        hessian_models::{model_problem, LogisticDaeReset, LogisticReset},
+        hessian_models::{model_problem, HessModel, LogisticDaeReset, LogisticReset},
         robertson::robertson_adjoint,
         robertson_ode::robertson_ode,
     },
@@ -112,7 +112,7 @@ macro_rules! bench_gradients {
     ($g:expr, $name:expr, $problem:expr, times = $t_evals:expr, new = { $($new:tt)* },
      adjoint = { $($adjoint:tt)* }) => {{
         let problem = $problem;
-        let t_evals: Vec<f64> = $t_evals;
+        let t_evals: Vec<f64> = $t_evals.to_vec();
         bench_gradients!(@run $g, $name, problem, t_evals, { $($new)* }, { $($adjoint)* });
     }};
     ($g:expr, $name:expr, $problem:expr, new = { $($new:tt)* },
@@ -167,6 +167,27 @@ fn robertson_ode_sizes(g: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
+/// The gradient benchmarks of the logistic model `D` with resets, for BDF and ESDIRK34.
+fn logistic_reset<D: HessModel>(g: &mut BenchmarkGroup<'_, WallTime>, name: &str) {
+    let problem = || model_problem::<D, M>(&RESET_P, RESET_TOL, RESET_TOL);
+    bench_gradients!(
+        g,
+        format!("{name}_bdf"),
+        problem(),
+        times = &RESET_T_EVAL,
+        new = { bdf::<LS> },
+        adjoint = { bdf_solver_adjoint::<LS, _> }
+    );
+    bench_gradients!(
+        g,
+        format!("{name}_esdirk34"),
+        problem(),
+        times = &RESET_T_EVAL,
+        new = { esdirk34::<LS> },
+        adjoint = { esdirk34_solver_adjoint::<LS, _> }
+    );
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     *c = std::mem::take(c)
         .measurement_time(Duration::from_secs(3))
@@ -212,40 +233,8 @@ fn criterion_benchmark(c: &mut Criterion) {
     // -------------------------------------------------------------------------
     {
         let mut g = c.benchmark_group("logistic_reset_grad");
-        let dae = || model_problem::<LogisticDaeReset, M>(&RESET_P, RESET_TOL, RESET_TOL);
-        let ode = || model_problem::<LogisticReset, M>(&RESET_P, RESET_TOL, RESET_TOL);
-        bench_gradients!(
-            &mut g,
-            "dae_bdf".to_string(),
-            dae(),
-            times = RESET_T_EVAL.to_vec(),
-            new = { bdf::<LS> },
-            adjoint = { bdf_solver_adjoint::<LS, _> }
-        );
-        bench_gradients!(
-            &mut g,
-            "dae_esdirk34".to_string(),
-            dae(),
-            times = RESET_T_EVAL.to_vec(),
-            new = { esdirk34::<LS> },
-            adjoint = { esdirk34_solver_adjoint::<LS, _> }
-        );
-        bench_gradients!(
-            &mut g,
-            "ode_bdf".to_string(),
-            ode(),
-            times = RESET_T_EVAL.to_vec(),
-            new = { bdf::<LS> },
-            adjoint = { bdf_solver_adjoint::<LS, _> }
-        );
-        bench_gradients!(
-            &mut g,
-            "ode_esdirk34".to_string(),
-            ode(),
-            times = RESET_T_EVAL.to_vec(),
-            new = { esdirk34::<LS> },
-            adjoint = { esdirk34_solver_adjoint::<LS, _> }
-        );
+        logistic_reset::<LogisticDaeReset>(&mut g, "dae");
+        logistic_reset::<LogisticReset>(&mut g, "ode");
         g.finish();
     }
 

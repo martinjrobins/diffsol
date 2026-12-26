@@ -485,6 +485,29 @@ pub(crate) fn flow_time_derivative<Eqn>(
     }
 }
 
+/// The [AdjointMassProjection] at the adjoint state `s` and time `t`, factorised with the
+/// adjoint mass matrix `mass` (from `adjoint_eqn`) and the Jacobian of the adjoint rhs.
+/// `nparams` is the number of parameters of the forward equations.
+fn adjoint_projection<LS, Eqn, AugEqn>(
+    mass: Option<&Eqn::M>,
+    adjoint_eqn: &AugEqn,
+    s: &Eqn::V,
+    t: Eqn::T,
+    nparams: usize,
+) -> Result<AdjointMassProjection<Eqn::M, LS>, DiffsolError>
+where
+    Eqn: OdeEquationsImplicit,
+    AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    LS: LinearSolver<Eqn::M>,
+{
+    AdjointMassProjection::new_updated(
+        mass,
+        || Ok(adjoint_eqn.rhs().jacobian(s, t)),
+        nparams,
+        s.context().clone(),
+    )
+}
+
 impl<V: Vector> StateRefMut<'_, V> {
     /// Make the state `y` and its time derivative `dy` consistent with the equations of the
     /// problem at the current time `t`:
@@ -1271,14 +1294,14 @@ impl<V: Vector> StateRefMut<'_, V> {
         if eqn.mass().is_some() {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
-        let lambda = self.s.clone();
-        let w = self.reset_adjoint_jump(
+        let w = Self::reset_adjoint_jump(
             eqn,
             root_idx,
             fwd_state_minus,
             fwd_state_plus,
             integrate_out,
-            &lambda,
+            self.s,
+            self.sg,
         )?;
         self.s.copy_from(&w);
         Ok(())
@@ -1321,30 +1344,28 @@ impl<V: Vector> StateRefMut<'_, V> {
     {
         let eqn = &problem.eqn;
         let (t, y_minus) = (fwd_state_minus.t, fwd_state_minus.y);
-        let aug_ctx = self.s.context().clone();
+        let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
+        let mut projection = adjoint_projection::<LS, _, _>(
+            mass.as_ref(),
+            adjoint_eqn,
+            self.s,
+            t,
+            eqn.rhs().nparams(),
+        )?;
         // μ⁺ = Mᵀ λ⁺, with the adjoint mass matrix Mᵀ
-        let mu = match adjoint_eqn.mass() {
-            Some(adj_mass) => {
-                let mut mu = V::zeros(self.s.len(), aug_ctx.clone());
-                adj_mass.gemv_inplace(self.s, t, V::T::zero(), &mut mu);
-                mu
-            }
-            None => self.s.clone(),
-        };
-        let mut w = self.reset_adjoint_jump(
+        let mu = mass.as_ref().map(|mass| {
+            let mut mu = V::zeros(self.s.len(), self.s.context().clone());
+            mass.gemv(V::T::one(), self.s, V::T::zero(), &mut mu);
+            mu
+        });
+        let mut w = Self::reset_adjoint_jump(
             eqn,
             root_idx,
             fwd_state_minus,
             fwd_state_plus,
             problem.integrate_out,
-            &mu,
-        )?;
-        let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
-        let mut projection = AdjointMassProjection::<Eqn::M, LS>::new_updated(
-            mass.as_ref(),
-            || Ok::<_, DiffsolError>(adjoint_eqn.rhs().jacobian(self.s, t)),
-            eqn.rhs().nparams(),
-            aug_ctx,
+            mu.as_ref().unwrap_or(self.s),
+            self.sg,
         )?;
         self.s.fill(V::T::zero());
         projection.project_add(&mut w, self.s, self.sg, &eqn.rhs(), y_minus, t)?;
@@ -1354,15 +1375,15 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// The shared part of [Self::apply_reset_with_adjoint] and
     /// [Self::apply_reset_with_adjoint_mass]: with `mu` the post-event adjoint (`λ⁺`, or `Mᵀλ⁺`
     /// with a mass matrix), add `G_pᵀ μ⁺ - r_{p,k}ᵀ α` to `sg` and return
-    /// `w = G_xᵀ μ⁺ - r_{x,k}ᵀ α`. `self.s` does not change.
+    /// `w = G_xᵀ μ⁺ - r_{x,k}ᵀ α`.
     fn reset_adjoint_jump<Eqn>(
-        &mut self,
         eqn: &Eqn,
         root_idx: usize,
         fwd_state_minus: StateRef<'_, V>,
         fwd_state_plus: StateRef<'_, V>,
         integrate_out: bool,
         mu: &V,
+        sg: &mut V,
     ) -> Result<V, DiffsolError>
     where
         Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
@@ -1379,7 +1400,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         let y_plus = fwd_state_plus.y;
         let f_minus = fwd_state_minus.dy;
         let f_plus = fwd_state_plus.dy;
-        let aug_ctx = self.s.context().clone();
+        let aug_ctx = mu.context().clone();
         let nstates = y_minus.len();
         let nparams = eqn.rhs().nparams();
 
@@ -1415,8 +1436,8 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         // w = G_xᵀ μ⁺ - r_xᵀ α
         root_adj.axpy(-V::T::one(), &reset_adj, V::T::one());
-        *self.sg -= &reset_sens_adj;
-        *self.sg += &root_sens_adj;
+        *sg -= &reset_sens_adj;
+        *sg += &root_sens_adj;
         Ok(root_adj)
     }
 
@@ -1530,11 +1551,12 @@ impl<V: Vector> StateRefMut<'_, V> {
         )? {
             *self.sg += &q_corr;
             let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
-            let mut projection = AdjointMassProjection::<Eqn::M, LS>::new_updated(
+            let mut projection = adjoint_projection::<LS, _, _>(
                 mass.as_ref(),
-                || Ok::<_, DiffsolError>(adjoint_eqn.rhs().jacobian(self.s, t)),
+                adjoint_eqn,
+                self.s,
+                t,
                 eqn.rhs().nparams(),
-                self.s.context().clone(),
             )?;
             projection.project_add(&mut lambda_corr, self.s, self.sg, &eqn.rhs(), y, t)?;
         }

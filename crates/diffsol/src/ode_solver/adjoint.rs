@@ -160,7 +160,6 @@ where
     {
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
         let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
-        let has_mass = self.problem().eqn.mass().is_some();
 
         let mut integrate_delta_g = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = self.augmented_eqn().unwrap().aug_context().clone();
@@ -274,19 +273,12 @@ where
                             "Missing reset root metadata between checkpointing segments"
                         )
                     })?;
-                if has_mass {
-                    self.apply_reset_with_adjoint_mass::<<Eqn::M as DefaultSolver>::LS>(
-                        root_idx,
-                        fwd_state_minus.as_ref(),
-                        fwd_state_plus.as_ref(),
-                    )?;
-                } else {
-                    self.apply_reset_with_adjoint(
-                        root_idx,
-                        fwd_state_minus.as_ref(),
-                        fwd_state_plus.as_ref(),
-                    )?;
-                }
+                // with no mass matrix this is the same as [Self::apply_reset_with_adjoint]
+                self.apply_reset_with_adjoint_mass::<<Eqn::M as DefaultSolver>::LS>(
+                    root_idx,
+                    fwd_state_minus.as_ref(),
+                    fwd_state_plus.as_ref(),
+                )?;
             }
         }
 
@@ -302,10 +294,9 @@ where
 }
 
 /// If the last segment of the adjoint solver's path ends where the forward solve stopped at a
-/// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state (see
-/// [crate::StateRefMut::state_mut_adjoint_terminal_root], or
-/// [crate::StateRefMut::state_mut_adjoint_terminal_root_mass] with a mass matrix), then make `ds`
-/// and `dsg` consistent.
+/// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state, then
+/// make `ds` and `dsg` consistent (see [crate::StateRefMut::state_mut_adjoint_terminal_root_mass],
+/// which also supports a problem with no mass matrix).
 /// With an empty `dgdu_eval` the loss is the integral of the output. Otherwise the loss changes
 /// with the stop time only if there is a stop column (see [stop_column]).
 fn apply_stop_time_correction<'a, Eqn, Solver, S>(
@@ -337,27 +328,13 @@ where
     let (mut state, adj_eqn) = solver
         .state_and_augmented_eqn_mut()
         .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
-    if problem.eqn.mass().is_some() {
-        // this also makes ds and dsg consistent
-        return state.state_mut_adjoint_terminal_root_mass::<<Eqn::M as DefaultSolver>::LS, _, _>(
-            problem,
-            adj_eqn,
-            root_idx,
-            fwd_state,
-            dgdu_at_root,
-        );
-    }
-    state.state_mut_adjoint_terminal_root(
-        adj_eqn.eqn(),
+    state.state_mut_adjoint_terminal_root_mass::<<Eqn::M as DefaultSolver>::LS, _, _>(
+        problem,
+        adj_eqn,
         root_idx,
         fwd_state,
-        problem.integrate_out,
         dgdu_at_root,
-    )?;
-    // the correction changes s; with no mass matrix the consistent ds is the adjoint rhs at the
-    // new s
-    state.set_consistent_augmented_without_mass(adj_eqn);
-    Ok(())
+    )
 }
 
 /// The stop column of `t_eval` for a forward solve that stopped at `t_stop`: the first time at or
@@ -558,11 +535,16 @@ struct PartitionInfo<I> {
 }
 
 /// The blocks of the adjoint Jacobian `A` for a DAE with algebraic states: `A_aa` (factorised)
-/// and `A_da`, with the partition of the states.
+/// and `A_da`, with the partition of the states and the scratch buffers of the projection (one
+/// lane per adjoint channel).
 struct AlgebraicBlocks<M: Matrix, LS: LinearSolver<M>> {
     jac_aa: BlockInfoSol<M, LS>,
     jac_ad: BlockInfo<M>,
     partition: PartitionInfo<<M::V as Vector>::Index>,
+    tmp_algebraic: M::V,
+    tmp_differential: M::V,
+    tmp_differential2: M::V,
+    tmp_nparams: M::V,
 }
 
 /// The change of the adjoint state `λ` (and of the parameter gradient `sg`) for a change `v` of
@@ -589,10 +571,6 @@ struct AlgebraicBlocks<M: Matrix, LS: LinearSolver<M>> {
 pub(crate) struct AdjointMassProjection<M: Matrix, LS: LinearSolver<M>> {
     mass_dd: Option<BlockInfoSol<M, LS>>,
     algebraic: Option<AlgebraicBlocks<M, LS>>,
-    tmp_algebraic: M::V,
-    tmp_differential: M::V,
-    tmp_differential2: M::V,
-    tmp_nparams: M::V,
 }
 
 impl<M, LS> AdjointMassProjection<M, LS>
@@ -615,59 +593,50 @@ where
     where
         J: Deref<Target = M>,
     {
-        let (mass_dd, algebraic) = match mass {
-            Some(mass) => {
-                let (algebraic_indices, differential_indices) =
-                    mass.partition_indices_by_zero_diagonal();
-                let [(dd, dd_idx), _, _, _] = mass.split(&algebraic_indices);
-                let mut mass_dd = BlockInfoSol {
-                    block: dd,
-                    src_indices: dd_idx,
-                    solver: LS::default(),
-                };
-                mass_dd.solver.set_sparsity(&MatrixLinearOp(&mass_dd.block));
-                let algebraic = if algebraic_indices.len() > 0 {
-                    let jacobian = jacobian()?;
-                    let [_, (ad, ad_idx), _, (aa, aa_idx)] = jacobian.split(&algebraic_indices);
-                    let mut jac_aa = BlockInfoSol {
-                        block: aa,
-                        src_indices: aa_idx,
-                        solver: LS::default(),
-                    };
-                    jac_aa.solver.set_sparsity(&MatrixLinearOp(&jac_aa.block));
-                    Some(AlgebraicBlocks {
-                        jac_aa,
-                        jac_ad: BlockInfo {
-                            block: ad,
-                            src_indices: ad_idx,
-                        },
-                        partition: PartitionInfo {
-                            algebraic_indices,
-                            differential_indices,
-                        },
-                    })
-                } else {
-                    None
-                };
-                (Some(mass_dd), algebraic)
-            }
-            None => (None, None),
+        let Some(mass) = mass else {
+            return Ok(Self {
+                mass_dd: None,
+                algebraic: None,
+            });
         };
-        let (nalgebraic, ndifferential) = match (&mass_dd, &algebraic) {
-            (_, Some(alg)) => (
-                alg.partition.algebraic_indices.len(),
-                alg.partition.differential_indices.len(),
-            ),
-            (Some(mass_dd), None) => (0, mass_dd.block.nrows()),
-            (None, None) => (0, 0),
+        let (algebraic_indices, differential_indices) = mass.partition_indices_by_zero_diagonal();
+        let [(dd, dd_idx), _, _, _] = mass.split(&algebraic_indices);
+        let mut mass_dd = BlockInfoSol {
+            block: dd,
+            src_indices: dd_idx,
+            solver: LS::default(),
+        };
+        mass_dd.solver.set_sparsity(&MatrixLinearOp(&mass_dd.block));
+        let algebraic = if algebraic_indices.len() > 0 {
+            let jacobian = jacobian()?;
+            let [_, (ad, ad_idx), _, (aa, aa_idx)] = jacobian.split(&algebraic_indices);
+            let mut jac_aa = BlockInfoSol {
+                block: aa,
+                src_indices: aa_idx,
+                solver: LS::default(),
+            };
+            jac_aa.solver.set_sparsity(&MatrixLinearOp(&jac_aa.block));
+            Some(AlgebraicBlocks {
+                jac_aa,
+                jac_ad: BlockInfo {
+                    block: ad,
+                    src_indices: ad_idx,
+                },
+                tmp_algebraic: M::V::zeros(algebraic_indices.len(), aug_ctx.clone()),
+                tmp_differential: M::V::zeros(differential_indices.len(), aug_ctx.clone()),
+                tmp_differential2: M::V::zeros(differential_indices.len(), aug_ctx.clone()),
+                tmp_nparams: M::V::zeros(nparams, aug_ctx),
+                partition: PartitionInfo {
+                    algebraic_indices,
+                    differential_indices,
+                },
+            })
+        } else {
+            None
         };
         Ok(Self {
-            mass_dd,
+            mass_dd: Some(mass_dd),
             algebraic,
-            tmp_algebraic: M::V::zeros(nalgebraic, aug_ctx.clone()),
-            tmp_differential: M::V::zeros(ndifferential, aug_ctx.clone()),
-            tmp_differential2: M::V::zeros(ndifferential, aug_ctx.clone()),
-            tmp_nparams: M::V::zeros(nparams, aug_ctx),
         })
     }
 
@@ -679,6 +648,7 @@ where
         nparams: usize,
         aug_ctx: M::C,
     ) -> Result<Self, DiffsolError> {
+        // the Jacobian that sets up the blocks is also the one to factorise
         let mut jac = None;
         let mut projection = Self::new(
             mass,
@@ -687,30 +657,40 @@ where
             aug_ctx,
         )?;
         if let Some(mass) = mass {
-            projection.update(mass, || -> Result<&M, DiffsolError> {
-                Ok(jac
-                    .as_ref()
-                    .expect("the Jacobian is set up with the blocks"))
-            })?;
+            projection.factorise(mass, jac.as_ref())?;
         }
         Ok(projection)
     }
 
-    /// Factorise the blocks of the adjoint mass matrix `mass` and, if there are algebraic
-    /// states, of the adjoint Jacobian that `jacobian` gives (it is not called otherwise).
-    /// Does nothing if there is no mass matrix.
-    pub(crate) fn update<J>(
+    /// Factorise the blocks of the adjoint mass matrix that `mass` gives and, if there are
+    /// algebraic states, of the adjoint Jacobian that `jacobian` gives. Does nothing (and calls
+    /// neither) if there is no mass matrix.
+    pub(crate) fn update<MRef, J>(
         &mut self,
-        mass: &M,
+        mass: impl FnOnce() -> MRef,
         jacobian: impl FnOnce() -> Result<J, DiffsolError>,
     ) -> Result<(), DiffsolError>
     where
+        MRef: Deref<Target = M>,
         J: Deref<Target = M>,
     {
-        if let Some(alg) = self.algebraic.as_mut() {
-            let jacobian = jacobian()?;
-            alg.jac_ad.block.gather(&jacobian, &alg.jac_ad.src_indices);
-            alg.jac_aa.block.gather(&jacobian, &alg.jac_aa.src_indices);
+        if self.mass_dd.is_none() {
+            return Ok(());
+        }
+        let jacobian = match self.algebraic {
+            Some(_) => Some(jacobian()?),
+            None => None,
+        };
+        self.factorise(&mass(), jacobian.as_deref())
+    }
+
+    /// Gather and factorise the blocks of `mass` and, with algebraic states, of `jacobian`
+    /// (`Some` exactly if there are algebraic states).
+    fn factorise(&mut self, mass: &M, jacobian: Option<&M>) -> Result<(), DiffsolError> {
+        debug_assert_eq!(self.algebraic.is_some(), jacobian.is_some());
+        if let (Some(alg), Some(jacobian)) = (self.algebraic.as_mut(), jacobian) {
+            alg.jac_ad.block.gather(jacobian, &alg.jac_ad.src_indices);
+            alg.jac_aa.block.gather(jacobian, &alg.jac_aa.src_indices);
             LaLinearSolver::set_linearisation(
                 &mut alg.jac_aa.solver,
                 &MatrixLinearOp(&alg.jac_aa.block),
@@ -751,33 +731,33 @@ where
     where
         RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
     {
-        match (self.mass_dd.as_ref(), self.algebraic.as_ref()) {
+        match (self.mass_dd.as_ref(), self.algebraic.as_mut()) {
             (Some(mass_dd), Some(alg)) => {
                 let p = &alg.partition;
-                self.tmp_differential.gather(v, &p.differential_indices);
-                self.tmp_algebraic.gather(v, &p.algebraic_indices);
+                alg.tmp_differential.gather(v, &p.differential_indices);
+                alg.tmp_algebraic.gather(v, &p.algebraic_indices);
 
                 // v_d - A_da A_aa⁻¹ v_a
-                alg.jac_aa.solver.solve_in_place(&mut self.tmp_algebraic)?;
+                alg.jac_aa.solver.solve_in_place(&mut alg.tmp_algebraic)?;
                 alg.jac_ad.block.gemv(
                     -M::T::one(),
-                    &self.tmp_algebraic,
+                    &alg.tmp_algebraic,
                     M::T::one(),
-                    &mut self.tmp_differential,
+                    &mut alg.tmp_differential,
                 );
 
                 // λ_d += M_dd⁻ᵀ (v_d - A_da A_aa⁻¹ v_a)
-                mass_dd.solver.solve_in_place(&mut self.tmp_differential)?;
-                self.tmp_differential2.gather(s, &p.differential_indices);
-                self.tmp_differential2.add_assign(&self.tmp_differential);
-                self.tmp_differential2.scatter(&p.differential_indices, s);
+                mass_dd.solver.solve_in_place(&mut alg.tmp_differential)?;
+                alg.tmp_differential2.gather(s, &p.differential_indices);
+                alg.tmp_differential2.add_assign(&alg.tmp_differential);
+                alg.tmp_differential2.scatter(&p.differential_indices, s);
 
                 // the parameter term of the algebraic constraint:
                 // sg += F_{p,a}ᵀ A_aa⁻¹ v_a = sg - (-F_pᵀ (A_aa⁻¹ v_a in the algebraic states))
                 v.fill(M::T::zero());
-                self.tmp_algebraic.scatter(&p.algebraic_indices, v);
-                fwd_rhs.sens_transpose_mul_inplace(y, t, v, &mut self.tmp_nparams);
-                sg.sub_assign(&self.tmp_nparams);
+                alg.tmp_algebraic.scatter(&p.algebraic_indices, v);
+                fwd_rhs.sens_transpose_mul_inplace(y, t, v, &mut alg.tmp_nparams);
+                sg.sub_assign(&alg.tmp_nparams);
             }
             (Some(mass_dd), None) => {
                 mass_dd.solver.solve_in_place(v)?;
@@ -813,7 +793,7 @@ pub(crate) struct IntegrateDeltaG<M: Matrix, LS: LinearSolver<M>> {
     projection: AdjointMassProjection<M, LS>,
     /// the interpolated forward state, at the problem's batch count
     tmp_nstates: M::V,
-    /// the jump `v`, one lane per adjoint channel
+    /// the jump `v` with an output function, one lane per adjoint channel
     tmp_nstates2: M::V,
     tmp_nparams: M::V,
     tmp_nout: M::V,
@@ -886,14 +866,18 @@ where
             .interpolate_forward_state(t, &mut self.tmp_nstates)?;
 
         // factorise M_dd and, with algebraic states, A_aa at this time
-        if solver.problem().eqn.mass().is_some() {
-            let mass = solver.mass().unwrap();
-            self.projection.update(&mass, || {
+        self.projection.update(
+            || {
+                solver
+                    .mass()
+                    .expect("the solver has the mass matrix of the problem")
+            },
+            || {
                 solver
                     .jacobian()
                     .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))
-            })?;
-        }
+            },
+        )?;
 
         let out = solver.augmented_eqn().unwrap().eqn().out();
         let fwd_rhs = solver.augmented_eqn().unwrap().eqn().rhs();
@@ -903,7 +887,7 @@ where
         // every channel in one pass
         scatter_channels(dgdus, nchannels, &mut self.tmp_nout);
         let x = &self.tmp_nstates;
-        match out.as_ref() {
+        let v = match out.as_ref() {
             Some(out) => {
                 // the adjoint methods give the negative transpose: sg -= -g_pᵀ dgdu, and
                 // v = -(-g_yᵀ dgdu)
@@ -911,18 +895,13 @@ where
                 state_mut.sg.sub_assign(&self.tmp_nparams);
                 out.jac_transpose_mul_inplace(x, t, &self.tmp_nout, &mut self.tmp_nstates2);
                 self.tmp_nstates2.mul_assign(scale(-M::T::one()));
+                &mut self.tmp_nstates2
             }
-            // with no output function the output is the state
-            None => self.tmp_nstates2.copy_from(&self.tmp_nout),
-        }
-        self.projection.project_add(
-            &mut self.tmp_nstates2,
-            state_mut.s,
-            state_mut.sg,
-            &fwd_rhs,
-            x,
-            t,
-        )
+            // with no output function the output is the state: v = dgdu
+            None => &mut self.tmp_nout,
+        };
+        self.projection
+            .project_add(v, state_mut.s, state_mut.sg, &fwd_rhs, x, t)
     }
 }
 
@@ -969,7 +948,7 @@ mod terminal_root_tests {
             .collect()
     }
 
-    fn assert_close(what: &str, actual: &[f64], expected: &[f64], tol: f64) {
+    pub(super) fn assert_close(what: &str, actual: &[f64], expected: &[f64], tol: f64) {
         assert_eq!(actual.len(), expected.len(), "{what}: length");
         for (j, (a, e)) in actual.iter().zip(expected).enumerate() {
             assert!(
@@ -1253,8 +1232,10 @@ mod mass_event_tests {
         },
         Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, DefaultDenseMatrix, DefaultSolver,
         DenseMatrix, Matrix, MatrixCommon, NalgebraMat, OdeSolverMethod, OdeSolverProblem,
-        OdeSolverState, OdeSolverStopReason, SegmentEnd, SensitivitiesOdeSolverMethod, Vector,
+        OdeSolverState, OdeSolverStopReason, Op, SegmentEnd, SensitivitiesOdeSolverMethod, Vector,
     };
+
+    use super::terminal_root_tests::assert_close;
 
     type M = NalgebraMat<f64>;
     type V = <M as MatrixCommon>::V;
@@ -1272,15 +1253,6 @@ mod mass_event_tests {
 
     fn problem<D: HessModel>(p: &[f64]) -> OdeSolverProblem<ModelEqn<D, M>> {
         model_problem::<D, M>(p, TOL, TOL)
-    }
-
-    /// The number of outputs: the states if the model has no output function.
-    fn nout<D: HessModel>() -> usize {
-        if D::NOUT == 0 {
-            D::N
-        } else {
-            D::NOUT
-        }
     }
 
     /// The weights `W` (`nout x ncols`, column-major) of the data loss `L = Σ W ∘ g(t_c)`, so
@@ -1315,16 +1287,6 @@ mod mass_event_tests {
         (0..cols[0].len())
             .map(|i| cols.iter().map(|c| c[i]).collect())
             .collect()
-    }
-
-    fn assert_close(what: &str, actual: &[f64], expected: &[f64], tol: f64) {
-        assert_eq!(actual.len(), expected.len(), "{what}: length");
-        for (j, (a, e)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                (a - e).abs() <= tol * (1.0 + e.abs()),
-                "{what}: entry {j}: {a} != {e} (actual {actual:?}, expected {expected:?})"
-            );
-        }
     }
 
     // The finite differences use ESDIRK34 solves: the step and order sequence of a BDF solve
@@ -1390,7 +1352,7 @@ mod mass_event_tests {
                 .$adj::<Ls, _>(path, Some(solver), nchannels)
                 .unwrap();
             let (state, _) = if with_data {
-                let dgdu = dgdu(nout::<$d>(), t_eval.len());
+                let dgdu = dgdu(problem.eqn.nout(), t_eval.len());
                 adjoint
                     .solve_adjoint_backwards_pass(t_eval, &[&dgdu])
                     .unwrap()
@@ -1423,8 +1385,24 @@ mod mass_event_tests {
         }
     }
 
+    /// The tests of model `$d` for BDF and ESDIRK34, in modules `$name::bdf` and
+    /// `$name::esdirk34`.
     macro_rules! mass_event_tests {
-        ($name:ident, $d:ty, $t_eval:expr, $stop:expr, $fwd:ident, $adj:ident) => {
+        ($name:ident, $d:ty, $t_eval:expr, $stop:expr) => {
+            mod $name {
+                use super::*;
+                mass_event_tests!(@solver bdf, $d, $t_eval, $stop, bdf, bdf_solver_adjoint);
+                mass_event_tests!(
+                    @solver esdirk34,
+                    $d,
+                    $t_eval,
+                    $stop,
+                    esdirk34,
+                    esdirk34_solver_adjoint
+                );
+            }
+        };
+        (@solver $name:ident, $d:ty, $t_eval:expr, $stop:expr, $fwd:ident, $adj:ident) => {
             mod $name {
                 use super::*;
 
@@ -1476,7 +1454,7 @@ mod mass_event_tests {
                     .unwrap();
                 let mut adjoint = problem.$adj::<Ls, _>(path, Some(solver), Some(1)).unwrap();
                 *adjoint.config_mut().as_base_mut().maximum_number_timesteps = $max_steps;
-                let dgdu = dgdu(nout::<LogisticDaeReset>(), t_eval.len());
+                let dgdu = dgdu(problem.eqn.nout(), t_eval.len());
                 let (state, _) = adjoint
                     .solve_adjoint_backwards_pass(&t_eval, &[&dgdu])
                     .unwrap();
@@ -1531,52 +1509,7 @@ mod mass_event_tests {
         );
     }
 
-    mass_event_tests!(
-        mass_reset_bdf,
-        LogisticResetMass,
-        RESET_T_EVAL,
-        false,
-        bdf,
-        bdf_solver_adjoint
-    );
-    mass_event_tests!(
-        mass_reset_esdirk34,
-        LogisticResetMass,
-        RESET_T_EVAL,
-        false,
-        esdirk34,
-        esdirk34_solver_adjoint
-    );
-    mass_event_tests!(
-        dae_reset_bdf,
-        LogisticDaeReset,
-        RESET_T_EVAL,
-        false,
-        bdf,
-        bdf_solver_adjoint
-    );
-    mass_event_tests!(
-        dae_reset_esdirk34,
-        LogisticDaeReset,
-        RESET_T_EVAL,
-        false,
-        esdirk34,
-        esdirk34_solver_adjoint
-    );
-    mass_event_tests!(
-        dae_stop_bdf,
-        LogisticDaeRoot,
-        ROOT_T_EVAL,
-        true,
-        bdf,
-        bdf_solver_adjoint
-    );
-    mass_event_tests!(
-        dae_stop_esdirk34,
-        LogisticDaeRoot,
-        ROOT_T_EVAL,
-        true,
-        esdirk34,
-        esdirk34_solver_adjoint
-    );
+    mass_event_tests!(mass_reset, LogisticResetMass, RESET_T_EVAL, false);
+    mass_event_tests!(dae_reset, LogisticDaeReset, RESET_T_EVAL, false);
+    mass_event_tests!(dae_stop, LogisticDaeRoot, ROOT_T_EVAL, true);
 }
