@@ -937,11 +937,12 @@ where
         &mut self,
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
-        // check if the we are at tstop
+        // check if the we are at tstop. The roundoff tolerance uses tstop and not t, so it is the
+        // same before and after a step
         let state = &self.state;
         let troundoff = <Eqn::T as FromPrimitive>::from_f64(100.0).unwrap()
             * Eqn::T::EPSILON
-            * (abs(state.t) + abs(state.h));
+            * (abs(tstop) + abs(state.h));
         if abs(state.t - tstop) <= troundoff {
             self.state.t = tstop;
             self.tstop = None;
@@ -3086,6 +3087,31 @@ mod test {
         number_of_matrix_evals: 5
         number_of_jac_adj_muls: 236
         "###);
+    }
+
+    /// With 600 data points of spacing 0.015, the backward pass sets its step size near t = 9,
+    /// where `tstop - t` has a rounding error of about `9 eps`, and keeps that step size to
+    /// t = 0. The last step then lands at about -6e-16. The roundoff tolerance of the stop time
+    /// must accept this step after it is taken, as it accepted it before.
+    #[test]
+    fn bdf_test_nalgebra_exponential_decay_algebraic_adjoint_dense_data_reaches_t0() {
+        let (problem, soln) = exponential_decay_with_algebraic_adjoint_problem::<M>(false);
+        let t1 = soln.solution_points.last().unwrap().t;
+        let n = 600;
+        let times = (1..=n)
+            .map(|i| t1 * i as f64 / n as f64)
+            .collect::<Vec<_>>();
+        let mut s = problem.bdf::<LS>().unwrap();
+        let (checkpointer, y, _stop_reason) = s
+            .solve_dense_with_checkpointing(times.as_slice(), None)
+            .unwrap();
+        let adjoint_solver = problem
+            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
+            .unwrap();
+        let (state, _) = adjoint_solver
+            .solve_adjoint_backwards_pass(times.as_slice(), &[&y])
+            .unwrap();
+        assert_eq!(state.t, problem.t0);
     }
 
     #[cfg(feature = "diffsl-llvm")]

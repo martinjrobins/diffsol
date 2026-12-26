@@ -920,9 +920,10 @@ where
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         let state = &mut self.state;
-        // check if the we are at tstop
+        // check if the we are at tstop. The roundoff tolerance uses tstop so it is the
+        // same before and after a step
         let troundoff =
-            Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(state.t) + abs(state.h));
+            Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(tstop) + abs(state.h));
         if abs(state.t - tstop) <= troundoff {
             state.t = tstop;
             return Ok(Some(OdeSolverStopReason::TstopReached));
