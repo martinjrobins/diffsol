@@ -135,7 +135,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
     where
         Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
     {
-        if let Some(OdeSolverStopReason::RootFound(t_root, _)) = self.stop_reason {
+        if let Some(OdeSolverStopReason::RootFound(t_root, root_idx)) = self.stop_reason {
             // the output operator's parameter term; `Solution` cannot name the equations'
             // matrix type, so it is allocated here (once, at a root)
             let mut out_sens = ParamTerm::for_out(problem);
@@ -157,6 +157,13 @@ impl<V: DefaultDenseMatrix> Solution<V> {
                         &mut self.tmp_nsens_out,
                         &mut out_sens,
                     );
+                    crate::ode_solver::sensitivities::add_stop_time_sens_correction(
+                        problem,
+                        &state,
+                        root_idx,
+                        &mut self.y_sens,
+                        col,
+                    )?;
                     self.ts[col] = state.t;
                     col + 1
                 }

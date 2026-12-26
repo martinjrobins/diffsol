@@ -724,8 +724,14 @@ where
         (checkpointer.first_t(), checkpointer.end_t())
     }
 
-    pub(crate) fn checkpointing_terminal_reset_root_idx(&self, index: usize) -> Option<usize> {
-        self.context.borrow().checkpointers[index].terminal_reset_root_idx()
+    /// The root index if segment `index` ends at a root (with a reset or a stop).
+    pub(crate) fn checkpointing_terminal_root_idx(&self, index: usize) -> Option<usize> {
+        self.context.borrow().checkpointers[index].terminal_root_idx()
+    }
+
+    /// How segment `index` ends.
+    pub(crate) fn checkpointing_end(&self, index: usize) -> crate::SegmentEnd {
+        self.context.borrow().checkpointers[index].end()
     }
 
     pub fn with_out(&self) -> bool {

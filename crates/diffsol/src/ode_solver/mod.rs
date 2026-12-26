@@ -99,7 +99,7 @@ pub(crate) mod tests {
         MatrixCommon, MatrixRef, NonLinearOp, NonLinearOpJacobian, OdeEquations,
         OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens,
         OdeEquationsRef, OdeSolverConfig, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
-        OdeSolverStopReason, Scale, VectorRef, VectorView, VectorViewMut,
+        OdeSolverStopReason, Scale, SegmentEnd, VectorRef, VectorView, VectorViewMut,
     };
     use crate::{
         ConstantOp, ConstantOpSens, DefaultDenseMatrix, DefaultSolver, LinearSolver,
@@ -1515,26 +1515,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Make an adjoint state consistent after a change to it, with the default linear solver.
-    pub fn make_adjoint_state_consistent<'a, Eqn, S>(
-        problem: &OdeSolverProblem<Eqn>,
-        state: &mut S::State,
-        adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
-    ) where
-        Eqn: OdeEquationsImplicitAdjoint + 'a,
-        Eqn::M: DefaultSolver,
-        S: OdeSolverMethod<'a, Eqn>,
-    {
-        state
-            .as_mut()
-            .set_consistent::<<Eqn::M as DefaultSolver>::LS, _>(problem)
-            .unwrap();
-        state
-            .as_mut()
-            .set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(problem, adjoint_eqn)
-            .unwrap();
-    }
-
     pub fn test_solve_adjoint_with_single_reset_root<
         'a,
         Eqn,
@@ -1599,11 +1579,13 @@ pub(crate) mod tests {
             t_second_root,
         );
 
-        let adjoint_checkpointers = checkpointers.into_iter().take(2).collect::<Vec<_>>();
+        // the loss ends at the second root: the path ends there, as at a stop
+        let mut adjoint_checkpointers = checkpointers.into_iter().take(2).collect::<Vec<_>>();
+        adjoint_checkpointers[1].set_end(SegmentEnd::Stop(post_reset_root_idx));
 
         // make a broken adjoint that is missing the reset root metadata on the first segment, which should cause an error
         let mut missing_metadata_checkpointers = adjoint_checkpointers.clone();
-        missing_metadata_checkpointers[0].clear_terminal_reset_root_idx();
+        missing_metadata_checkpointers[0].set_end(SegmentEnd::Time);
         let missing_metadata_solver = use_replay_solver.then(|| post_reset_solver.clone());
         let mut missing_metadata_adjoint_eqn = problem
             .adjoint_equations(
@@ -1612,23 +1594,8 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap();
-        let mut missing_metadata_adjoint_state =
+        let missing_metadata_adjoint_state =
             build_adjoint_state(&mut missing_metadata_adjoint_eqn).unwrap();
-        missing_metadata_adjoint_state
-            .as_mut()
-            .state_mut_adjoint_terminal_root(
-                &problem.eqn,
-                post_reset_root_idx,
-                &final_forward_state,
-                problem.integrate_out,
-            )
-            .unwrap();
-        // the reset changes the state, so make it consistent again
-        make_adjoint_state_consistent(
-            problem,
-            &mut missing_metadata_adjoint_state,
-            &mut missing_metadata_adjoint_eqn,
-        );
         let missing_metadata_adjoint =
             build_adjoint_from_state(missing_metadata_adjoint_state, missing_metadata_adjoint_eqn)
                 .unwrap();
@@ -1680,18 +1647,7 @@ pub(crate) mod tests {
         let mut adjoint_eqn = problem
             .adjoint_equations(adjoint_checkpointers, adjoint_solver, None)
             .unwrap();
-        let mut adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
-        adjoint_state
-            .as_mut()
-            .state_mut_adjoint_terminal_root(
-                &problem.eqn,
-                post_reset_root_idx,
-                &final_forward_state,
-                problem.integrate_out,
-            )
-            .unwrap();
-        // the reset changes the state, so make it consistent again
-        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
+        let adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap();
 
@@ -1795,25 +1751,13 @@ pub(crate) mod tests {
         );
 
         let adjoint_solver = use_replay_solver.then_some(post_reset_solver);
+        // the loss ends at the second root: the path ends there, as at a stop
+        let mut adjoint_checkpointers = checkpointers.into_iter().take(2).collect::<Vec<_>>();
+        adjoint_checkpointers[1].set_end(SegmentEnd::Stop(post_reset_root_idx));
         let mut adjoint_eqn = problem
-            .adjoint_equations(
-                checkpointers.into_iter().take(2).collect(),
-                adjoint_solver,
-                Some(dgdu.len()),
-            )
+            .adjoint_equations(adjoint_checkpointers, adjoint_solver, Some(dgdu.len()))
             .unwrap();
-        let mut adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
-        adjoint_state
-            .as_mut()
-            .state_mut_adjoint_terminal_root(
-                &problem.eqn,
-                post_reset_root_idx,
-                &final_forward_state,
-                problem.integrate_out,
-            )
-            .unwrap();
-        // the reset changes the state, so make it consistent again
-        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
+        let adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint
             .solve_adjoint_backwards_pass(times, dgdu_refs.as_slice())
@@ -1889,8 +1833,9 @@ pub(crate) mod tests {
             None => panic!("first staged solve did not set a stop reason"),
         };
         assert_eq!(checkpointers.len(), 1);
+        // a staged solve stops at the root: the end is a stop until the solve continues
         assert_eq!(
-            checkpointers[0].terminal_reset_root_idx(),
+            checkpointers[0].terminal_stop_root_idx(),
             Some(first_root_idx)
         );
 
@@ -1908,7 +1853,11 @@ pub(crate) mod tests {
         };
         assert_eq!(checkpointers.len(), 2);
         assert_eq!(
-            checkpointers[1].terminal_reset_root_idx(),
+            checkpointers[0].terminal_reset_root_idx(),
+            Some(first_root_idx)
+        );
+        assert_eq!(
+            checkpointers[1].terminal_stop_root_idx(),
             Some(terminal_root_idx)
         );
 
@@ -1937,18 +1886,7 @@ pub(crate) mod tests {
         let mut adjoint_eqn = problem
             .adjoint_equations(checkpointers, adjoint_solver, None)
             .unwrap();
-        let mut adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
-        adjoint_state
-            .as_mut()
-            .state_mut_adjoint_terminal_root(
-                &problem.eqn,
-                terminal_root_idx,
-                &final_forward_state,
-                problem.integrate_out,
-            )
-            .unwrap();
-        // the reset changes the state, so make it consistent again
-        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
+        let adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap();
 
@@ -2030,8 +1968,9 @@ pub(crate) mod tests {
             None => panic!("first staged solve did not set a stop reason"),
         };
         assert_eq!(checkpointers.len(), 1);
+        // a staged solve stops at the root: the end is a stop until the solve continues
         assert_eq!(
-            checkpointers[0].terminal_reset_root_idx(),
+            checkpointers[0].terminal_stop_root_idx(),
             Some(first_root_idx)
         );
 
@@ -2060,7 +1999,11 @@ pub(crate) mod tests {
         };
         assert_eq!(checkpointers.len(), 2);
         assert_eq!(
-            checkpointers.last().unwrap().terminal_reset_root_idx(),
+            checkpointers[0].terminal_reset_root_idx(),
+            Some(first_root_idx)
+        );
+        assert_eq!(
+            checkpointers.last().unwrap().terminal_stop_root_idx(),
             Some(terminal_root_idx)
         );
 
@@ -2081,18 +2024,7 @@ pub(crate) mod tests {
         let mut adjoint_eqn = problem
             .adjoint_equations(checkpointers, adjoint_solver, Some(dgdu_eval_refs.len()))
             .unwrap();
-        let mut adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
-        adjoint_state
-            .as_mut()
-            .state_mut_adjoint_terminal_root(
-                &problem.eqn,
-                terminal_root_idx,
-                &final_forward_state,
-                problem.integrate_out,
-            )
-            .unwrap();
-        // the reset changes the state, so make it consistent again
-        make_adjoint_state_consistent(problem, &mut adjoint_state, &mut adjoint_eqn);
+        let adjoint_state = build_adjoint_state(&mut adjoint_eqn).unwrap();
         let adjoint = build_adjoint_from_state(adjoint_state, adjoint_eqn).unwrap();
         let (adjoint_state, _) = adjoint
             .solve_adjoint_backwards_pass(times, dgdu_eval_refs.as_slice())

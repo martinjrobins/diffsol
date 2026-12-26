@@ -10,7 +10,8 @@ use crate::{
     scalar::Scalar,
     AugmentedOdeEquations, Checkpointing, CheckpointingPath, Context, DefaultDenseMatrix,
     DenseMatrix, HermiteInterpolator, MatrixCommon, NonLinearOp, OdeEquations, OdeSolverConfig,
-    OdeSolverProblem, OdeSolverState, Op, Solution, StateRef, StateRefMut, Vector, VectorViewMut,
+    OdeSolverProblem, OdeSolverState, Op, SegmentEnd, Solution, StateRef, StateRefMut, Vector,
+    VectorViewMut,
 };
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum OdeSolverStopReason<T: Scalar> {
@@ -503,9 +504,10 @@ where
     ///
     /// This has the same staged-solve behavior as [`Self::solve_soln`], but also
     /// records a checkpointing segment for the call and appends it to the
-    /// caller-owned checkpointing path. A segment with
-    /// `terminal_reset_root_idx() == Some(root_idx)` ended at a root. A segment
-    /// with `None` ended at the configured stop time.
+    /// caller-owned checkpointing path. A segment that ends at a root has the end
+    /// [crate::SegmentEnd::Stop]: if the last segment of `checkpointing` has this end, this call
+    /// changes it to [crate::SegmentEnd::Reset], as the solve continues after that root. A
+    /// segment that ends at the configured stop time has the end [crate::SegmentEnd::Time].
     fn solve_soln_with_checkpointing(
         mut self,
         soln: &mut Solution<Eqn::V>,
@@ -567,6 +569,10 @@ where
                 checkpointers.unwrap()
             }
         };
+        // the solve continues after the end of the previous segment
+        if let Some(last) = checkpointing.last_mut() {
+            last.continue_after_end();
+        }
         checkpointing.append(&mut new_checkpointing);
         Ok(self)
     }
@@ -842,7 +848,7 @@ where
         self.checkpoints.push(solver.state_clone());
     }
 
-    fn finish_segment(&mut self, terminal_reset_root_idx: Option<usize>) {
+    fn finish_segment(&mut self, end: SegmentEnd) {
         let last_segment = self.samples.take();
         let mut checkpointer = Checkpointing::new::<Method>(
             None,
@@ -850,15 +856,13 @@ where
             self.checkpoints.split_off(0),
             Some(last_segment),
         );
-        if let Some(root_idx) = terminal_reset_root_idx {
-            checkpointer.set_terminal_reset_root_idx(root_idx);
-        }
+        checkpointer.set_end(end);
         self.checkpointers.push(checkpointer);
     }
 
     fn finish_terminal_segment(&mut self, solver: &Method) {
         self.record_terminal_state(solver);
-        self.finish_segment(None);
+        self.finish_segment(SegmentEnd::Time);
     }
 }
 
@@ -941,7 +945,7 @@ where
                 }
                 if has_reset {
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(Some(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Reset(root_idx));
                     }
                     reset(s, root_idx)?;
                     if let Some(checkpointing) = checkpointing.as_mut() {
@@ -956,7 +960,7 @@ where
                     }
                 } else {
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(Some(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Stop(root_idx));
                     }
                     stop_reason = OdeSolverStopReason::RootFound(t_root, root_idx);
                     break;
@@ -1086,7 +1090,7 @@ where
                 }
                 if has_reset {
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(Some(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Reset(root_idx));
                     }
                     reset(s, root_idx)?;
                     write_out(s, ret_y, ret_t, tmp_nout);
@@ -1102,7 +1106,7 @@ where
                 } else {
                     write_out(s, ret_y, ret_t, tmp_nout);
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(Some(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Stop(root_idx));
                     }
                     break OdeSolverStopReason::RootFound(t_root, root_idx);
                 }

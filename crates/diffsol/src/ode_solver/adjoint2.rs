@@ -132,6 +132,8 @@ where
                 segment_t0,
                 segment_t1,
                 segment_index > 0,
+                // the second-order pass refuses a path that ends at a stop, so the end is exact
+                Eqn::T::zero(),
                 t_eval,
                 |solver, i| match jumps.as_mut() {
                     Some(jumps) => {
@@ -162,7 +164,7 @@ where
                 let aug_eqn = self.augmented_eqn().unwrap();
                 let fwd_state_minus = aug_eqn.checkpointing_last_state(segment_index - 1);
                 let root_idx = aug_eqn
-                    .checkpointing_terminal_reset_root_idx(segment_index - 1)
+                    .checkpointing_terminal_root_idx(segment_index - 1)
                     .ok_or_else(|| {
                         ode_solver_error!(
                             Other,
@@ -236,7 +238,7 @@ where
     let aug_eqn = solver.augmented_eqn().unwrap();
     let checkpointing_len = aug_eqn.checkpointing_len();
     if aug_eqn
-        .checkpointing_terminal_reset_root_idx(checkpointing_len - 1)
+        .checkpointing_terminal_root_idx(checkpointing_len - 1)
         .is_some()
     {
         return Err(ode_solver_error!(

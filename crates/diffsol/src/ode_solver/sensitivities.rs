@@ -6,6 +6,7 @@ use crate::{
         CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
     ode_solver::solution::{Solution, SolutionMode},
+    ode_solver::state::root_flow_denominator,
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, CheckpointingPath, Context,
     DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
     OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason,
@@ -184,7 +185,7 @@ where
             has_reset,
         )?;
 
-        if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
+        if let OdeSolverStopReason::RootFound(_, root_idx) = stop_reason {
             if col < t_eval.len() {
                 write_state_out(self.problem(), &self.state(), &mut ret, col, &mut tmp_nout);
                 write_state_sens_out(
@@ -196,6 +197,13 @@ where
                     &mut tmp_nsens_out,
                     &mut tmp_out_sens,
                 );
+                add_stop_time_sens_correction(
+                    self.problem(),
+                    &self.state(),
+                    root_idx,
+                    &mut ret_sens,
+                    col,
+                )?;
                 if col + 1 < ret.ncols() {
                     ret.resize_cols(col + 1);
                     for rs in &mut ret_sens {
@@ -462,6 +470,80 @@ pub(crate) fn write_state_sens_out<Eqn>(
             sens.column_mut(col).copy_from(&tmp);
         }
     }
+}
+
+/// Add the change of the stop time to the forward sensitivities in column `col` of `ret_sens`,
+/// after [write_state_sens_out] wrote the sensitivities at fixed time for a solve that stopped at
+/// root `root_idx` (with no reset) at the time `τ` of `state`.
+///
+/// The stop time changes with the parameters: for each sensitivity channel `j`,
+/// `τ_j = -[r_y s_j + r_p e_j]_k / d`, with `d = [r_y f]_k + [r_t]_k` (`k = root_idx`, `e_j`
+/// the direction of the channel, a seed direction if the problem has a seed). The output at the
+/// stop then changes by `τ_j u̇`, with `u̇ = u_y f + u_t` (`u̇ = f` with no output function).
+///
+/// # Errors
+/// Returns an error if the problem has no root function, if `root_idx` is out of bounds or if
+/// `d` is zero.
+pub(crate) fn add_stop_time_sens_correction<Eqn>(
+    problem: &OdeSolverProblem<Eqn>,
+    state: &StateRef<'_, Eqn::V>,
+    root_idx: usize,
+    ret_sens: &mut [<Eqn::V as DefaultDenseMatrix>::M],
+    col: usize,
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSens,
+    Eqn::V: DefaultDenseMatrix,
+{
+    let root = problem
+        .eqn
+        .root()
+        .ok_or_else(|| ode_solver_error!(Other, "No root operator configured for this problem"))?;
+    let nchannels = ret_sens.len();
+    let aug_ctx = state.s.context().clone();
+    let ctx = problem.context().clone();
+
+    // [r_y s_j + r_p e_j] for each channel
+    let mut rdot = Eqn::V::zeros(root.nout(), aug_ctx.clone());
+    root.jac_mul_inplace(state.y, state.t, state.s, &mut rdot);
+    let mut root_sens = ParamTerm::new(&root, problem.sens_seed.as_ref());
+    root_sens.update(&root, state.y, state.t);
+    root_sens.add_to(&mut rdot);
+    let d = root_flow_denominator(
+        &root,
+        root_idx,
+        state.t,
+        state.y,
+        state.dy,
+        "stop-time sensitivity correction",
+    )?;
+
+    // the time derivative of the output at the stop
+    let udot = match problem.eqn.out() {
+        Some(out) => {
+            let mut udot = out.time_partial(state.y, state.t);
+            let mut uy_f = Eqn::V::zeros(out.nout(), ctx.clone());
+            out.jac_mul_inplace(state.y, state.t, state.dy, &mut uy_f);
+            udot += &uy_f;
+            udot
+        }
+        None => state.dy.clone(),
+    };
+
+    let mut corr = Eqn::V::zeros(udot.len(), aug_ctx);
+    corr.for_each_batch([&rdot, &d, &udot], |corr, [rdot, d, udot], _| {
+        let tau_p = -rdot[root_idx] / d[0];
+        for (c, u) in corr.iter_mut().zip(udot.iter()) {
+            *c = tau_p * *u;
+        }
+    });
+    let mut tmp = Eqn::V::zeros(udot.len(), ctx);
+    for (j, sens) in ret_sens.iter_mut().enumerate() {
+        augmented_channel(&corr, nchannels, j, &mut tmp);
+        let mut column = sens.column_mut(col);
+        column += &tmp;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
