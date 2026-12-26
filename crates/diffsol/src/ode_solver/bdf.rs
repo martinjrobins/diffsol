@@ -353,6 +353,18 @@ where
         self.s2_op.as_ref().map(|op| op.eqn())
     }
 
+    /// The state, the augmented equations and the second augmented equations, to change the
+    /// state with the equations (for example to make it consistent after a change), if the
+    /// solver has both augmented equations.
+    pub(crate) fn state_and_augmented_eqns_mut(
+        &mut self,
+    ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn, &mut Aug2Eqn)> {
+        self.is_state_modified = true;
+        let augmented_eqn = self.s_op.as_mut().map(|op| &mut op.eqn)?;
+        let aug2 = self.s2_op.as_mut().map(|op| &mut op.eqn)?;
+        Some((self.state.as_mut(), augmented_eqn, aug2))
+    }
+
     /// A solver for the main equations, the augmented equations `augmented_eqn`, and the second
     /// augmented equations `aug2` (see [AugmentedOdeEquations2]), which the solver solves after
     /// `augmented_eqn` at each step.
@@ -2758,10 +2770,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 531
+        number_of_calls: 208
         number_of_jac_muls: 2
         number_of_matrix_evals: 1
-        number_of_jac_adj_muls: 638
+        number_of_jac_adj_muls: 236
         "###);
     }
 
@@ -3015,10 +3027,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 294
+        number_of_calls: 158
         number_of_jac_muls: 9
         number_of_matrix_evals: 3
-        number_of_jac_adj_muls: 396
+        number_of_jac_adj_muls: 231
         "###);
     }
 

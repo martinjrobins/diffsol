@@ -451,8 +451,8 @@ where
     ///   or if re-solving the ODE fails
     ///
     /// # Notes
-    /// Small deviations from the checkpoint range (within roundoff error) are automatically
-    /// snapped to the nearest checkpoint boundary.
+    /// A `t` outside the checkpoint range by no more than [Self::roundoff] moves to the nearest
+    /// end of the range, before the search of the cached segments.
     pub fn interpolate<'a, Method>(
         &self,
         solver: Option<&mut Method>,
@@ -495,7 +495,40 @@ where
         self.interpolate_with(solver, t, s, HermiteInterpolator::interpolate_sens)
     }
 
-    /// Find (or rebuild) the segment that holds `t`, and interpolate it with `interp`.
+    /// The rounding error allowed in a time `t` at the ends of these checkpoints:
+    /// `100 ε (|t| + span)`, with `span` the time between the first and the last checkpoint.
+    ///
+    /// A solver that stops at an end computes its time from steps that are no longer than the
+    /// span, so its rounding error is of order `ε (|t| + span)`, also near `t = 0`. The span
+    /// does not change when a segment is rebuilt, so the tolerance does not change either.
+    pub fn roundoff(&self, t: Eqn::T) -> Eqn::T {
+        let span = abs(self.end_t() - self.first_t());
+        Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(t) + span)
+    }
+
+    /// Move `t` to the nearest end of the checkpoints if it is outside them by no more than
+    /// [Self::roundoff].
+    ///
+    /// # Errors
+    /// Returns an error if `t` is outside the checkpoints by more than [Self::roundoff].
+    fn snap(&self, t: Eqn::T) -> Result<Eqn::T, DiffsolError> {
+        let (first_t, end_t) = (self.first_t(), self.end_t());
+        let tol = self.roundoff(t);
+        if t < first_t - tol || t > end_t + tol {
+            return Err(other_error!("t is outside of the checkpoints"));
+        }
+        Ok(if t < first_t {
+            first_t
+        } else if t > end_t {
+            end_t
+        } else {
+            t
+        })
+    }
+
+    /// Find (or rebuild) the segment that holds `t`, and interpolate it with `interp`. A `t`
+    /// within [Self::roundoff] of an end moves to that end first, so it uses a cached segment
+    /// that holds the end.
     fn interpolate_with<'a, Method>(
         &self,
         solver: Option<&mut Method>,
@@ -507,6 +540,7 @@ where
         Eqn: 'a,
         Method: OdeSolverMethod<'a, Eqn, State = State>,
     {
+        let t = self.snap(t)?;
         {
             let segment = self.segment.borrow();
             if interp(&segment, t, y).is_some() {
@@ -522,24 +556,6 @@ where
                 }
             }
         }
-
-        // if t is before first segment or after last segment, return error
-        let h = self.last_h().unwrap_or(Eqn::T::one());
-        let troundoff = Eqn::T::from_f64(100.0).unwrap() * Eqn::T::EPSILON * (abs(t) + abs(h));
-        if t < self.checkpoints[0].as_ref().t - troundoff
-            || t > self.checkpoints[self.checkpoints.len() - 1].as_ref().t + troundoff
-        {
-            return Err(other_error!("t is outside of the checkpoints"));
-        }
-
-        // snap t to nearest checkpoint if outside of range
-        let t = if t < self.checkpoints[0].as_ref().t {
-            self.checkpoints[0].as_ref().t
-        } else if t > self.checkpoints[self.checkpoints.len() - 1].as_ref().t {
-            self.checkpoints[self.checkpoints.len() - 1].as_ref().t
-        } else {
-            t
-        };
 
         // else find idx of segment
         let idx = self

@@ -1,4 +1,4 @@
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Zero};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -11,7 +11,7 @@ use crate::{
     CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp, LinearOpTranspose,
     Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
     OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod, OdeSolverProblem,
-    OdeSolverState, Op, Scalar, Vector,
+    OdeSolverState, Op, Vector,
 };
 
 pub struct AdjointContext<'a, Eqn, State, Method>
@@ -21,7 +21,6 @@ where
     Method: OdeSolverMethod<'a, Eqn, State = State>,
 {
     eqn: &'a Eqn,
-    t0: Eqn::T,
     checkpointers: CheckpointingPath<Eqn, State>,
     active_checkpointer: usize,
     solver: Option<RefCell<Method>>,
@@ -49,7 +48,6 @@ where
     /// [`AugmentedOdeEquations`].
     pub fn new(
         eqn: &'a Eqn,
-        t0: Eqn::T,
         checkpointers: CheckpointingPath<Eqn, State>,
         solver: Option<Method>,
         max_index: usize,
@@ -73,7 +71,6 @@ where
         };
         Self {
             eqn,
-            t0,
             checkpointers,
             active_checkpointer,
             solver: solver.map(|mut solver| {
@@ -105,45 +102,34 @@ where
     }
 
     pub fn set_state(&mut self, t: Eqn::T) {
-        if let Some(last_t) = self.last_t {
-            if last_t == t {
-                return;
-            }
+        if self.last_t == Some(t) {
+            return;
         }
-        // clamp tiny boundary overshoots to the boundary values to avoid interpolation errors
-        let t0 = self.t0;
-        let t1 = self.checkpointers[self.checkpointers.len() - 1].end_t();
-        let boundary_tol = Eqn::T::EPSILON.sqrt() * (t.abs() + t1.abs() + Eqn::T::one());
-        let t_interp = if t > t1 && t - t1 <= boundary_tol {
-            t1
-        } else if t < t0 && t0 - t <= boundary_tol {
-            t0
-        } else {
-            t
-        };
-        self.last_t = Some(t_interp);
-        while self.active_checkpointer > 0
-            && t_interp + boundary_tol < self.active_checkpointer().first_t()
-        {
+        // select the segment that holds `t`. At a reset two segments hold the same time: keep
+        // the active one. The checkpointer moves a `t` that is a rounding error outside the
+        // segment to its end (see [crate::Checkpointing::roundoff]).
+        while self.active_checkpointer > 0 && {
+            let c = self.active_checkpointer();
+            t < c.first_t() - c.roundoff(t)
+        } {
             self.active_checkpointer -= 1;
         }
-        while self.active_checkpointer + 1 < self.checkpointers.len()
-            && t_interp > self.active_checkpointer().end_t() + boundary_tol
-        {
+        while self.active_checkpointer + 1 < self.checkpointers.len() && {
+            let c = self.active_checkpointer();
+            t > c.end_t() + c.roundoff(t)
+        } {
             self.active_checkpointer += 1;
         }
-        let active_checkpointer = self.active_checkpointer;
-        let checkpointer = &self.checkpointers[active_checkpointer];
+        let checkpointer = &self.checkpointers[self.active_checkpointer];
+        self.last_t = Some(t);
         let mut solver = self.solver.as_ref().map(|solver| solver.borrow_mut());
         checkpointer
-            .interpolate(solver.as_deref_mut(), t_interp, &mut self.x)
+            .interpolate(solver.as_deref_mut(), t, &mut self.x)
             .unwrap();
         // for diffsl, we need to set data for the adjoint state!
         // basically just involves calling the normal rhs function with the new self.x
         // todo: this seems a bit hacky, perhaps a dedicated function on the trait for this?
-        self.eqn
-            .rhs()
-            .call_inplace(&self.x, t_interp, &mut self.rhs_tmp);
+        self.eqn.rhs().call_inplace(&self.x, t, &mut self.rhs_tmp);
     }
 
     pub fn state(&self) -> &Eqn::V {
@@ -181,7 +167,6 @@ where
     pub(crate) fn clone_fresh(&self) -> Self {
         Self::new(
             self.eqn,
-            self.t0,
             self.checkpointers.clone(),
             self.solver.as_ref().map(|solver| solver.borrow().clone()),
             self.max_index,
@@ -998,7 +983,6 @@ mod tests {
         let aug_ctx = ctx.clone_with_nbatch(nout).unwrap();
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &problem.eqn,
-            problem.t0,
             vec![checkpointer],
             Some(solver.clone()),
             nout,
@@ -1051,7 +1035,6 @@ mod tests {
         let aug_ctx = ctx.clone_with_nbatch(nout).unwrap();
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &problem.eqn,
-            problem.t0,
             vec![checkpointer],
             Some(solver.clone()),
             nout,
@@ -1152,7 +1135,6 @@ mod tests {
         let aug_ctx = ctx.clone_with_nbatch(nout).unwrap();
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &problem.eqn,
-            problem.t0,
             vec![checkpointer],
             Some(solver.clone()),
             nout,

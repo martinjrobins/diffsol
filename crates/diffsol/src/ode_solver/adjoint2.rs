@@ -16,8 +16,8 @@ use crate::{
     AugmentedOdeEquations, Bdf, CheckpointingPath, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
     ExplicitRk, LinearSolver, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpHessianAdjoint,
     NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Sdirk, Vector,
-    VectorIndex, VectorRef,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Sdirk,
+    StateRefMut, Vector, VectorIndex, VectorRef,
 };
 
 /// A solver of the first-order adjoint equations ([`AdjointEquations`]) and the second-order
@@ -35,6 +35,18 @@ where
 {
     /// The second-order adjoint equations of the solver.
     fn adjoint2_eqn(&self) -> &Adjoint2Equations<'a, Eqn, Solver>;
+
+    /// The state, the second-order adjoint equations, and the first-order adjoint equations,
+    /// to change the state with the equations.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    fn state_and_adjoint_eqns_mut(
+        &mut self,
+    ) -> (
+        StateRefMut<'_, Eqn::V>,
+        &mut AdjointEquations<'a, Eqn, Solver>,
+        &mut Adjoint2Equations<'a, Eqn, Solver>,
+    );
 
     /// Backwards pass for the gradient and the Hessian-vector products of a loss.
     ///
@@ -102,7 +114,22 @@ where
             false,
             t_eval,
             |solver, i| match jumps.as_mut() {
-                Some(jumps) => jumps.apply(solver, i, dgdu_eval, d2gdu2_eval),
+                Some(jumps) => {
+                    jumps.apply(solver, i, dgdu_eval, d2gdu2_eval)?;
+                    // the jumps change λ and μ, so calculate their derivatives again (as the
+                    // first-order pass). The derivatives of μ depend on λ, so they come second.
+                    let problem = solver.problem();
+                    let (mut state, adjoint_eqn, adjoint2_eqn) =
+                        solver.state_and_adjoint_eqns_mut();
+                    state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                        problem,
+                        adjoint_eqn,
+                    )?;
+                    state.set_consistent_augmented2::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                        problem,
+                        adjoint2_eqn,
+                    )
+                }
                 None => Ok(()),
             },
         )?;
@@ -391,6 +418,15 @@ where
     fn adjoint2_eqn(&self) -> &Adjoint2Equations<'a, Eqn, Solver> {
         self.augmented2_eqn().unwrap()
     }
+    fn state_and_adjoint_eqns_mut(
+        &mut self,
+    ) -> (
+        StateRefMut<'_, Eqn::V>,
+        &mut AdjointEquations<'a, Eqn, Solver>,
+        &mut Adjoint2Equations<'a, Eqn, Solver>,
+    ) {
+        self.state_and_augmented_eqns_mut().unwrap()
+    }
 }
 
 impl<'a, M, Eqn, LS, Solver> Adjoint2OdeSolverMethod<'a, Eqn, Solver>
@@ -406,6 +442,15 @@ where
 {
     fn adjoint2_eqn(&self) -> &Adjoint2Equations<'a, Eqn, Solver> {
         self.augmented2_eqn().unwrap()
+    }
+    fn state_and_adjoint_eqns_mut(
+        &mut self,
+    ) -> (
+        StateRefMut<'_, Eqn::V>,
+        &mut AdjointEquations<'a, Eqn, Solver>,
+        &mut Adjoint2Equations<'a, Eqn, Solver>,
+    ) {
+        self.state_and_augmented_eqns_mut().unwrap()
     }
 }
 
@@ -426,6 +471,15 @@ where
 {
     fn adjoint2_eqn(&self) -> &Adjoint2Equations<'a, Eqn, Solver> {
         self.augmented2_eqn().unwrap()
+    }
+    fn state_and_adjoint_eqns_mut(
+        &mut self,
+    ) -> (
+        StateRefMut<'_, Eqn::V>,
+        &mut AdjointEquations<'a, Eqn, Solver>,
+        &mut Adjoint2Equations<'a, Eqn, Solver>,
+    ) {
+        self.state_and_augmented_eqns_mut().unwrap()
     }
 }
 
@@ -1066,6 +1120,18 @@ mod tests {
             .expect("a root must fail")
             .to_string();
         assert!(err.contains("root"), "{err}");
+
+        // a replay solver that does not solve the sensitivities
+        let mut solver = problem.bdf_sens::<L>().unwrap();
+        let (path, _, _) = solver
+            .solve_dense_with_sens_checkpointing(&t_eval, Some(2))
+            .unwrap();
+        let err = problem
+            .bdf_solver_adjoint2::<L, _>(path, Some(problem.bdf::<L>().unwrap()), Some(1))
+            .err()
+            .expect("a replay solver without the sensitivities must fail")
+            .to_string();
+        assert!(err.contains("replay solver"), "{err}");
 
         // a DAE with algebraic states
         let problem = model_problem::<Robertson<true>, M>(&[0.04, 1e4, 3e7], 1e-8, 1e-8);

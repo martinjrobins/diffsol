@@ -143,7 +143,17 @@ where
                 |solver, i| match integrate_delta_g.as_mut() {
                     Some(integrate_delta_g) => {
                         let dgdu_i = dgdu_eval.iter().map(|dgdu| dgdu.column(i));
-                        integrate_delta_g.integrate_delta_g(solver, dgdu_i)
+                        integrate_delta_g.integrate_delta_g(solver, dgdu_i)?;
+                        // the jump changes s, so calculate ds and dsg again: the first step
+                        // after the jump uses them (BDF, and Runge-Kutta methods with an
+                        // explicit first stage)
+                        let problem = solver.problem();
+                        let (mut state, adjoint_eqn) =
+                            solver.state_and_augmented_eqn_mut().unwrap();
+                        state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                            problem,
+                            adjoint_eqn,
+                        )
                     }
                     None => Ok(()),
                 },

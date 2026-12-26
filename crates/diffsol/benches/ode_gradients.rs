@@ -94,13 +94,12 @@ fn bench_gradient<R>(
 }
 
 /// Benchmark `<name>_forward` and `<name>_step_vjp` for the problem `$problem`, at its
-/// reference times up to `$t_max`, with the solver made by the problem method `$new`, and,
+/// reference times, with the solver made by the problem method `$new`, and,
 /// with `adjoint`, `<name>_adjoint` with the adjoint solver made by that method.
 macro_rules! bench_gradients {
-    ($g:expr, $name:expr, $problem:expr, $t_max:expr, new = { $($new:tt)* },
+    ($g:expr, $name:expr, $problem:expr, new = { $($new:tt)* },
      adjoint = { $($adjoint:tt)* }) => {{
         let (problem, t_evals) = common::setup_problem!($problem);
-        let t_evals: Vec<f64> = t_evals.into_iter().filter(|t| *t <= $t_max).collect();
         let name: String = $name;
         bench_gradient($g, format!("{name}_forward"), || {
             loss_forward(&t_evals, problem.$($new)*()?)
@@ -114,9 +113,8 @@ macro_rules! bench_gradients {
             grad_step_vjp(&t_evals, problem.$($new)*()?)
         });
     }};
-    ($g:expr, $name:expr, $problem:expr, $t_max:expr, new = { $($new:tt)* }) => {{
+    ($g:expr, $name:expr, $problem:expr, new = { $($new:tt)* }) => {{
         let (problem, t_evals) = common::setup_problem!($problem);
-        let t_evals: Vec<f64> = t_evals.into_iter().filter(|t| *t <= $t_max).collect();
         let name: String = $name;
         bench_gradient($g, format!("{name}_forward"), || {
             loss_forward(&t_evals, problem.$($new)*()?)
@@ -127,17 +125,12 @@ macro_rules! bench_gradients {
     }};
 }
 
-/// Robertson's reference times run to 4e10, but the continuous adjoint's backward solve fails
-/// on the last decades (too many error test failures), so stop where both methods run.
-const ROBERTSON_T_MAX: f64 = 4e8;
-
 fn robertson_ode_sizes(g: &mut BenchmarkGroup<'_, WallTime>) {
     for nbatch in [1, 25, 100] {
         bench_gradients!(
             g,
             format!("bdf_{nbatch}"),
             robertson_ode::<M>(nbatch),
-            ROBERTSON_T_MAX,
             new = { bdf::<LS> },
             adjoint = { bdf_solver_adjoint::<LS, _> }
         );
@@ -145,7 +138,6 @@ fn robertson_ode_sizes(g: &mut BenchmarkGroup<'_, WallTime>) {
             g,
             format!("esdirk34_{nbatch}"),
             robertson_ode::<M>(nbatch),
-            ROBERTSON_T_MAX,
             new = { esdirk34::<LS> },
             adjoint = { esdirk34_solver_adjoint::<LS, _> }
         );
@@ -178,14 +170,12 @@ fn criterion_benchmark(c: &mut Criterion) {
             &mut g,
             "bdf".to_string(),
             robertson_adjoint::<M>(),
-            ROBERTSON_T_MAX,
             new = { bdf::<LS> }
         );
         bench_gradients!(
             &mut g,
             "esdirk34".to_string(),
             robertson_adjoint::<M>(),
-            ROBERTSON_T_MAX,
             new = { esdirk34::<LS> }
         );
         g.finish();
@@ -200,7 +190,6 @@ fn criterion_benchmark(c: &mut Criterion) {
             &mut g,
             "tsit45".to_string(),
             exponential_decay_problem_adjoint::<M>(false, false),
-            f64::INFINITY,
             new = { tsit45 },
             adjoint = { tsit45_solver_adjoint }
         );

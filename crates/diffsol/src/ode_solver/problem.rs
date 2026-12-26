@@ -695,7 +695,6 @@ where
             .clone_with_nbatch(self.context().nbatch() * nout)?;
         let context = Rc::new(RefCell::new(AdjointContext::new(
             &self.eqn,
-            self.t0,
             checkpointer,
             solver,
             nout,
@@ -1568,6 +1567,16 @@ where
         solver: Option<S>,
         nout_override: Option<usize>,
     ) -> Result<(AdjointEquations<'a, Eqn, S>, Adjoint2Equations<'a, Eqn, S>), DiffsolError> {
+        // a replay solver rebuilds the interpolation of a segment with its own steps, so it must
+        // solve the forward sensitivities too, or the sensitivities stay at their checkpoint values
+        if solver
+            .as_ref()
+            .is_some_and(|solver| solver.state().s.len() == 0)
+        {
+            return Err(DiffsolError::Other(
+                "The replay solver does not solve the forward sensitivities (use a solver from bdf_sens or a similar constructor)".to_string(),
+            ));
+        }
         let adjoint_eqn = self.adjoint_equations(checkpointer, solver, nout_override)?;
         if !adjoint_eqn.has_forward_sens() {
             return Err(DiffsolError::Other(
@@ -1669,7 +1678,8 @@ where
     /// The arguments are as for [`Self::bdf_solver_adjoint`]. The checkpoints must hold the
     /// forward sensitivities: make them with
     /// [`crate::SensitivitiesOdeSolverMethod::solve_with_sens_checkpointing`] (or the dense
-    /// form), with the same sensitivity directions as this problem.
+    /// form), with the same sensitivity directions as this problem. The replay solver must also
+    /// solve the forward sensitivities: use the solver of the forward solve.
     #[allow(clippy::type_complexity)]
     pub fn bdf_solver_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
         &'a self,
