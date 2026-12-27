@@ -77,7 +77,9 @@ impl<V: Vector> Adjoint2Lanes<V> {
             (true, Some(out)) => {
                 let mut e = V::zeros(out.nout(), mu_ctx.clone());
                 for b in 0..nbatch {
-                    for (c, &(i, _)) in combos.iter().enumerate() {
+                    // a channel with no output has no integral term (see `channel_output`)
+                    let with_output = |&(_, &(i, _)): &(usize, &(usize, usize))| i < out.nout();
+                    for (c, &(i, _)) in combos.iter().enumerate().filter(with_output) {
                         e.get_batch_mut(b * combos.len() + c)
                             .fill_index(i, V::T::one());
                     }

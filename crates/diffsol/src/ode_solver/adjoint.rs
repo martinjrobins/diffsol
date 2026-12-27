@@ -114,7 +114,8 @@ where
     ///
     /// The adjoint state has the units of the cost over those of the state, so unless the problem
     /// sets [crate::OdeSolverProblem::adjoint_atol], its absolute tolerance for this pass is the
-    /// state's `atol` multiplied by the largest magnitude of each channel's `dgdu_eval`. Its error
+    /// state's `atol` multiplied by the largest magnitude of each channel's `dgdu_eval` (up to the
+    /// stop column, see below, if there is one). Its error
     /// control is then independent of the scale of the cost.
     ///
     /// If the last checkpointing segment ends where the forward solve stopped at a root (with no
@@ -122,6 +123,10 @@ where
     /// then adds that change to the gradient before the backward solve (see
     /// [crate::StateRefMut::state_mut_adjoint_terminal_root]): for the integral of the output if
     /// the problem integrates its output, and for the data of the stop column.
+    ///
+    /// If the problem integrates its output and there is also data, channel `i` of the gradient is
+    /// that of the data loss `i` plus the integral of output `i`. If there are more losses than
+    /// outputs, the other channels have only their data loss.
     ///
     /// The problem can have a mass matrix, also with algebraic states (a DAE), for the data
     /// jumps, the resets and the stop-time correction. The adjoint pairs with the forward
@@ -165,11 +170,12 @@ where
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
         let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
 
+        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
         let mut integrate_delta_g = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = self.augmented_eqn().unwrap().aug_context().clone();
             let problem = self.problem();
             if problem.adjoint_atol.is_none() {
-                let scale = cost_gradient_scale(&aug_ctx, dgdu_eval);
+                let scale = cost_gradient_scale(&aug_ctx, dgdu_eval, stop_col);
                 self.set_adjoint_atol(scale_atol(&problem.atol, &scale));
             }
             let integrate_delta_g =
@@ -193,7 +199,6 @@ where
             ));
         }
 
-        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
         if let Some(root_idx) = stop_root {
             apply_stop_time_correction(&mut self, root_idx, stop_col, dgdu_eval)?;
         }
@@ -363,8 +368,13 @@ fn stop_column<T: Scalar>(t_eval: &[T], t_stop: T, tol: T) -> Option<usize> {
 }
 
 /// The largest magnitude of each lane's cost gradients in `dgdus` (one matrix per channel), as a
-/// batched scalar on the adjoint context `aug_ctx`, or 1 where that is zero or not finite.
-pub(crate) fn cost_gradient_scale<V>(aug_ctx: &V::C, dgdus: &[&<V as DefaultDenseMatrix>::M]) -> V
+/// batched scalar on the adjoint context `aug_ctx`, or 1 where that is zero or not finite. The
+/// columns after `stop_col` (see [stop_column]) are not used.
+pub(crate) fn cost_gradient_scale<V>(
+    aug_ctx: &V::C,
+    dgdus: &[&<V as DefaultDenseMatrix>::M],
+    stop_col: Option<usize>,
+) -> V
 where
     V: Vector + DefaultDenseMatrix,
 {
@@ -374,7 +384,7 @@ where
         let ctx = dgdu.context().clone();
         let mut channel_max = V::zeros(1, ctx.clone());
         let mut column_max = V::zeros(1, ctx);
-        for j in 0..dgdu.ncols() {
+        for j in 0..stop_col.map_or(dgdu.ncols(), |col| col + 1) {
             let column = dgdu.column(j).into_owned();
             V::reduce_elem(
                 &mut column_max,
@@ -1294,11 +1304,10 @@ mod terminal_root_tests {
 
                 #[test]
                 fn data_after_stop_column_is_not_used() {
-                    // the times after the stop column are not used. The weights are not the
-                    // same, so the adjoint atol (scaled by the largest weight) is not the same:
-                    // compare to the solver tolerance
+                    // the times after the stop column are not used, also not for the scale of the
+                    // adjoint atol, so the two passes have the same steps
                     let grad = adjoint_grad!($fwd, $adj, true);
-                    let w = [W[0], W[1], W[2], 5.0];
+                    let w = [W[0], W[1], W[2], 1e6];
                     let expected = adjoint_grad!(
                         $fwd,
                         $adj,
@@ -1306,7 +1315,7 @@ mod terminal_root_tests {
                         |_| vec![T_EVAL[0], T_EVAL[1], T_EVAL[2], 3.0],
                         &w
                     );
-                    assert_close("data after the stop column", &grad, &expected, 1e-7);
+                    assert_close("data after the stop column", &grad, &expected, 1e-12);
                 }
 
                 #[test]
@@ -1338,12 +1347,20 @@ mod terminal_root_tests {
                         problem.integrate_out = true;
                         let mut solver = problem.$fwd::<Ls>().unwrap();
                         let (path, _, _, _) = solver.solve_with_checkpointing(2.0, None).unwrap();
-                        let adjoint = problem.$adj::<Ls, _>(path, Some(solver), Some(1)).unwrap();
+                        // the second loss has no output, so it is only the data
+                        let adjoint = problem.$adj::<Ls, _>(path, Some(solver), Some(2)).unwrap();
+                        let dgdu = dgdu(&W[..n]);
                         let (state, _) = adjoint
-                            .solve_adjoint_backwards_pass(&T_EVAL[..n], &[&dgdu(&W[..n])])
+                            .solve_adjoint_backwards_pass(&T_EVAL[..n], &[&dgdu, &dgdu])
                             .unwrap();
                         let grad = state.as_ref().sg.clone_as_vec();
-                        assert_close("integral and data", &grad, &expected, 1e-5);
+                        let (grad, grad_data) = grad.split_at(P.len());
+                        assert_close("integral and data", grad, &expected, 1e-5);
+                        let expected = fd(|p| {
+                            let ys = dense_solve(p);
+                            (0..n).map(|c| W[c] * ys.get_index(0, c)).sum()
+                        });
+                        assert_close("only data", grad_data, &expected, 1e-5);
                     }
                 }
 

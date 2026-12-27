@@ -17,8 +17,8 @@ use crate::{
         ProjectionScratch,
     },
     ode_solver::state::{
-        adjoint_reset_root_basis, consistent_sens_rates, dot, flow_derivative, reset_correction,
-        root_flow_denominator, root_time_sens, AdjointResetJump, AdjointStopJump,
+        adjoint_reset_root_basis, channel_output, consistent_sens_rates, dot, flow_derivative,
+        reset_correction, root_flow_denominator, root_time_sens, AdjointResetJump, AdjointStopJump,
     },
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
     AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
@@ -125,11 +125,13 @@ where
             ));
         }
 
+        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
+        let aug_eqn = self.augmented_eqn().unwrap();
         let mut jumps = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = aug_eqn.aug_context().clone();
             let problem = self.problem();
             if problem.adjoint_atol.is_none() {
-                let scale = cost_gradient_scale(&aug_ctx, dgdu_eval);
+                let scale = cost_gradient_scale(&aug_ctx, dgdu_eval, stop_col);
                 self.set_adjoint_atol(scale_atol(&problem.atol, &scale));
             }
             Some(IntegrateDeltaG2::<_, <Eqn::M as DefaultSolver>::LS>::new(
@@ -141,7 +143,6 @@ where
 
         // the forward solve stopped at a root: add the change of the stop time, with the data of
         // the stop column. The segments then use only the data before the stop
-        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
         if let Some(root_idx) = stop_root {
             let data = jumps.as_mut().zip(stop_col);
             apply_stop2_with_adjoint(&mut self, root_idx, data, dgdu_eval, d2gdu2_eval)?;
@@ -544,7 +545,12 @@ where
     rhs.sens_transpose_mul_inplace(y, t, lambda, &mut qdot);
     if integrate_out {
         let mut e = Eqn::V::zeros(eqn.nout(), aug_ctx.clone());
-        e.for_each_batch([], |e, [], lane| e[lane % nchannels] = Eqn::T::one());
+        // a channel with no output has no integral term (see [channel_output])
+        e.for_each_batch([], |e, [], lane| {
+            if let Some(e) = e.get_mut(lane % nchannels) {
+                *e = Eqn::T::one();
+            }
+        });
         match eqn.out() {
             Some(out) => {
                 let mut tmp = Eqn::V::zeros(nstates, aug_ctx.clone());
@@ -841,7 +847,9 @@ where
     let dg = output_derivative(eqn, lanes, t, y, &event.xi, &event.tau);
     if integrate_out {
         let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
-        dc.for_each_batch([&dg], |dc, [dg], lane| dc[0] = dg[(lane / nk) % nchannels]);
+        dc.for_each_batch([&dg], |dc, [dg], lane| {
+            dc[0] = channel_output(dg, (lane / nk) % nchannels);
+        });
     }
     if let Some((jumps, col)) = data {
         jumps.dg_mu.copy_from(&dg);
@@ -1081,7 +1089,7 @@ where
         let dl_p = output_derivative(eqn, lanes, t, y_p, &zeta, tau);
         dl.for_each_batch([&dl_m, &dl_p], |dl, [m, p], lane| {
             let i = (lane / nk) % nchannels;
-            dl[0] = m[i] - p[i];
+            dl[0] = channel_output(m, i) - channel_output(p, i);
         });
     }
     // D_k α, in the entry `root_idx` of a root basis vector
@@ -1892,6 +1900,7 @@ mod tests {
         );
     }
 
+    /// There is one loss more than the outputs: it has no integral, so it is only its data.
     fn check_integral_with_data<D: HessModel>(
         name: &str,
         p: &[f64],
@@ -1901,7 +1910,7 @@ mod tests {
         let mut problem = model_problem::<D, M>(p, 1e-10, 1e-10);
         let nout = crate::Op::nout(&problem.eqn);
         let loss = Loss {
-            nloss: nout,
+            nloss: nout + 1,
             nout,
             curvature: 0.0,
         };
@@ -1909,17 +1918,16 @@ mod tests {
         problem.integrate_out = true;
         let integral = passes(&problem, &t_eval[t_eval.len() - 1..], None, max_steps, true);
         let both = passes(&problem, t_eval, Some(&loss), max_steps, true);
-        let add = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a + b).collect::<Vec<_>>();
-        for (((solver, both), (_, d)), (_, i)) in both.iter().zip(&data).zip(&integral) {
-            let sum = Pass {
-                grad: d.grad.iter().zip(&i.grad).map(|(a, b)| add(a, b)).collect(),
-                hess: d
-                    .hess
-                    .iter()
-                    .zip(&i.hess)
-                    .map(|(a, b)| a.iter().zip(b).map(|(a, b)| add(a, b)).collect())
-                    .collect(),
-            };
+        let add = |a: &mut Vec<f64>, b: &Vec<f64>| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        for (((solver, both), (_, mut sum)), (_, integral)) in both.iter().zip(data).zip(&integral)
+        {
+            assert_eq!((sum.grad.len(), integral.grad.len()), (nout + 1, nout));
+            for (a, b) in sum.grad.iter_mut().zip(&integral.grad) {
+                add(a, b);
+            }
+            for (a, b) in sum.hess.iter_mut().zip(&integral.hess) {
+                a.iter_mut().zip(b).for_each(|(a, b)| add(a, b));
+            }
             assert_pass_close(&format!("{name} {solver}"), both, &sum, 1e-5);
         }
     }
@@ -2171,6 +2179,13 @@ mod tests {
         check_integrate_out_fd::<LogisticDaeRoot>("stop dae integral", &RESET_P, &[2.0], 1e-3);
     }
 
+    /// As [logistic_integrate_out_with_data_is_the_sum], for a solve with resets.
+    #[test]
+    fn reset_integrate_out_with_data_is_the_sum() {
+        check_integral_with_data::<LogisticReset>("reset", &RESET_P, &RESET_T_EVAL, None);
+        check_integral_with_data::<LogisticDaeReset>("reset dae", &RESET_P, &RESET_T_EVAL, None);
+    }
+
     /// As [logistic_integrate_out_with_data_is_the_sum], for a solve that stops at a root.
     #[test]
     fn stop_integrate_out_with_data_is_the_sum() {
@@ -2214,7 +2229,7 @@ mod tests {
         assert_pass_close("data before the stop", &pass, &expected, 1e-4);
     }
 
-    /// The data after the stop column is not used.
+    /// The data after the stop column is not used, also not for the scale of the adjoint `atol`.
     #[test]
     fn stop_with_data_after_stop_column() {
         let loss = Loss {
@@ -2222,10 +2237,10 @@ mod tests {
             nout: 1,
             curvature: 1.0,
         };
-        let g = [vec![1.1], vec![1.3], vec![1.6], vec![7.0]];
+        let g = [vec![1.1], vec![1.3], vec![1.6], vec![1e6]];
         let expected = stop_pass(&STOP_T_EVAL, &STOP_T_EVAL, &loss, &g[..3]);
         let pass = stop_pass(&STOP_T_EVAL, &[0.2, 0.4, 2.0, 3.0], &loss, &g);
-        assert_pass_close("data after the stop column", &pass, &expected, 1e-6);
+        assert_pass_close("data after the stop column", &pass, &expected, 1e-12);
     }
 
     /// The dense solve with the checkpoints of the sensitivities writes the stop column, and

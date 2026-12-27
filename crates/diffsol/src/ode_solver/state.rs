@@ -331,6 +331,13 @@ where
     c
 }
 
+/// The value of the integrated output for adjoint channel `i`: entry `i` of the output `u`, or 0
+/// if the output has no entry `i`. There can be more channels than outputs (the losses of the
+/// data), and the adjoint equations then have no integral term for the other channels.
+pub(crate) fn channel_output<T: Scalar>(u: &[T], i: usize) -> T {
+    u.get(i).copied().unwrap_or_else(T::zero)
+}
+
 /// The root basis vector of the adjoint correction at a reset (see
 /// [StateRefMut::apply_reset_with_adjoint]), one lane per adjoint channel (lane `b * I + i` for
 /// output `i` of batch `b`): entry `root_idx` is
@@ -362,7 +369,8 @@ where
             |basis, [lambda, c, d, l_minus, l_plus], lane| {
                 // `lane % nchannels` is the output channel of the lane
                 let i = lane % nchannels;
-                basis[root_idx] = (dot(lambda, c) + l_minus[i] - l_plus[i]) / d[0];
+                let dl = channel_output(l_minus, i) - channel_output(l_plus, i);
+                basis[root_idx] = (dot(lambda, c) + dl) / d[0];
             },
         );
     } else {
@@ -1884,13 +1892,9 @@ impl<V: Vector> StateRefMut<'_, V> {
                 Some(out_op) => out_op.call(forward.y, forward.t),
                 None => forward.y.clone(),
             };
-            assert!(
-                nchannels <= out.len(),
-                "the integral term needs one output for each adjoint channel"
-            );
             // output `i` for channel `i`, as in the adjoint equations
             root_basis.for_each_batch([&out, &d], |basis, [out, d], lane| {
-                basis[root_idx] += out[lane % nchannels] / d[0];
+                basis[root_idx] += channel_output(out, lane % nchannels) / d[0];
             });
         }
 
