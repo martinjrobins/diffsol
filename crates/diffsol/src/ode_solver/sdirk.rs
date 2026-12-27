@@ -900,7 +900,20 @@ where
     }
 
     fn state_mut_back(&mut self, t: Eqn::T) -> Result<(), DiffsolError> {
-        self.rk.state_mut_back(t)
+        self.rk.state_mut_back(t)?;
+        // make the interpolated state consistent, as for BDF
+        if self.op.is_some() {
+            let problem = self.rk.problem();
+            let mut state = self.rk.state_mut().as_mut();
+            state.set_consistent::<LS, _>(problem)?;
+            if let Some(s_op) = self.s_op.as_mut() {
+                state.set_consistent_augmented::<LS, _, _>(problem, s_op.eqn_mut())?;
+            }
+            if let Some(s2_op) = self.s2_op.as_mut() {
+                state.set_consistent_augmented2::<LS, _, _>(problem, s2_op.eqn_mut())?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -1,11 +1,11 @@
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
-    CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver,
-    Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpSensAdjoint,
-    NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverMethod,
-    OdeSolverState, OdeSolverStopReason, Op, Scalar, SegmentEnd, StateRef, Vector, VectorIndex,
-    VectorView, VectorViewMut,
+    CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp,
+    LinearSolver, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpHessianAdjoint,
+    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar,
+    SegmentEnd, StateRef, Vector, VectorIndex, VectorView, VectorViewMut,
 };
 
 use crate::ode_equations::sens2_equations::{
@@ -473,6 +473,27 @@ where
             Other,
             "Number of solution timepoints does not match number of columns in gradient"
         ));
+    }
+
+    // the adjoint equations are `Mᵀλ' = ...`, with no `Ṁᵀλ` term, and the jumps take `M` as
+    // constant: refuse a mass matrix that depends on time. `Ṁ x` is exactly 0 for a constant
+    // operator (also with the finite-difference default of `time_partial_inplace`). A mass
+    // matrix that depends on the parameters cannot be found here; it is not supported either.
+    if let Some(mass) = solver.problem().eqn.mass() {
+        let (t0, _) = solver.augmented_eqn().unwrap().checkpointing_bounds(0);
+        let t1 = solver.state().t;
+        let ctx = solver.problem().eqn.context().clone();
+        let x = Eqn::V::from_element(mass.nstates(), Eqn::T::one(), ctx.clone());
+        let mut mdot = Eqn::V::zeros(mass.nout(), ctx);
+        for t in [t0, t1] {
+            mass.time_partial_inplace(&x, t, &mut mdot);
+            if mdot.norm(1) != Eqn::T::zero() {
+                return Err(ode_solver_error!(
+                    Other,
+                    "The adjoint does not support a mass matrix that depends on time"
+                ));
+            }
+        }
     }
 
     Ok(have_neqn)
@@ -1346,6 +1367,40 @@ mod terminal_root_tests {
 
     terminal_root_tests!(bdf, bdf, bdf_sens, bdf_solver_adjoint);
     terminal_root_tests!(esdirk34, esdirk34, esdirk34_sens, esdirk34_solver_adjoint);
+}
+
+/// The adjoint does not support a mass matrix that depends on time: the backward pass must
+/// return an error before it solves the adjoint equations. (The second-order pass calls the
+/// same check first.)
+#[cfg(test)]
+mod time_dependent_mass_tests {
+    use crate::{
+        ode_equations::test_models::exponential_decay::exponential_decay_problem_adjoint_with_time_dependent_mass,
+        AdjointOdeSolverMethod, DefaultDenseMatrix, DefaultSolver, Matrix, MatrixCommon,
+        NalgebraMat, OdeSolverMethod,
+    };
+
+    type M = NalgebraMat<f64>;
+    type Dense = <<M as MatrixCommon>::V as DefaultDenseMatrix>::M;
+    type Ls = <M as DefaultSolver>::LS;
+
+    #[test]
+    fn adjoint_refuses_time_dependent_mass() {
+        let problem = exponential_decay_problem_adjoint_with_time_dependent_mass::<M>();
+        let t_eval = [1.0, 2.0];
+        let mut solver = problem.bdf::<Ls>().unwrap();
+        let (path, ys, _) = solver
+            .solve_dense_with_checkpointing(&t_eval, None)
+            .unwrap();
+        let adjoint = problem
+            .bdf_solver_adjoint::<Ls, _>(path, Some(solver), Some(1))
+            .unwrap();
+        let dgdu = Dense::zeros(ys.nrows(), t_eval.len(), Default::default());
+        let Err(err) = adjoint.solve_adjoint_backwards_pass(&t_eval, &[&dgdu]) else {
+            panic!("the backward pass must fail");
+        };
+        assert!(err.to_string().contains("depends on time"), "{err}");
+    }
 }
 
 /// Tests of the adjoint resets and the stop-time correction with a mass matrix: with no

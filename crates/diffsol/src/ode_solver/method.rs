@@ -277,6 +277,12 @@ where
     /// `integrate_out` is set) `g` to that time and writing them into the current state.
     /// If the state contains sensitivity vectors they are also interpolated to time `t`.
     /// This is typically called after a root is found to pin the state to the root time.
+    ///
+    /// If the solver integrates the main equations, the state is then made consistent (see
+    /// [`StateRefMut::set_consistent`] and [`StateRefMut::set_consistent_augmented`]): the
+    /// solver restarts from this state, and a reset or a stop at a root reads it. Thus `dy` (and
+    /// `ds`) are the values of the equations at the interpolated `y` (and `s`), not the
+    /// derivatives of the interpolant, and for a DAE the algebraic states are solved again.
     fn state_mut_back(&mut self, t: Eqn::T) -> Result<(), DiffsolError>;
 
     /// Apply the problem's configured reset operator to the current state.
@@ -1255,6 +1261,80 @@ mod test {
         OdeEquations, OdeSolverMethod, OdeSolverStopReason, Op, SensitivitiesOdeSolverMethod,
         Solution, Vector, VectorView,
     };
+
+    /// The state at the end of each segment before a reset (the solver state moved back to the
+    /// root with [OdeSolverMethod::state_mut_back]) is consistent: to make it consistent again
+    /// changes nothing. For an ODE `dy = f(y)` and `ds = f_y s + f_p` (not the derivatives of
+    /// the interpolant); for a DAE also the algebraic states, and their sensitivities, satisfy the
+    /// constraints.
+    mod root_state_consistent {
+        use crate::{
+            ode_equations::test_models::hessian_models::{
+                model_problem, HessModel, LogisticDaeReset, LogisticReset, ModelEqn,
+            },
+            DefaultSolver, NalgebraMat, OdeSolverProblem, OdeSolverState, SensEquations,
+            SensitivitiesOdeSolverMethod, Vector,
+        };
+
+        type M = NalgebraMat<f64>;
+        type Ls = <M as DefaultSolver>::LS;
+        const P: [f64; 3] = [2.0, 2.0, 1.0];
+        const T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
+
+        fn check<'a, D: HessModel, S>(
+            name: &str,
+            problem: &'a OdeSolverProblem<ModelEqn<D, M>>,
+            mut solver: S,
+        ) where
+            S: SensitivitiesOdeSolverMethod<'a, ModelEqn<D, M>>,
+        {
+            let (path, _, _) = solver
+                .solve_dense_with_sens_checkpointing(&T_EVAL, None)
+                .unwrap();
+            // the resets of the models are at t ≈ 0.605, 1.222 and 1.827
+            assert_eq!(path.len(), 4, "{name}");
+            let mut sens_eqn = SensEquations::new(problem).unwrap();
+            for seg in &path[..path.len() - 1] {
+                let minus = seg.last_checkpoint();
+                let mut fixed = minus.clone();
+                let mut state = fixed.as_mut();
+                state.set_consistent::<Ls, _>(problem).unwrap();
+                state
+                    .set_consistent_augmented::<Ls, _, _>(problem, &mut sens_eqn)
+                    .unwrap();
+                let (a, b) = (minus.as_ref(), fixed.as_ref());
+                for (field, x, y) in [
+                    ("y", a.y, b.y),
+                    ("dy", a.dy, b.dy),
+                    ("s", a.s, b.s),
+                    ("ds", a.ds, b.ds),
+                ] {
+                    let err = (x.clone() - y).norm(1);
+                    assert!(err < 1e-10, "{name} t = {}: {field} moves by {err:e}", a.t);
+                }
+            }
+        }
+
+        fn check_all<D: HessModel>(name: &str) {
+            let problem = model_problem::<D, M>(&P, 1e-6, 1e-6);
+            check(name, &problem, problem.bdf_sens::<Ls>().unwrap());
+            check(name, &problem, problem.tr_bdf2_sens::<Ls>().unwrap());
+            check(name, &problem, problem.esdirk34_sens::<Ls>().unwrap());
+            if D::mass_diag::<f64>().is_none() {
+                check(name, &problem, problem.tsit45_sens().unwrap());
+            }
+        }
+
+        #[test]
+        fn ode() {
+            check_all::<LogisticReset>("LogisticReset");
+        }
+
+        #[test]
+        fn dae() {
+            check_all::<LogisticDaeReset>("LogisticDaeReset");
+        }
+    }
 
     /// With no output function, the integrated output is the integral of the state, for every
     /// method.
