@@ -1632,6 +1632,20 @@ where
         // the differences are for the old step, and the state is no longer the end of the
         // recorded step
         state.invalidate_diffs();
+        // the interpolated derivatives are less accurate than the values, and the interpolated
+        // algebraic states do not satisfy the constraints exactly: the solver restarts from
+        // here (and a reset or a stop reads this state), so make it consistent
+        if self.op.is_some() {
+            let problem = self.ode_problem;
+            let mut state = self.state.as_mut();
+            state.set_consistent::<LS, _>(problem)?;
+            if let Some(s_op) = self.s_op.as_mut() {
+                state.set_consistent_augmented::<LS, _, _>(problem, s_op.eqn_mut())?;
+            }
+            if let Some(s2_op) = self.s2_op.as_mut() {
+                state.set_consistent_augmented2::<LS, _, _>(problem, s2_op.eqn_mut())?;
+            }
+        }
         Ok(())
     }
 

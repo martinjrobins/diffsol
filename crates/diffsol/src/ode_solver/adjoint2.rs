@@ -13,19 +13,23 @@ use crate::{
     },
     ode_solver::adjoint::{
         cost_gradient_scale, scale_atol, scatter_channels, solve_adjoint_backwards_segment,
-        validate_adjoint_backwards_inputs, IntegrateDeltaG,
+        validate_adjoint_backwards_inputs, IntegrateDeltaG, ProjectionScratch,
     },
     ode_solver::state::{
-        adjoint_reset_root_basis, dot, flow_time_derivative, reset_correction,
-        root_flow_denominator,
+        adjoint_reset_root_basis, consistent_sens_rates, dot, reset_correction,
+        root_flow_denominator, AdjointResetJump,
     },
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
     AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
-    DenseMatrix, ExplicitRk, LinearSolver, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint,
-    NonLinearOpSensHessianAdjoint, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod,
-    OdeSolverState, Op, Sdirk, StateRef, StateRefMut, Vector, VectorIndex, VectorRef,
+    DenseMatrix, ExplicitRk, LinearOp, LinearSolver, Matrix, MatrixCommon, NonLinearOp,
+    NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens,
+    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Sdirk,
+    SensEquations, StateRef, StateRefMut, Vector, VectorIndex, VectorRef,
 };
+
+/// The linear solver of the reset jumps of the backward pass.
+type JumpLs<Eqn> = <<Eqn as Op>::M as DefaultSolver>::LS;
 
 /// A solver of the first-order adjoint equations ([`AdjointEquations`]) and the second-order
 /// adjoint equations ([`Adjoint2Equations`]) backwards in time, for Hessian-vector products of a
@@ -78,11 +82,13 @@ where
     /// second-order adjoints at each reset (see [crate::StateRefMut::apply_reset_with_adjoint]
     /// for the first-order jump).
     ///
+    /// The problem can have a mass matrix, also with algebraic states (a DAE), for the data
+    /// jumps and the resets, as the first-order pass. The mass matrix must be constant: it must
+    /// not depend on the parameters or on time.
+    ///
     /// # Errors
     /// As [AdjointOdeSolverMethod::solve_adjoint_backwards_pass], and also if the shapes of
-    /// `d2gdu2_eval` are not correct, if the forward solve stopped at a root, if the problem is
-    /// a DAE with algebraic states, or if the forward solve applied resets and the problem has a
-    /// mass matrix.
+    /// `d2gdu2_eval` are not correct, or if the forward solve stopped at a root.
     #[allow(clippy::type_complexity)]
     fn solve_adjoint2_backwards_pass(
         mut self,
@@ -244,19 +250,6 @@ where
             "The second-order adjoint does not support a forward solve that stops at a root"
         ));
     }
-    if checkpointing_len > 1 && eqn.mass().is_some() {
-        return Err(ode_solver_error!(MassMatrixNotSupported));
-    }
-    if eqn.mass().is_some() {
-        let mass = solver.mass().unwrap();
-        let (algebraic, _) = mass.partition_indices_by_zero_diagonal();
-        if algebraic.len() > 0 {
-            return Err(ode_solver_error!(
-                Other,
-                "The second-order adjoint does not support DAEs with algebraic states"
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -273,8 +266,28 @@ where
 ///
 /// With no output function, `g = y`: `dg_jk = s_k`, `μ_ik += M^{-1} D2_ij s_k`, and `dq_ik` does
 /// not change.
+///
+/// For a DAE with algebraic states, the jump `v2` of `Mᵀμ` above is moved onto the differential
+/// states as for the first-order jump (see [crate::ode_solver::adjoint::AdjointMassProjection]),
+/// and this jump is the derivative of the first-order jump along `(s_k, v_k)`. With `A = -f_yᵀ`
+/// and `ν = A_aa⁻¹ v_a` the impulse of the first-order jump on `λ_a`, `D_k A ν = H_k ν =
+/// -(f_yy[s_k] + f_yp[v_k])ᵀ ν`, so:
+///
+/// ```text
+/// v2'    = v2 - H_k ν
+/// μ_d   += M_dd⁻ᵀ (v2'_d - A_da A_aa⁻¹ v2'_a)
+/// dq_ik += F_{p,a}ᵀ A_aa⁻¹ v2'_a + (f_py[s_k] + f_pp[v_k])ᵀ ν
+/// ```
+///
+/// (`M` must not depend on `p` or `t`.) The algebraic part of `μ` is then solved again.
 struct IntegrateDeltaG2<M: Matrix, LS: LinearSolver<M>> {
     first: IntegrateDeltaG<M, LS>,
+    /// the scratch buffers of the projection, and `ν`, in the lanes of `μ`
+    scratch_mu: ProjectionScratch<M::V>,
+    nu_mu: M::V,
+    /// the direction `v_k` of each lane of `μ` (a copy, so that the state can change while it
+    /// is used)
+    v_mu: M::V,
     /// the forward sensitivities, one lane per (batch, direction)
     s_dir: M::V,
     /// `dg`, and a temporary, one lane per (batch, direction)
@@ -319,8 +332,18 @@ where
         let lanes = solver.adjoint2_eqn().lanes();
         let dir_ctx = lanes.sens_directions().context().clone();
         let mu = |n| lanes.zeros(n);
+        let scratch_mu = first.projection().scratch(lanes.context().clone());
+        // ν is only there with algebraic states
+        let nu_len = if first.algebraic_multiplier().is_some() {
+            nstates
+        } else {
+            0
+        };
         Ok(Self {
             first,
+            scratch_mu,
+            nu_mu: mu(nu_len),
+            v_mu: lanes.directions().clone(),
             s_dir: M::V::zeros(nstates, dir_ctx.clone()),
             dg_dir: M::V::zeros(nout, dir_ctx.clone()),
             tmp_dir: M::V::zeros(nout, dir_ctx),
@@ -358,10 +381,11 @@ where
 
         let t = solver.state().t;
         let one = M::T::one();
-        let has_out = {
+        let eqn = &solver.problem().eqn;
+        // `true` if there is an impulse ν (then it is in `nu_mu`)
+        let has_nu = {
             let aug_eqn = solver.augmented_eqn().unwrap();
             aug_eqn.interpolate_forward_sens(t, &mut self.s_dir)?;
-            let eqn = aug_eqn.eqn();
             let out = eqn.out();
             let lanes = solver.adjoint2_eqn().lanes();
             let nchannels = lanes.nchannels();
@@ -400,7 +424,7 @@ where
             match out.as_ref() {
                 Some(out) => {
                     // the sign rule: the adjoint methods return the negative transpose, so
-                    // inc_mu = -(jump of μ before the mass solve) and inc_p = -(jump of dq)
+                    // inc_mu = -(jump of Mᵀμ) before the scale, and inc_p = -(jump of dq)
                     out.jac_transpose_mul_inplace(x, t, &self.w_mu, &mut self.inc_mu);
                     out.hess_transpose_mul_inplace(
                         x,
@@ -422,23 +446,38 @@ where
                         &mut self.tmp_p,
                     );
                     self.inc_p.add_assign(&self.tmp_p);
+                }
+                // with no output function g = y, and dq does not change
+                None => self.inc_mu.copy_from(&self.w_mu),
+            }
+
+            // the impulse ν of the first-order jump on λ_a, in the lanes of μ
+            match self.first.algebraic_multiplier() {
+                Some(nu) => {
+                    lanes.gather_lambda(nu, &mut self.nu_mu);
                     true
                 }
-                None => {
-                    self.inc_mu.copy_from(&self.w_mu);
-                    false
-                }
+                None => false,
             }
         };
-        // with a mass matrix (no algebraic states), the jump of μ is M^{-T} times the jump of
-        // M^T μ, with the factorisation of the first-order jump
-        self.first.mass_solve_in_place(&mut self.inc_mu)?;
+        let has_out = eqn.out().is_some();
+        // move the jump of Mᵀμ onto μ (a data time does not depend on p: no time term), with
+        // the factorisation of the first-order jump
         let state = solver.state_mut();
-        state.s2.add_assign(&self.inc_mu);
         if has_out {
             state.sg2.sub_assign(&self.inc_p);
         }
-        Ok(())
+        self.first.projection().project_add2(
+            &mut self.scratch_mu,
+            &mut self.inc_mu,
+            has_nu.then_some(&self.nu_mu),
+            (&self.s_mu, &self.v_mu, None),
+            state.s2,
+            state.sg2,
+            &eqn.rhs(),
+            self.first.forward_state(),
+            t,
+        )
     }
 }
 
@@ -470,6 +509,22 @@ where
 /// running-cost terms `l` are only there if the problem integrates its output. Then `ds`, `ds2`
 /// and the derivatives of the outputs are calculated again.
 ///
+/// With a mass matrix `M` (constant, and not a function of `p`), the adjoint pairs with the
+/// sensitivities through `Mᵀλ`. Thus `λ⁺`, `μ⁺` and `λ̇±` above are `Mᵀλ⁺`, `Mᵀμ⁺` and `Mᵀλ̇±`
+/// (the adjoint rhs, with the algebraic rows 0), `ṡ±` and `ÿ±` are the consistent derivatives,
+/// and the result `W` of the formula for `μ⁻` is the jump of `Mᵀμ⁻`. The first-order jump moves
+/// `w` onto the differential states at `y⁻`, with the impulse `ν = A_aa⁻¹ w_a` on `λ_a` (see
+/// [crate::StateRefMut::apply_reset_with_adjoint_mass]). The second-order jump is the derivative
+/// of this along `ξ_k` (the point `(y⁻(τ(p)), p, τ(p))` of the projection moves with `p`):
+///
+/// ```text
+/// W'   = W - H̃_k ν,          H̃_k ν = -(f_yy[ξ_k] + f_yp[v_k] + τ_k f_yt)ᵀ ν
+/// μ⁻_d = M_dd⁻ᵀ (W'_d - A_da A_aa⁻¹ W'_a)
+/// Δdq += F_{p,a}ᵀ A_aa⁻¹ W'_a + (f_py[ξ_k] + f_pp[v_k] + τ_k f_pt)ᵀ ν
+/// ```
+///
+/// and the algebraic part of `μ⁻` is solved again.
+///
 /// Call this after the first-order adjoint equations have popped the segment after the reset.
 fn apply_reset2_with_adjoint<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
@@ -479,6 +534,7 @@ fn apply_reset2_with_adjoint<'a, Eqn, Solver, AdjointSolver>(
 ) -> Result<(), DiffsolError>
 where
     Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    Eqn::M: DefaultSolver,
     Solver: OdeSolverMethod<'a, Eqn>,
     AdjointSolver: Adjoint2OdeSolverMethod<'a, Eqn, Solver>,
 {
@@ -519,22 +575,12 @@ where
         "second-order reset adjoint correction",
     )?;
     let c = reset_correction(&reset, t, y_m, f_m, f_p);
-    // ṡ = f_y s + f_p v and ÿ = f_y f + f_t
-    let sdot = |y: &Eqn::V, s: &Eqn::V| {
-        let mut sdot = Eqn::V::zeros(nstates, dir_ctx.clone());
-        let mut tmp = Eqn::V::zeros(nstates, dir_ctx.clone());
-        rhs.jac_mul_inplace(y, t, s, &mut sdot);
-        rhs.sens_mul_inplace(y, t, &v_dir, &mut tmp);
-        sdot += &tmp;
-        sdot
-    };
-    let ydd = |y: &Eqn::V, f: &Eqn::V| {
-        let mut ydd = Eqn::V::zeros(nstates, f.context().clone());
-        flow_time_derivative(eqn, y, t, f, &mut ydd);
-        ydd
-    };
-    let (sdot_m, sdot_p) = (sdot(y_m, s_m), sdot(y_p, s_p));
-    let (ydd_m, ydd_p) = (ydd(y_m, f_m), ydd(y_p, f_p));
+    // the consistent ṡ (f_y s + f_p v with no mass matrix) and ÿ (f_y f + f_t) on each side
+    let mut sens_eqn = SensEquations::new(problem)?;
+    let (sdot_m, ydd_m) =
+        consistent_sens_rates::<JumpLs<Eqn>, _>(problem, &mut sens_eqn, &fwd_minus)?;
+    let (sdot_p, ydd_p) =
+        consistent_sens_rates::<JumpLs<Eqn>, _>(problem, &mut sens_eqn, &fwd_plus)?;
     // τ_k = -(r_y s⁻_k + r_p v_k) / d
     let mut root_s = Eqn::V::zeros(nroots, dir_ctx.clone());
     let mut tmp_root = Eqn::V::zeros(nroots, dir_ctx.clone());
@@ -555,6 +601,21 @@ where
         e.for_each_batch([], |e, [], lane| e[lane % nchannels] = one);
         e
     });
+    // the adjoint mass matrix Mᵀ, and the algebraic states (rows of Mᵀλ̇ that are 0)
+    let mass_t = solver.augmented_eqn().unwrap().mass().map(|m| m.matrix(t));
+    let algebraic = mass_t
+        .as_ref()
+        .map(|m| m.partition_indices_by_zero_diagonal().0)
+        .filter(|a| a.len() > 0);
+    let apply_mass_t = |x: &Eqn::V| match mass_t.as_ref() {
+        Some(m) => {
+            let mut y = Eqn::V::zeros(x.len(), x.context().clone());
+            m.gemv(one, x, Eqn::T::zero(), &mut y);
+            y
+        }
+        None => x.clone(),
+    };
+    // `Mᵀλ̇`: the rhs of the first-order adjoint equations with its algebraic rows set to 0
     let adjoint_rhs = |y: &Eqn::V, lambda: &Eqn::V| {
         let mut ldot = Eqn::V::zeros(nstates, aug_ctx.clone());
         let mut qdot = Eqn::V::zeros(nparams, aug_ctx.clone());
@@ -574,13 +635,18 @@ where
                 None => ldot -= e,
             }
         }
+        if let Some(algebraic) = algebraic.as_ref() {
+            ldot.assign_at_indices(algebraic, Eqn::T::zero());
+        }
         (ldot, qdot)
     };
 
-    // the values before the first-order jump changes λ
+    // the values before the first-order jump changes λ; Mᵀλ⁺ and Mᵀμ⁺ pair with the
+    // sensitivities
     let lambda_p = solver.state().s.clone();
-    let mu_p = solver.state().s2.clone();
+    let mu_p = apply_mass_t(solver.state().s2);
     let (ldot_p, qdot_p) = adjoint_rhs(y_p, &lambda_p);
+    let lambda_p = apply_mass_t(&lambda_p);
     // entry `root_idx` is α
     let alpha = adjoint_reset_root_basis(
         eqn,
@@ -592,12 +658,23 @@ where
         integrate_out,
     );
 
-    solver.apply_reset_with_adjoint(root_idx, fwd_minus, fwd_plus)?;
+    // the first-order jump, with the impulse ν on λ_a and the projection at y⁻
+    let AdjointResetJump { projection, nu } = {
+        let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
+        state.apply_reset_with_adjoint_mass_nu::<JumpLs<Eqn>, _, _>(
+            problem,
+            adjoint_eqn,
+            root_idx,
+            fwd_minus,
+            fwd_plus,
+        )?
+    };
     let lambda_m = solver.state().s.clone();
     let (ldot_m, qdot_m) = adjoint_rhs(y_m, &lambda_m);
 
     // all the values in the lanes of μ
     let lanes = solver.adjoint2_eqn().lanes();
+    let mu_ctx = lanes.context().clone();
     let (nk, v) = (lanes.ndirections(), lanes.directions());
     let lambda_lanes = |x: &Eqn::V| {
         let mut dst = lanes.zeros(x.len());
@@ -714,13 +791,28 @@ where
     ddq += &tmp_p;
     ddq.batched_axpy(&tau, &qdot_p, one);
     ddq.batched_axpy(&neg_tau, &qdot_m, one);
+    let nu = nu.map(|nu| lambda_lanes(&nu));
+    let v = v.clone();
 
-    // the derivatives of μ (and its output) at the new state, for the earlier segment
+    // μ⁻ from the jump of Mᵀμ⁻, with the derivative of the projection along ξ (the point
+    // (y⁻(τ(p)), p, τ(p)) moves with p), then the derivatives of μ (and its output) at the new
+    // state, for the earlier segment
+    let mut scratch = projection.scratch(mu_ctx);
     let (mut state, _, adjoint2_eqn) = solver.state_and_adjoint_eqns_mut();
-    state.s2.copy_from(&mu_m);
+    state.s2.fill(Eqn::T::zero());
     state.sg2.add_assign(&ddq);
-    state.set_consistent_augmented2_without_mass(adjoint2_eqn);
-    Ok(())
+    projection.project_add2(
+        &mut scratch,
+        &mut mu_m,
+        nu.as_ref(),
+        (&xi, &v, Some(&tau)),
+        state.s2,
+        state.sg2,
+        &rhs,
+        y_m,
+        t,
+    )?;
+    state.set_consistent_augmented2::<JumpLs<Eqn>, _, _>(problem, adjoint2_eqn)
 }
 
 impl<'a, M, Eqn, LS, Solver> Adjoint2OdeSolverMethod<'a, Eqn, Solver>
@@ -809,8 +901,9 @@ mod tests {
         ode_equations::test_models::{
             ad_test_model::ad_test_problem,
             hessian_models::{
-                model_problem, HessModel, Logistic, LogisticReset, LogisticResetFd,
-                LogisticResetQuad, LogisticRoot, ModelEqn, Robertson,
+                model_problem, HessModel, Logistic, LogisticDaeReset, LogisticReset,
+                LogisticResetFd, LogisticResetMass, LogisticResetQuad, LogisticRoot, ModelEqn,
+                Robertson,
             },
         },
         Adjoint2OdeSolverMethod, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, Matrix,
@@ -1570,6 +1663,113 @@ mod tests {
         check_batched_with_seed_and_two_losses::<LogisticReset>(&RESET_P, &RESET_T_EVAL);
     }
 
+    /// A stiff DAE with an algebraic state and no output function: the data jumps move the
+    /// jumps of `Mᵀλ` and `Mᵀμ` onto the differential states (with the impulse `ν` on `λ_a`).
+    #[test]
+    fn robertson_dae() {
+        let p = [0.04, 1e4, 3e7];
+        // (at rtol 1e-8, atol 1e-12 the first-order pass of the DAE also takes too many steps)
+        let mut problem = model_problem::<Robertson<true>, M>(&p, 1e-6, 1e-10);
+        let ctx = problem.context().clone_with_nbatch(3).unwrap();
+        let seed = (0..3)
+            .flat_map(|k| (0..3).map(move |i| if i == k { p[k] } else { 0.0 }))
+            .collect();
+        problem.sens_seed = Some(<M as crate::MatrixCommon>::V::from_vec(seed, ctx));
+        check(
+            "robertson dae",
+            problem,
+            &[0.4, 4.0, 40.0, 400.0],
+            1,
+            None,
+            false,
+            1e-3,
+        );
+    }
+
+    /// Resets with a mass matrix (and no algebraic states).
+    #[test]
+    fn logistic_reset_mass_matches_forward_second_order() {
+        let problem = model_problem::<LogisticResetMass, M>(&RESET_P, 1e-10, 1e-10);
+        check(
+            "logistic reset mass",
+            problem,
+            &RESET_T_EVAL,
+            1,
+            None,
+            false,
+            5e-5,
+        );
+    }
+
+    /// Resets in a DAE whose root and reset depend on the algebraic state, with a loss on both
+    /// states (so `ν` is not zero at the data and at the resets), and two losses.
+    #[test]
+    fn logistic_dae_reset_matches_forward_second_order() {
+        let problem = model_problem::<LogisticDaeReset, M>(&RESET_P, 1e-10, 1e-10);
+        check(
+            "logistic dae reset",
+            problem,
+            &RESET_T_EVAL,
+            2,
+            None,
+            false,
+            1e-4,
+        );
+    }
+
+    /// As [logistic_dae_reset_matches_forward_second_order], with checkpoints at each step.
+    #[test]
+    fn logistic_dae_reset_with_replay() {
+        let problem = model_problem::<LogisticDaeReset, M>(&RESET_P, 1e-10, 1e-10);
+        check(
+            "logistic dae reset replay",
+            problem,
+            &RESET_T_EVAL,
+            1,
+            Some(2),
+            false,
+            1e-4,
+        );
+    }
+
+    /// The integral of the output with resets and a mass matrix: [LogisticResetMass] has the
+    /// solution and the output of [LogisticReset], so the gradients and `H v` must be the same.
+    #[test]
+    fn logistic_reset_mass_integrate_out_matches_no_mass() {
+        let t = [2.1];
+        let mut expected = model_problem::<LogisticReset, M>(&RESET_P, 1e-10, 1e-10);
+        expected.integrate_out = true;
+        let expected = passes(&expected, &t, None, None, false).remove(0).1;
+        let mut problem = model_problem::<LogisticResetMass, M>(&RESET_P, 1e-10, 1e-10);
+        problem.integrate_out = true;
+        for max_steps in [None, Some(2)] {
+            for (solver, pass) in passes(&problem, &t, None, max_steps, false) {
+                let n = format!("reset mass integrate_out {solver} {max_steps:?}");
+                assert_close(
+                    &format!("{n}: gradient"),
+                    &pass.grad[0],
+                    &expected.grad[0],
+                    1e-5,
+                );
+                for (k, h) in pass.hess[0].iter().enumerate() {
+                    assert_close(&format!("{n}: H v_{k}"), h, &expected.hess[0][k], 1e-5);
+                }
+            }
+        }
+    }
+
+    /// The integral of the states of a DAE with resets: `H v` against central differences of
+    /// the gradient of the first-order pass.
+    #[test]
+    fn logistic_dae_reset_integrate_out_matches_finite_differences() {
+        check_integrate_out_fd::<LogisticDaeReset>(
+            "dae reset integrate_out",
+            &RESET_P,
+            &[2.1],
+            1e-3,
+        );
+    }
+
     #[test]
     fn errors() {
         type L = Ls<LogisticEqn>;
@@ -1643,31 +1843,5 @@ mod tests {
             .expect("a replay solver without the sensitivities must fail")
             .to_string();
         assert!(err.contains("replay solver"), "{err}");
-
-        // a DAE with algebraic states
-        let problem = model_problem::<Robertson<true>, M>(&[0.04, 1e4, 3e7], 1e-8, 1e-8);
-        type LR =
-            Ls<crate::ode_equations::test_models::hessian_models::ModelEqn<Robertson<true>, M>>;
-        let mut solver = problem.bdf_sens::<LR>().unwrap();
-        let (path, ys, _) = solver
-            .solve_dense_with_sens_checkpointing(&t_eval, None)
-            .unwrap();
-        let loss = Loss {
-            nloss: 1,
-            nout: 3,
-            curvature: 1.0,
-        };
-        let ctx = *problem.context();
-        let dgdu = loss.dgdu_eval::<LogisticEqn>(&cols(&ys), &ctx);
-        let d2 = loss.d2gdu2_eval::<LogisticEqn>(t_eval.len(), &ctx);
-        let adjoint = problem
-            .bdf_solver_adjoint2::<LR, _>(path, Some(solver), Some(1))
-            .unwrap();
-        let err = adjoint
-            .solve_adjoint2_backwards_pass(&t_eval, &[&dgdu[0]], &[&d2[0]])
-            .err()
-            .expect("a DAE must fail")
-            .to_string();
-        assert!(err.contains("algebraic"), "{err}");
     }
 }

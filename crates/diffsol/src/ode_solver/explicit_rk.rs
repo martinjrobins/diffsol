@@ -387,7 +387,25 @@ where
     }
 
     fn state_mut_back(&mut self, t: Eqn::T) -> Result<(), DiffsolError> {
-        self.rk.state_mut_back(t)
+        self.rk.state_mut_back(t)?;
+        // make the interpolated derivatives consistent, as for BDF (the explicit solver has no
+        // mass matrix, so this needs no linear solve)
+        let integrate_main_eqn = self
+            .augmented_eqn
+            .as_ref()
+            .is_none_or(|aug| aug.integrate_main_eqn());
+        if integrate_main_eqn {
+            let problem = self.rk.problem();
+            let mut state = self.rk.state_mut().as_mut();
+            state.set_consistent_without_mass(problem);
+            if let Some(aug) = self.augmented_eqn.as_mut() {
+                state.set_consistent_augmented_without_mass(aug);
+            }
+            if let Some(aug2) = self.aug2.as_mut() {
+                state.set_consistent_augmented2_without_mass(aug2);
+            }
+        }
+        Ok(())
     }
 }
 

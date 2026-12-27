@@ -396,6 +396,51 @@ pub fn exponential_decay_problem_with_root<M: Matrix + 'static>(
     (problem, soln)
 }
 
+/// The mass matrix `(1 + t) I`, which depends on time.
+fn exponential_decay_time_dependent_mass<M: Matrix>(
+    x: &[M::T],
+    _p: &[M::T],
+    t: M::T,
+    beta: M::T,
+    y: &mut [M::T],
+) {
+    for (y, x) in y.iter_mut().zip(x.iter()) {
+        *y = (M::T::one() + t) * *x + beta * *y;
+    }
+}
+
+/// The problem of [exponential_decay_problem_adjoint] with a mass matrix that depends on time,
+/// which the adjoint does not support.
+pub fn exponential_decay_problem_adjoint_with_time_dependent_mass<M: Matrix + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>> {
+    OdeBuilder::<M>::new()
+        .p([0.1, 1.0])
+        .rhs_adjoint_implicit(
+            exponential_decay::<M>,
+            exponential_decay_jacobian::<M>,
+            exponential_decay_jacobian_adjoint_batched::<M>,
+            exponential_decay_sens_transpose_batched::<M>,
+        )
+        .mass_adjoint(
+            exponential_decay_time_dependent_mass::<M>,
+            exponential_decay_time_dependent_mass::<M>,
+        )
+        .init_adjoint(
+            exponential_decay_init::<M>,
+            exponential_decay_init_sens_adjoint_batched::<M>,
+            2,
+        )
+        .out_adjoint_implicit(
+            exponential_decay_out_batched::<M>,
+            exponential_decay_out_jac_mul_batched::<M>,
+            exponential_decay_out_adj_mul_batched::<M>,
+            exponential_decay_out_sens_adj_batched::<M>,
+            2,
+        )
+        .build()
+        .unwrap()
+}
+
 #[allow(clippy::type_complexity)]
 pub fn exponential_decay_problem_adjoint<M: Matrix>(
     use_error_control: bool,

@@ -1,12 +1,16 @@
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
-    CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver,
-    Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
+    CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp,
+    LinearSolver, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpHessianAdjoint,
+    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
     OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar,
     SegmentEnd, StateRef, Vector, VectorIndex, VectorView, VectorViewMut,
 };
 
+use crate::ode_equations::sens2_equations::{
+    hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul,
+};
 use diffsol_la::{LinearSolver as LaLinearSolver, MatrixLinearOp};
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, Deref, MulAssign, SubAssign};
@@ -471,6 +475,27 @@ where
         ));
     }
 
+    // the adjoint equations are `Mᵀλ' = ...`, with no `Ṁᵀλ` term, and the jumps take `M` as
+    // constant: refuse a mass matrix that depends on time. `Ṁ x` is exactly 0 for a constant
+    // operator (also with the finite-difference default of `time_partial_inplace`). A mass
+    // matrix that depends on the parameters cannot be found here; it is not supported either.
+    if let Some(mass) = solver.problem().eqn.mass() {
+        let (t0, _) = solver.augmented_eqn().unwrap().checkpointing_bounds(0);
+        let t1 = solver.state().t;
+        let ctx = solver.problem().eqn.context().clone();
+        let x = Eqn::V::from_element(mass.nstates(), Eqn::T::one(), ctx.clone());
+        let mut mdot = Eqn::V::zeros(mass.nout(), ctx);
+        for t in [t0, t1] {
+            mass.time_partial_inplace(&x, t, &mut mdot);
+            if mdot.norm(1) != Eqn::T::zero() {
+                return Err(ode_solver_error!(
+                    Other,
+                    "The adjoint does not support a mass matrix that depends on time"
+                ));
+            }
+        }
+    }
+
     Ok(have_neqn)
 }
 
@@ -535,16 +560,22 @@ struct PartitionInfo<I> {
 }
 
 /// The blocks of the adjoint Jacobian `A` for a DAE with algebraic states: `A_aa` (factorised)
-/// and `A_da`, with the partition of the states and the scratch buffers of the projection (one
-/// lane per adjoint channel).
+/// and `A_da`, with the partition of the states.
 struct AlgebraicBlocks<M: Matrix, LS: LinearSolver<M>> {
     jac_aa: BlockInfoSol<M, LS>,
     jac_ad: BlockInfo<M>,
     partition: PartitionInfo<<M::V as Vector>::Index>,
-    tmp_algebraic: M::V,
-    tmp_differential: M::V,
-    tmp_differential2: M::V,
-    tmp_nparams: M::V,
+}
+
+/// The scratch buffers of [AdjointMassProjection::project_add] and
+/// [AdjointMassProjection::project_add2], for the lanes of one context (for example one lane per
+/// adjoint channel). They are empty with no algebraic states.
+pub(crate) struct ProjectionScratch<V: Vector> {
+    tmp_algebraic: V,
+    tmp_differential: V,
+    tmp_differential2: V,
+    tmp_nstates: V,
+    tmp_nparams: V,
 }
 
 /// The change of the adjoint state `λ` (and of the parameter gradient `sg`) for a change `v` of
@@ -565,12 +596,17 @@ struct AlgebraicBlocks<M: Matrix, LS: LinearSolver<M>> {
 /// [Self::project_add] does not change the algebraic part of `λ`: make the state consistent
 /// after it (see [crate::StateRefMut::set_consistent_augmented]).
 ///
+/// The algebraic part of the change acts as an impulse `ν = A_aa⁻¹ v_a` on `λ_a`. The
+/// second-order adjoint uses `ν` (see [crate::Adjoint2OdeSolverMethod]): with algebraic states,
+/// `v` holds `ν` after [Self::project_add].
+///
 /// The data jumps of the adjoint backward pass ([IntegrateDeltaG]), the reset jump
 /// ([crate::StateRefMut::apply_reset_with_adjoint_mass]) and the stop-time correction
 /// ([crate::StateRefMut::state_mut_adjoint_terminal_root_mass]) use it.
 pub(crate) struct AdjointMassProjection<M: Matrix, LS: LinearSolver<M>> {
     mass_dd: Option<BlockInfoSol<M, LS>>,
     algebraic: Option<AlgebraicBlocks<M, LS>>,
+    nparams: usize,
 }
 
 impl<M, LS> AdjointMassProjection<M, LS>
@@ -580,15 +616,14 @@ where
 {
     /// Set up the block solvers from the structure of the adjoint mass matrix `mass` (`None`
     /// for no mass matrix) and, if it has algebraic states, of the adjoint Jacobian that
-    /// `jacobian` gives (it is not called otherwise). `aug_ctx` is the context of the adjoint
-    /// state: one batch lane per adjoint channel. The block solvers stay at the problem's batch
-    /// count and their factorisations are broadcast over the channels. Call [Self::update]
-    /// before the first [Self::project_add].
+    /// `jacobian` gives (it is not called otherwise). `nparams` is the number of parameters of
+    /// the forward equations. The block solvers stay at the problem's batch count and their factorisations are
+    /// broadcast over the lanes of the vectors: [Self::scratch] gives the scratch buffers for
+    /// the lanes of a context. Call [Self::update] before the first [Self::project_add].
     pub(crate) fn new<J>(
         mass: Option<&M>,
         jacobian: impl FnOnce() -> Result<J, DiffsolError>,
         nparams: usize,
-        aug_ctx: M::C,
     ) -> Result<Self, DiffsolError>
     where
         J: Deref<Target = M>,
@@ -597,6 +632,7 @@ where
             return Ok(Self {
                 mass_dd: None,
                 algebraic: None,
+                nparams,
             });
         };
         let (algebraic_indices, differential_indices) = mass.partition_indices_by_zero_diagonal();
@@ -622,10 +658,6 @@ where
                     block: ad,
                     src_indices: ad_idx,
                 },
-                tmp_algebraic: M::V::zeros(algebraic_indices.len(), aug_ctx.clone()),
-                tmp_differential: M::V::zeros(differential_indices.len(), aug_ctx.clone()),
-                tmp_differential2: M::V::zeros(differential_indices.len(), aug_ctx.clone()),
-                tmp_nparams: M::V::zeros(nparams, aug_ctx),
                 partition: PartitionInfo {
                     algebraic_indices,
                     differential_indices,
@@ -637,7 +669,31 @@ where
         Ok(Self {
             mass_dd: Some(mass_dd),
             algebraic,
+            nparams,
         })
+    }
+
+    /// The scratch buffers of [Self::project_add] for vectors with the lanes of `ctx`.
+    pub(crate) fn scratch(&self, ctx: M::C) -> ProjectionScratch<M::V> {
+        match self.algebraic.as_ref() {
+            Some(alg) => {
+                let p = &alg.partition;
+                let (na, nd) = (p.algebraic_indices.len(), p.differential_indices.len());
+                ProjectionScratch {
+                    tmp_algebraic: M::V::zeros(na, ctx.clone()),
+                    tmp_differential: M::V::zeros(nd, ctx.clone()),
+                    tmp_differential2: M::V::zeros(nd, ctx.clone()),
+                    tmp_nstates: M::V::zeros(na + nd, ctx.clone()),
+                    tmp_nparams: M::V::zeros(self.nparams, ctx),
+                }
+            }
+            None => ProjectionScratch::empty(ctx),
+        }
+    }
+
+    /// `true` if the adjoint mass matrix has algebraic states (then `ν` can be non-zero).
+    pub(crate) fn has_algebraic(&self) -> bool {
+        self.algebraic.is_some()
     }
 
     /// [Self::new], then [Self::update]: the solvers factorise `mass` and the Jacobian that
@@ -646,7 +702,6 @@ where
         mass: Option<&M>,
         jacobian: impl FnOnce() -> Result<M, DiffsolError>,
         nparams: usize,
-        aug_ctx: M::C,
     ) -> Result<Self, DiffsolError> {
         // the Jacobian that sets up the blocks is also the one to factorise
         let mut jac = None;
@@ -654,7 +709,6 @@ where
             mass,
             || -> Result<&M, DiffsolError> { Ok(jac.insert(jacobian()?)) },
             nparams,
-            aug_ctx,
         )?;
         if let Some(mass) = mass {
             projection.factorise(mass, jac.as_ref())?;
@@ -706,21 +760,17 @@ where
         Ok(())
     }
 
-    /// Apply `M_dd⁻ᵀ` (factorised by the last [Self::update]) to `x` in place. Does nothing if
-    /// there is no mass matrix.
-    pub(crate) fn mass_solve_in_place(&self, x: &mut M::V) -> Result<(), DiffsolError> {
-        match self.mass_dd.as_ref() {
-            Some(mass_dd) => Ok(mass_dd.solver.solve_in_place(x)?),
-            None => Ok(()),
-        }
-    }
-
     /// Add to `s` (the adjoint state) and `sg` (the parameter gradient) the change for the
-    /// change `v` of `Mᵀλ` (see [AdjointMassProjection]). `fwd_rhs` is the rhs of the forward
-    /// equations, and `y` and `t` the forward state and time of the factorisation. `v` is
-    /// used as scratch space: its value after the call is not specified.
+    /// change `v` of `Mᵀλ` (see [AdjointMassProjection]). `v`, `s` and `sg` have the lanes of
+    /// the context of `scratch` (see [Self::scratch]). `fwd_rhs` is the rhs of the forward
+    /// equations, and `y` and `t` the forward state and time of the factorisation. With
+    /// algebraic states, `v` holds `ν = A_aa⁻¹ v_a` in the algebraic entries and 0 in all the
+    /// others after the call; with no algebraic states its value after the call is not
+    /// specified.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_add<RhsOp>(
-        &mut self,
+        &self,
+        scratch: &mut ProjectionScratch<M::V>,
         v: &mut M::V,
         s: &mut M::V,
         sg: &mut M::V,
@@ -731,33 +781,34 @@ where
     where
         RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
     {
-        match (self.mass_dd.as_ref(), self.algebraic.as_mut()) {
+        let sc = scratch;
+        match (self.mass_dd.as_ref(), self.algebraic.as_ref()) {
             (Some(mass_dd), Some(alg)) => {
                 let p = &alg.partition;
-                alg.tmp_differential.gather(v, &p.differential_indices);
-                alg.tmp_algebraic.gather(v, &p.algebraic_indices);
+                sc.tmp_differential.gather(v, &p.differential_indices);
+                sc.tmp_algebraic.gather(v, &p.algebraic_indices);
 
                 // v_d - A_da A_aa⁻¹ v_a
-                alg.jac_aa.solver.solve_in_place(&mut alg.tmp_algebraic)?;
+                alg.jac_aa.solver.solve_in_place(&mut sc.tmp_algebraic)?;
                 alg.jac_ad.block.gemv(
                     -M::T::one(),
-                    &alg.tmp_algebraic,
+                    &sc.tmp_algebraic,
                     M::T::one(),
-                    &mut alg.tmp_differential,
+                    &mut sc.tmp_differential,
                 );
 
                 // λ_d += M_dd⁻ᵀ (v_d - A_da A_aa⁻¹ v_a)
-                mass_dd.solver.solve_in_place(&mut alg.tmp_differential)?;
-                alg.tmp_differential2.gather(s, &p.differential_indices);
-                alg.tmp_differential2.add_assign(&alg.tmp_differential);
-                alg.tmp_differential2.scatter(&p.differential_indices, s);
+                mass_dd.solver.solve_in_place(&mut sc.tmp_differential)?;
+                sc.tmp_differential2.gather(s, &p.differential_indices);
+                sc.tmp_differential2.add_assign(&sc.tmp_differential);
+                sc.tmp_differential2.scatter(&p.differential_indices, s);
 
-                // the parameter term of the algebraic constraint:
-                // sg += F_{p,a}ᵀ A_aa⁻¹ v_a = sg - (-F_pᵀ (A_aa⁻¹ v_a in the algebraic states))
+                // ν = A_aa⁻¹ v_a in the algebraic states, and the parameter term of the
+                // algebraic constraint: sg += F_{p,a}ᵀ ν = sg - (-F_pᵀ ν)
                 v.fill(M::T::zero());
-                alg.tmp_algebraic.scatter(&p.algebraic_indices, v);
-                fwd_rhs.sens_transpose_mul_inplace(y, t, v, &mut alg.tmp_nparams);
-                sg.sub_assign(&alg.tmp_nparams);
+                sc.tmp_algebraic.scatter(&p.algebraic_indices, v);
+                fwd_rhs.sens_transpose_mul_inplace(y, t, v, &mut sc.tmp_nparams);
+                sg.sub_assign(&sc.tmp_nparams);
             }
             (Some(mass_dd), None) => {
                 mass_dd.solver.solve_in_place(v)?;
@@ -766,6 +817,79 @@ where
             _ => s.add_assign(&*v),
         }
         Ok(())
+    }
+}
+
+impl<M, LS> AdjointMassProjection<M, LS>
+where
+    M: Matrix,
+    LS: LinearSolver<M>,
+{
+    /// The second-order jump: the derivative of [Self::project_add] along the direction
+    /// `(u, v)` in `(y, p)`, and `a` in time if the point of the projection moves with `p`
+    /// (`None` if it does not, as at a data time).
+    ///
+    /// `v2` is the jump of `Mᵀμ`, and `nu` is the impulse `ν` of the first-order jump on `λ_a`
+    /// (`None` with no algebraic states), in the lanes of `μ`. With `A = -f_yᵀ`, the derivative
+    /// of `A` along the direction gives `H ν = -(f_yy[u] + f_yp[v] + a f_yt)ᵀ ν`, and the
+    /// derivative of the parameter term `F_{p,a}ᵀ ν` gives `-Hᵖ ν = (f_py[u] + f_pp[v] +
+    /// a f_pt)ᵀ ν`. Thus:
+    ///
+    /// ```text
+    /// v2' = v2 - H ν
+    /// μ_d += M_dd⁻ᵀ (v2'_d - A_da A_aa⁻¹ v2'_a)
+    /// sg2 += F_{p,a}ᵀ A_aa⁻¹ v2'_a - Hᵖ ν
+    /// ```
+    ///
+    /// (`M` must not depend on `p` or `t`.) The other arguments are as for [Self::project_add].
+    /// The algebraic part of `μ` does not change: make the state consistent after this.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_add2<RhsOp>(
+        &self,
+        scratch: &mut ProjectionScratch<M::V>,
+        v2: &mut M::V,
+        nu: Option<&M::V>,
+        (u, v, a): (&M::V, &M::V, Option<&M::V>),
+        s2: &mut M::V,
+        sg2: &mut M::V,
+        rhs: &RhsOp,
+        y: &M::V,
+        t: M::T,
+    ) -> Result<(), DiffsolError>
+    where
+        RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>
+            + NonLinearOpHessianAdjoint<V = M::V, T = M::T, M = M>
+            + NonLinearOpSensHessianAdjoint<V = M::V, T = M::T, M = M>,
+    {
+        if let Some(nu) = nu {
+            debug_assert!(self.has_algebraic(), "ν needs algebraic states");
+            let (h, hp) = (&mut scratch.tmp_nstates, &mut scratch.tmp_nparams);
+            match a {
+                Some(a) => {
+                    hess_with_time_transpose_mul(rhs, y, t, nu, (u, v, a), h);
+                    sens_hess_with_time_transpose_mul(rhs, y, t, nu, (u, v, a), hp);
+                }
+                None => {
+                    rhs.hess_transpose_mul_inplace(y, t, nu, u, v, h);
+                    rhs.sens_hess_transpose_mul_inplace(y, t, nu, u, v, hp);
+                }
+            }
+            v2.sub_assign(&*h);
+            sg2.sub_assign(&*hp);
+        }
+        self.project_add(scratch, v2, s2, sg2, rhs, y, t)
+    }
+}
+
+impl<V: Vector> ProjectionScratch<V> {
+    fn empty(ctx: V::C) -> Self {
+        Self {
+            tmp_algebraic: V::zeros(0, ctx.clone()),
+            tmp_differential: V::zeros(0, ctx.clone()),
+            tmp_differential2: V::zeros(0, ctx.clone()),
+            tmp_nstates: V::zeros(0, ctx.clone()),
+            tmp_nparams: V::zeros(0, ctx),
+        }
     }
 }
 
@@ -791,6 +915,10 @@ pub(crate) fn scatter_channels<'b, V: Vector + 'b>(
 /// function), and `sg += g_pᵀ dgdu`. [AdjointMassProjection] then gives the jump of `λ`.
 pub(crate) struct IntegrateDeltaG<M: Matrix, LS: LinearSolver<M>> {
     projection: AdjointMassProjection<M, LS>,
+    scratch: ProjectionScratch<M::V>,
+    /// `true` if the problem has an output function: then `v` (and after the jump `ν`) is in
+    /// `tmp_nstates2`, else in `tmp_nout`
+    has_out: bool,
     /// the interpolated forward state, at the problem's batch count
     tmp_nstates: M::V,
     /// the jump `v` with an output function, one lane per adjoint channel
@@ -826,10 +954,11 @@ where
                     .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))
             },
             nparams,
-            aug_ctx.clone(),
         )?;
         Ok(Self {
+            scratch: projection.scratch(aug_ctx.clone()),
             projection,
+            has_out: eqn.out().is_some(),
             tmp_nstates: M::V::zeros(nstates, ctx.clone()),
             tmp_nstates2: M::V::zeros(nstates, aug_ctx.clone()),
             tmp_nparams: M::V::zeros(nparams, aug_ctx.clone()),
@@ -842,10 +971,24 @@ where
         &self.tmp_nstates
     }
 
-    /// Apply `M_dd⁻ᵀ` (the differential block of the adjoint mass matrix, factorised by the
-    /// last [Self::integrate_delta_g]) to `x` in place. Does nothing if there is no mass matrix.
-    pub(crate) fn mass_solve_in_place(&self, x: &mut M::V) -> Result<(), DiffsolError> {
-        self.projection.mass_solve_in_place(x)
+    /// The projection of the jumps, factorised at the time of the last
+    /// [Self::integrate_delta_g].
+    pub(crate) fn projection(&self) -> &AdjointMassProjection<M, LS> {
+        &self.projection
+    }
+
+    /// The impulse `ν` on the algebraic part of `λ` of the last [Self::integrate_delta_g]
+    /// (see [AdjointMassProjection::project_add]), one lane per adjoint channel, or `None`
+    /// with no algebraic states.
+    pub(crate) fn algebraic_multiplier(&self) -> Option<&M::V> {
+        if !self.projection.has_algebraic() {
+            return None;
+        }
+        Some(if self.has_out {
+            &self.tmp_nstates2
+        } else {
+            &self.tmp_nout
+        })
     }
 
     pub(crate) fn integrate_delta_g<'a, 'b, Eqn, S1, Solver>(
@@ -900,8 +1043,15 @@ where
             // with no output function the output is the state: v = dgdu
             None => &mut self.tmp_nout,
         };
-        self.projection
-            .project_add(v, state_mut.s, state_mut.sg, &fwd_rhs, x, t)
+        self.projection.project_add(
+            &mut self.scratch,
+            v,
+            state_mut.s,
+            state_mut.sg,
+            &fwd_rhs,
+            x,
+            t,
+        )
     }
 }
 
@@ -1219,6 +1369,40 @@ mod terminal_root_tests {
     terminal_root_tests!(esdirk34, esdirk34, esdirk34_sens, esdirk34_solver_adjoint);
 }
 
+/// The adjoint does not support a mass matrix that depends on time: the backward pass must
+/// return an error before it solves the adjoint equations. (The second-order pass calls the
+/// same check first.)
+#[cfg(test)]
+mod time_dependent_mass_tests {
+    use crate::{
+        ode_equations::test_models::exponential_decay::exponential_decay_problem_adjoint_with_time_dependent_mass,
+        AdjointOdeSolverMethod, DefaultDenseMatrix, DefaultSolver, Matrix, MatrixCommon,
+        NalgebraMat, OdeSolverMethod,
+    };
+
+    type M = NalgebraMat<f64>;
+    type Dense = <<M as MatrixCommon>::V as DefaultDenseMatrix>::M;
+    type Ls = <M as DefaultSolver>::LS;
+
+    #[test]
+    fn adjoint_refuses_time_dependent_mass() {
+        let problem = exponential_decay_problem_adjoint_with_time_dependent_mass::<M>();
+        let t_eval = [1.0, 2.0];
+        let mut solver = problem.bdf::<Ls>().unwrap();
+        let (path, ys, _) = solver
+            .solve_dense_with_checkpointing(&t_eval, None)
+            .unwrap();
+        let adjoint = problem
+            .bdf_solver_adjoint::<Ls, _>(path, Some(solver), Some(1))
+            .unwrap();
+        let dgdu = Dense::zeros(ys.nrows(), t_eval.len(), Default::default());
+        let Err(err) = adjoint.solve_adjoint_backwards_pass(&t_eval, &[&dgdu]) else {
+            panic!("the backward pass must fail");
+        };
+        assert!(err.to_string().contains("depends on time"), "{err}");
+    }
+}
+
 /// Tests of the adjoint resets and the stop-time correction with a mass matrix: with no
 /// algebraic states ([LogisticResetMass]), and for a DAE whose root and reset depend on the
 /// algebraic state ([LogisticDaeReset], [LogisticDaeRoot]). The adjoint gradients are compared
@@ -1230,9 +1414,9 @@ mod mass_event_tests {
             model_problem, HessModel, LogisticDaeReset, LogisticDaeRoot, LogisticResetMass,
             ModelEqn,
         },
-        Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, DefaultDenseMatrix, DefaultSolver,
-        DenseMatrix, Matrix, MatrixCommon, NalgebraMat, OdeSolverMethod, OdeSolverProblem,
-        OdeSolverState, OdeSolverStopReason, Op, SegmentEnd, SensitivitiesOdeSolverMethod, Vector,
+        AdjointOdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon,
+        NalgebraMat, OdeSolverMethod, OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op,
+        SegmentEnd, SensitivitiesOdeSolverMethod, Vector,
     };
 
     use super::terminal_root_tests::assert_close;
@@ -1477,37 +1661,6 @@ mod mass_event_tests {
         1500
     );
     many_data_points_test!(many_data_points_bdf, bdf, bdf_solver_adjoint, 6000);
-
-    /// The second-order adjoint does not support a reset with a mass matrix: it must still
-    /// return an error.
-    #[test]
-    fn second_order_adjoint_refuses_mass_reset() {
-        let problem = problem::<LogisticResetMass>(&P);
-        let mut solver = problem.bdf_sens::<Ls>().unwrap();
-        let (path, _, _) = solver
-            .solve_dense_with_sens_checkpointing(&RESET_T_EVAL, None)
-            .unwrap();
-        assert!(path.len() > 1, "the forward solve must apply a reset");
-        let nt = RESET_T_EVAL.len();
-        let dgdu = dgdu(1, nt);
-        let d2 = Dense::zeros(1, nt, Default::default());
-        let adjoint = problem
-            .bdf_solver_adjoint2::<Ls, _>(path, Some(solver), Some(1))
-            .unwrap();
-        let Err(err) = adjoint.solve_adjoint2_backwards_pass(&RESET_T_EVAL, &[&dgdu], &[&d2])
-        else {
-            panic!("the second-order pass must fail");
-        };
-        assert!(
-            matches!(
-                err,
-                crate::DiffsolError::OdeSolverError(
-                    crate::error::OdeSolverError::MassMatrixNotSupported
-                )
-            ),
-            "{err:?}"
-        );
-    }
 
     mass_event_tests!(mass_reset, LogisticResetMass, RESET_T_EVAL, false);
     mass_event_tests!(dae_reset, LogisticDaeReset, RESET_T_EVAL, false);
