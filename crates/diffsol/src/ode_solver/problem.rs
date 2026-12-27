@@ -1514,7 +1514,7 @@ where
 }
 
 macro_rules! sdirk_solver_adjoint2_from_tableau {
-    ($method_solver_adjoint2:ident, $tableau:ident) => {
+    ($method_solver_adjoint2:ident, $method_solver_adjoint2_from_state:ident, $tableau:ident) => {
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
             "first- and second-order adjoint equations (see [`Self::bdf_solver_adjoint2`]).")]
         #[allow(clippy::type_complexity)]
@@ -1539,6 +1539,40 @@ macro_rules! sdirk_solver_adjoint2_from_tableau {
                 checkpointer,
                 solver,
                 nout_override,
+            )
+        }
+
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
+            "first- and second-order adjoint equations, with a caller-supplied state ",
+            "(see [`Self::bdf_solver_adjoint2_from_state`]).")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_solver_adjoint2_from_state<
+            'a,
+            LS: LinearSolver<Eqn::M>,
+            S: OdeSolverMethod<'a, Eqn>,
+        >(
+            &'a self,
+            state: RkState<Eqn::V>,
+            adjoint_eqn: AdjointEquations<'a, Eqn, S>,
+            adjoint2_eqn: Adjoint2Equations<'a, Eqn, S>,
+        ) -> Result<
+            Sdirk<
+                'a,
+                Eqn,
+                LS,
+                <Eqn::V as DefaultDenseMatrix>::M,
+                AdjointEquations<'a, Eqn, S>,
+                Adjoint2Equations<'a, Eqn, S>,
+            >,
+            DiffsolError,
+        > {
+            Sdirk::new_augmented2(
+                self,
+                state,
+                Tableau::<Eqn::T>::$tableau(),
+                LS::default(),
+                adjoint_eqn,
+                adjoint2_eqn,
             )
         }
     };
@@ -1745,8 +1779,16 @@ where
         )
     }
 
-    sdirk_solver_adjoint2_from_tableau!(tr_bdf2_solver_adjoint2, tr_bdf2);
-    sdirk_solver_adjoint2_from_tableau!(esdirk34_solver_adjoint2, esdirk34);
+    sdirk_solver_adjoint2_from_tableau!(
+        tr_bdf2_solver_adjoint2,
+        tr_bdf2_solver_adjoint2_from_state,
+        tr_bdf2
+    );
+    sdirk_solver_adjoint2_from_tableau!(
+        esdirk34_solver_adjoint2,
+        esdirk34_solver_adjoint2_from_state,
+        esdirk34
+    );
 
     /// Create a new explicit Runge-Kutta solver instance with a custom tableau for the backwards
     /// solve of the first- and second-order adjoint equations (see
@@ -1779,6 +1821,29 @@ where
         )?;
         // an explicit solver needs no mass matrix, so the state is consistent
         let state = self.set_step_size_adjoint2(state, h, tableau.order())?;
+        ExplicitRk::new_augmented2(self, state, tableau, adjoint_eqn, adjoint2_eqn)
+    }
+
+    /// Create a new TSIT45 explicit Runge-Kutta solver instance for the backwards solve of the
+    /// first- and second-order adjoint equations, with a caller-supplied state (see
+    /// [`Self::bdf_solver_adjoint2_from_state`]).
+    #[allow(clippy::type_complexity)]
+    pub fn tsit45_solver_adjoint2_from_state<'a, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        state: RkState<Eqn::V>,
+        adjoint_eqn: AdjointEquations<'a, Eqn, S>,
+        adjoint2_eqn: Adjoint2Equations<'a, Eqn, S>,
+    ) -> Result<
+        ExplicitRk<
+            'a,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            AdjointEquations<'a, Eqn, S>,
+            Adjoint2Equations<'a, Eqn, S>,
+        >,
+        DiffsolError,
+    > {
+        let tableau = Tableau::<Eqn::T>::tsit45();
         ExplicitRk::new_augmented2(self, state, tableau, adjoint_eqn, adjoint2_eqn)
     }
 

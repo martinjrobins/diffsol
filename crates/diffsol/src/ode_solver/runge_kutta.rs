@@ -82,8 +82,6 @@ where
     sens_error: Option<Eqn::V>,
     sens_out_error: Option<Eqn::V>,
 
-    prev_error_norm: Option<Eqn::T>,
-
     /// Work vectors for pulling a cotangent back through a step, keyed by the lane count of the
     /// cotangents.
     vjp_work: HashMap<usize, RkVjpWork<Eqn::V>>,
@@ -130,7 +128,6 @@ where
             out_error: self.out_error.clone(),
             sens_error: self.sens_error.clone(),
             sens_out_error: self.sens_out_error.clone(),
-            prev_error_norm: self.prev_error_norm,
             vjp_work: HashMap::new(),
             vjp_lanes: 0,
             vjp_stage_value_coeffs: self.vjp_stage_value_coeffs,
@@ -220,7 +217,6 @@ where
             out_error,
             sens_error: None,
             sens_out_error: None,
-            prev_error_norm: None,
             vjp_work: HashMap::new(),
             vjp_lanes: 0,
             vjp_stage_value_coeffs: Self::stage_coeffs_from_end(&tableau),
@@ -513,6 +509,7 @@ where
         let state = self.state_mut();
         // the state is no longer the end of the recorded step
         state.last_step = None;
+        state.prev_error_norm = None;
         state.t = t;
         let set = |(x, dx): (M::V, M::V), to: &mut M::V, dto: &mut M::V| {
             to.copy_from(&x);
@@ -582,7 +579,7 @@ where
         let safety = Eqn::T::from_f64(0.9 * safety_factor).unwrap();
         let raw = pi_controller_raw(
             error_norm,
-            self.prev_error_norm,
+            self.state.prev_error_norm,
             self.problem().ode_options.pi_control_integral,
             self.problem().ode_options.pi_control_proportional,
             self.order() + 1,
@@ -607,11 +604,11 @@ where
     }
 
     pub(crate) fn set_prev_error(&mut self, error: Eqn::T) {
-        self.prev_error_norm = Some(error);
+        self.state.prev_error_norm = Some(error);
     }
 
     pub(crate) fn reset_prev_error(&mut self) {
-        self.prev_error_norm = None;
+        self.state.prev_error_norm = None;
     }
 
     pub(crate) fn start_step_attempt(
@@ -1145,6 +1142,7 @@ where
         });
         self.old_state.t = self.state.t + h;
         self.old_state.h = new_h;
+        self.old_state.prev_error_norm = self.state.prev_error_norm;
         if rescale_dy {
             self.old_state.dy *= scale(Eqn::T::one() / h);
             self.old_state.ds.mul_assign(scale(Eqn::T::one() / h));

@@ -159,7 +159,6 @@ pub struct Bdf<
     vjp_convergence: Convergence<'a, Eqn::V>,
     ode_problem: &'a OdeSolverProblem<Eqn>,
     op: Option<BdfCallable<&'a Eqn>>,
-    n_equal_steps: usize,
     y_delta: Eqn::V,
     g_delta: Eqn::V,
     y_predict: Eqn::V,
@@ -194,7 +193,6 @@ pub struct Bdf<
     /// the step ended at a root or tstop, so the caller may still change h before the next step
     jacobian_check_pending: bool,
     config: BdfConfig<Eqn::T>,
-    prev_error_norm: Option<Eqn::T>,
 }
 
 impl<M, Eqn, LS, AugmentedEqn, Aug2Eqn> Clone for Bdf<'_, Eqn, LS, M, AugmentedEqn, Aug2Eqn>
@@ -245,7 +243,6 @@ where
             convergence,
             op,
             s_op,
-            n_equal_steps: self.n_equal_steps,
             y_delta: self.y_delta.clone(),
             g_delta: self.g_delta.clone(),
             y_predict: self.y_predict.clone(),
@@ -265,7 +262,6 @@ where
             jacobian_update: self.jacobian_update.clone(),
             jacobian_check_pending: self.jacobian_check_pending,
             config: self.config.clone(),
-            prev_error_norm: self.prev_error_norm,
         }
     }
 }
@@ -512,7 +508,6 @@ where
             op,
             ode_problem: problem,
             nonlinear_solver,
-            n_equal_steps: 0,
             y_delta,
             y_predict,
             y_new,
@@ -540,7 +535,6 @@ where
             jacobian_update: JacobianUpdate::new(&problem.ode_options),
             jacobian_check_pending: false,
             config,
-            prev_error_norm: None,
         })
     }
 
@@ -735,7 +729,7 @@ where
         //- constant c = h / (1-kappa) gamma_k term
         //- lu factorisation of (M - c * J) used in newton iteration (same equation)
 
-        self.n_equal_steps = 0;
+        self.state.n_equal_steps = 0;
 
         // update D using equations in section 3.2 of [1]
         let order = self.state.order;
@@ -979,17 +973,15 @@ where
             None
         };
         if let Some(factor) = factor {
-            let n_equal_steps = self.n_equal_steps;
+            let n_equal_steps = self.state.n_equal_steps;
             self._rescale_step_size(factor, factor * self.state.h);
             // landing on tstop is not a controller decision, so keep the equal-step count
-            self.n_equal_steps = n_equal_steps;
+            self.state.n_equal_steps = n_equal_steps;
         }
         Ok(None)
     }
 
     fn initialise_to_first_order(&mut self) {
-        self.n_equal_steps = 0;
-
         // NOTE: tried this but did not give an improvement in perf.
         // keeping it for now just in case it is useful in the future.
         //
@@ -1424,7 +1416,7 @@ where
         if self.s2_op.is_some() {
             return Err(ode_solver_error!(
                 Other,
-                crate::ode_solver::state::RESET_NEEDS_SENS2
+                crate::ode_solver::sensitivities_reset::RESET_NEEDS_SENS2
             ));
         }
         let problem = self.problem();
@@ -1715,7 +1707,6 @@ where
                 s2_op.set_c(self.state.h, self.alpha[self.state.order]);
             }
             self._jacobian_updates_at(c, SolverState::StepSuccess, None)?;
-            self.prev_error_norm = None;
 
             // reinitialise tstop if needed
             if let Some(t_stop) = self.tstop {
@@ -1809,7 +1800,7 @@ where
                 if convergence_fail {
                     // newton iteration did not converge, but jacobian has already been
                     // evaluated so reduce step size by 0.3 (as per [1]) and try again
-                    self.prev_error_norm = None;
+                    self.state.prev_error_norm = None;
                     let new_h = self._update_step_size(
                         <Eqn::T as FromPrimitive>::from_f64(0.3).unwrap(),
                         order,
@@ -1831,7 +1822,7 @@ where
                 } else {
                     // newton iteration did not converge, so update jacobian and try again
                     debug!("First convergence failure, updating Jacobian and trying again",);
-                    self.prev_error_norm = None;
+                    self.state.prev_error_norm = None;
                     self._jacobian_updates_at(
                         self.state.h * self.alpha[order],
                         SolverState::FirstConvergenceFail,
@@ -1875,12 +1866,12 @@ where
                 let mut factor = safety
                     * pi_controller_raw(
                         error_norm,
-                        self.prev_error_norm,
+                        self.state.prev_error_norm,
                         self.ode_problem.ode_options.pi_control_integral,
                         self.ode_problem.ode_options.pi_control_proportional,
                         order + 1,
                     );
-                self.prev_error_norm = None;
+                self.state.prev_error_norm = None;
                 if factor < self.config.minimum_timestep_shrink {
                     factor = self.config.minimum_timestep_shrink;
                 }
@@ -1962,11 +1953,11 @@ where
 
         // update statistics
         self.statistics.number_of_steps += 1;
-        self.prev_error_norm = Some(error_norm);
+        self.state.prev_error_norm = Some(error_norm);
 
         // a change in order is only done after running at order k for k + 1 steps
         // (see page 83 of [2])
-        self.n_equal_steps += 1;
+        self.state.n_equal_steps += 1;
 
         if fixed_step {
             // with no error estimates, increase the order up to the maximum, with the same step
@@ -1977,17 +1968,17 @@ where
                 .ode_options
                 .fixed_step_max_order
                 .clamp(1, MAX_ORDER);
-            if self.n_equal_steps > order && order < max_order {
+            if self.state.n_equal_steps > order && order < max_order {
                 let new_order = order + 1;
                 self.state.order = new_order;
                 self.u = Self::_compute_r(new_order, Eqn::T::one());
-                self.n_equal_steps = 0;
+                self.state.n_equal_steps = 0;
                 // the BDF coefficient changes with the order. Not `_update_step_size(1)`, which
                 // also fails for a step size below the minimum, which a fixed step can be
                 self._set_c();
                 debug!("Changing order to {}", order + 1);
             }
-        } else if self.n_equal_steps > self.state.order {
+        } else if self.state.n_equal_steps > self.state.order {
             let order = self.state.order;
             // similar to the optimal step size factor we calculated above for the current
             // order k, we need to calculate the optimal step size factors for orders
@@ -2003,7 +1994,7 @@ where
                 Eqn::T::INFINITY
             };
 
-            let prev_error = self.prev_error_norm;
+            let prev_error = self.state.prev_error_norm;
             let pi_i = self.ode_problem.ode_options.pi_control_integral;
             let pi_p = self.ode_problem.ode_options.pi_control_proportional;
             let factors: [Eqn::T; 3] = [

@@ -525,61 +525,13 @@ where
         Eqn::V: DefaultDenseMatrix,
         Self: Sized,
     {
-        let nrows = if let Some(out) = self.problem().eqn.out() {
-            out.nout()
-        } else {
-            self.problem().eqn.rhs().nstates()
-        };
-        // the integrated output is the state when there is no output function
-        let nout = self.problem().eqn.nout();
-        let nstates = self.problem().eqn.rhs().nstates();
-        soln.ensure_ode_allocation(self.problem().context(), nrows, nout, nstates)?;
-        let max_steps_between_checkpoints =
-            max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS);
-
-        let mut new_checkpointing = match soln.mode {
-            SolutionMode::Tfinal(t_final) => {
-                let (stop_reason, checkpointers) = solve(
-                    &mut soln.ys,
-                    &mut soln.ts,
-                    &mut soln.tmp_nout,
-                    &mut self,
-                    t_final,
-                    false,
-                    reset_state,
-                    CheckpointMode::States,
-                    max_steps_between_checkpoints,
-                )?;
-                // if we've finished then need to set ys to the right length
-                if let OdeSolverStopReason::TstopReached = stop_reason {
-                    soln.ys.resize_cols(soln.ts.len());
-                }
-                soln.stop_reason = Some(stop_reason);
-                checkpointers.unwrap()
-            }
-            SolutionMode::Tevals(start_col) => {
-                let (stop_reason, col, checkpointers) = solve_dense(
-                    &mut soln.ys,
-                    &soln.ts,
-                    &mut soln.tmp_nout,
-                    &mut soln.tmp_nstates,
-                    &mut self,
-                    start_col,
-                    false,
-                    reset_state,
-                    CheckpointMode::States,
-                    max_steps_between_checkpoints,
-                )?;
-                soln.stop_reason = Some(stop_reason);
-                soln.mode = SolutionMode::Tevals(col);
-                checkpointers.unwrap()
-            }
-        };
-        // the solve continues after the end of the previous segment
-        if let Some(last) = checkpointing.last_mut() {
-            last.continue_after_end();
-        }
-        checkpointing.append(&mut new_checkpointing);
+        solve_soln_checkpointed(
+            &mut self,
+            soln,
+            checkpointing,
+            CheckpointMode::States,
+            max_steps_between_checkpoints,
+        )?;
         Ok(self)
     }
 
@@ -881,6 +833,78 @@ where
     fn state_and_augmented_eqn_mut(
         &mut self,
     ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn)>;
+}
+
+/// The staged solve of [OdeSolverMethod::solve_soln_with_checkpointing], with the checkpoints of
+/// `mode`.
+pub(crate) fn solve_soln_checkpointed<'a, Eqn, S>(
+    s: &mut S,
+    soln: &mut Solution<Eqn::V>,
+    checkpointing: &mut CheckpointingPath<Eqn, S::State>,
+    mode: CheckpointMode,
+    max_steps_between_checkpoints: Option<usize>,
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquations + 'a,
+    Eqn::V: DefaultDenseMatrix,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    let nrows = if let Some(out) = s.problem().eqn.out() {
+        out.nout()
+    } else {
+        s.problem().eqn.rhs().nstates()
+    };
+    // the integrated output is the state when there is no output function
+    let nout = s.problem().eqn.nout();
+    let nstates = s.problem().eqn.rhs().nstates();
+    soln.ensure_ode_allocation(s.problem().context(), nrows, nout, nstates)?;
+    let max_steps_between_checkpoints =
+        max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS);
+
+    let mut new_checkpointing = match soln.mode {
+        SolutionMode::Tfinal(t_final) => {
+            let (stop_reason, checkpointers) = solve(
+                &mut soln.ys,
+                &mut soln.ts,
+                &mut soln.tmp_nout,
+                s,
+                t_final,
+                false,
+                reset_state,
+                mode,
+                max_steps_between_checkpoints,
+            )?;
+            // if we've finished then need to set ys to the right length
+            if let OdeSolverStopReason::TstopReached = stop_reason {
+                soln.ys.resize_cols(soln.ts.len());
+            }
+            soln.stop_reason = Some(stop_reason);
+            checkpointers.unwrap()
+        }
+        SolutionMode::Tevals(start_col) => {
+            let (stop_reason, col, checkpointers) = solve_dense(
+                &mut soln.ys,
+                &soln.ts,
+                &mut soln.tmp_nout,
+                &mut soln.tmp_nstates,
+                s,
+                start_col,
+                false,
+                reset_state,
+                mode,
+                max_steps_between_checkpoints,
+            )?;
+            soln.stop_reason = Some(stop_reason);
+            soln.mode = SolutionMode::Tevals(col);
+            checkpointers.unwrap()
+        }
+    };
+    // the solve continues after the end of the previous segment
+    if let Some(last) = checkpointing.last_mut() {
+        last.continue_after_end();
+    }
+    checkpointing.append(&mut new_checkpointing);
+    Ok(())
 }
 
 /// The step loop of the dense solves: write the solution at the times `t_eval` into the columns of

@@ -148,7 +148,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
                         col,
                         &mut self.tmp_nout,
                     );
-                    crate::ode_solver::sensitivities::write_stop_sens_out(
+                    crate::ode_solver::sensitivities_stop::write_stop_sens_out(
                         problem,
                         &state,
                         root_idx,

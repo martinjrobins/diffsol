@@ -71,7 +71,7 @@ where
         }
     }
 
-    /// An empty interpolator that records the forward sensitivities on [Self::reset] if
+    /// An empty interpolator that records the forward sensitivities on [Self::push] if
     /// `record_sens`.
     pub(crate) fn empty(record_sens: bool) -> Self {
         HermiteInterpolator {
@@ -108,23 +108,21 @@ where
         Some(self.ts[self.ts.len() - 1] - self.ts[self.ts.len() - 2])
     }
 
-    /// Reset the interpolator by solving the ODE between two checkpointed states.
+    /// Replace the samples with those of a new solve from `state0` to `state1`.
     ///
-    /// This method clears the current interpolation data and re-solves the ODE
-    /// from `state0` to `state1`, storing all intermediate solution points.
+    /// `tstop` is the stop time of the forward solve that made the two states. Near a stop time a
+    /// solver changes its step size, so the replay makes the same steps only with the same stop
+    /// time. It is not used if there is nothing to solve, or with a fixed step size (a solver then
+    /// does not accept a stop time).
     ///
-    /// # Arguments
-    /// - `solver`: The ODE solver to use for integration
-    /// - `state0`: The initial state (starting point)
-    /// - `state1`: The final state (target point)
-    ///
-    /// # Returns
-    /// Ok(()) on success, or an error if the solver fails.
-    pub fn reset<'a, Eqn, Method, State>(
+    /// # Errors
+    /// Returns an error if the solver fails.
+    fn replay<'a, Eqn, Method, State>(
         &mut self,
         solver: &mut Method,
         state0: &State,
         state1: &State,
+        tstop: Option<V::T>,
     ) -> Result<(), DiffsolError>
     where
         Eqn: OdeEquations<V = V, T = V::T> + 'a,
@@ -137,6 +135,10 @@ where
         self.push(&state0.as_ref());
 
         solver.set_state(state0.clone());
+        let fixed_step = solver.problem().ode_options.fixed_step;
+        if let Some(tstop) = tstop.filter(|_| state0.as_ref().t < state1_t && !fixed_step) {
+            solver.set_stop_time(tstop)?;
+        }
         let mut result = Ok(());
         while solver.state().t < state1_t {
             if let Err(e) = solver.step() {
@@ -331,7 +333,7 @@ where
     /// - `checkpoints`: Vector of saved solution states (must have at least 2 elements)
     /// - `segment`: Optional pre-computed Hermite interpolator for the initial segment given by `start_idx`.
     ///   If `None`, the segment between `checkpoints[start_idx]` and `checkpoints[start_idx+1]`
-    ///   will be computed automatically.
+    ///   will be computed automatically, with the time of the last checkpoint as the stop time.
     ///
     /// # Panics
     /// Panics if `checkpoints.len() < 2` or if `start_idx >= checkpoints.len() - 1`.
@@ -357,7 +359,12 @@ where
                 solver.expect("solver is required when no initial checkpoint segment is provided");
             let mut segment = HermiteInterpolator::default();
             segment
-                .reset(solver, &checkpoints[start_idx], &checkpoints[start_idx + 1])
+                .replay(
+                    solver,
+                    &checkpoints[start_idx],
+                    &checkpoints[start_idx + 1],
+                    checkpoints.last().map(|state| state.as_ref().t),
+                )
                 .unwrap();
             segment
         });
@@ -385,6 +392,11 @@ where
     /// How this segment ends.
     pub fn end(&self) -> SegmentEnd {
         self.end
+    }
+
+    /// The stop time of the forward solve, if this segment ends at it.
+    fn stop_time(&self) -> Option<Eqn::T> {
+        (self.end == SegmentEnd::Time).then(|| self.end_t())
     }
 
     /// The root index if this segment ends at a root where a reset was applied.
@@ -575,10 +587,11 @@ where
         }
         let mut previous_segment = self.previous_segment.borrow_mut();
         let mut segment = self.segment.borrow_mut();
-        previous_segment.as_mut().unwrap().reset(
+        previous_segment.as_mut().unwrap().replay(
             solver,
             &self.checkpoints[idx],
             &self.checkpoints[idx + 1],
+            self.stop_time(),
         )?;
         std::mem::swap(&mut *segment, previous_segment.as_mut().unwrap());
         interp(&segment, t, y).unwrap();
@@ -596,6 +609,73 @@ mod tests {
     };
 
     use super::{Checkpointing, HermiteInterpolator};
+
+    /// The replay from each checkpoint makes the steps of the forward solve again, so it ends
+    /// exactly at the next checkpoint. If not, the interpolated solution has a jump there, and the
+    /// error test of the adjoint of a DAE can fail for all step sizes.
+    #[test]
+    fn replay_ends_at_the_next_checkpoint() {
+        use crate::{
+            ode_equations::test_models::hessian_models::{
+                model_problem, Logistic, LogisticDaeRoot, ModelEqn, Robertson,
+            },
+            DefaultSolver, OdeSolverState,
+        };
+        type M = NalgebraMat<f64>;
+        type Ls = <M as DefaultSolver>::LS;
+        macro_rules! check {
+            ($model:ty, $p:expr, $t_final:expr, $($solver:tt)+) => {
+                // with and without the proportional term, which uses the error of the last step
+                for pi_p in [0.0, 0.4] {
+                for tol in [1e-4, 1e-6, 1e-8, 1e-10] {
+                    for max_steps in [3, 5, 10, 20, 40] {
+                        let mut problem = model_problem::<$model, M>(&$p, tol, tol);
+                        problem.ode_options.pi_control_proportional = pi_p;
+                        let (path, _, _, _) = problem
+                            .$($solver)+()
+                            .unwrap()
+                            .solve_with_checkpointing($t_final, Some(max_steps))
+                            .unwrap();
+                        let mut solver = problem.$($solver)+().unwrap();
+                        // a new path with no segment replays the one at `start_idx`
+                        let checkpoints = path[0].checkpoints.clone();
+                        for start_idx in checkpoints.len().saturating_sub(3)..checkpoints.len() - 1 {
+                            let new = Checkpointing::<ModelEqn<$model, M>, _>::new(
+                                Some(&mut solver),
+                                start_idx,
+                                checkpoints.clone(),
+                                None,
+                            );
+                            assert_eq!(new.last_t(), checkpoints[start_idx + 1].as_ref().t);
+                        }
+                        let mut segment = HermiteInterpolator::default();
+                        // backwards, as the adjoint pass
+                        for pair in path[0].checkpoints.windows(2).rev() {
+                            segment
+                                .replay(&mut solver, &pair[0], &pair[1], path[0].stop_time())
+                                .unwrap();
+                            let end = pair[1].as_ref();
+                            let what = format!(
+                                "{} at t = {}, tolerance {tol}, {max_steps} steps, {pi_p}",
+                                stringify!($($solver)+),
+                                end.t
+                            );
+                            assert_eq!(segment.last_t(), Some(end.t), "{what}");
+                            let y = segment.ys.last().unwrap().clone_as_vec();
+                            assert_eq!(y, end.y.clone_as_vec(), "{what}");
+                        }
+                    }
+                }
+                }
+            };
+        }
+        let robertson = [0.04, 1e4, 3e7];
+        check!(LogisticDaeRoot, [2.0, 2.0, 1.0], 0.6, bdf::<Ls>);
+        check!(LogisticDaeRoot, [2.0, 2.0, 1.0], 0.6, tr_bdf2::<Ls>);
+        check!(Robertson<false>, robertson, 400.0, bdf::<Ls>);
+        check!(Robertson<false>, robertson, 400.0, tr_bdf2::<Ls>);
+        check!(Logistic, [2.0, 2.0, 0.3], 3.0, tsit45);
+    }
 
     #[test]
     fn test_checkpointing() {

@@ -630,7 +630,7 @@ where
         if self.s2_op.is_some() {
             return Err(ode_solver_error!(
                 Other,
-                crate::ode_solver::state::RESET_NEEDS_SENS2
+                crate::ode_solver::sensitivities_reset::RESET_NEEDS_SENS2
             ));
         }
         let problem = self.problem();
@@ -666,8 +666,11 @@ where
     }
 
     fn checkpoint(&mut self) -> Self::State {
+        // a stop time can change `h` after the step, so use the current one, as `set_state` does
+        let h = self.rk.state().h;
+        self.update_op_step_size(h);
         // a failure resurfaces in the next step
-        let _ = self.jacobian_updates_at(self.rk.state().h, SolverState::Checkpoint, None);
+        let _ = self.jacobian_updates_at(h, SolverState::Checkpoint, None);
         self.rk.state().clone()
     }
 

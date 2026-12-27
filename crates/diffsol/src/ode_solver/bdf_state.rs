@@ -67,6 +67,15 @@ where
     pub(crate) last_step: Option<BdfStepRecord<V::T>>,
     /// The step size `diff` was last initialised to first order with, until a step runs from it.
     pub(crate) h_init: Option<V::T>,
+    /// The number of steps since the last change of the step size or the order. The solver changes
+    /// the order (and increases the step size) only after more than `order` equal steps.
+    pub(crate) n_equal_steps: usize,
+    /// The error norm of the last accepted step, for the PI controller of the step size.
+    /// `None` after a restart or a failed attempt.
+    ///
+    /// This and `n_equal_steps` are in the state so that a solver that starts from a checkpoint
+    /// makes the same steps as the solver that made the checkpoint.
+    pub(crate) prev_error_norm: Option<V::T>,
 }
 
 /// Highest BDF order.
@@ -110,6 +119,8 @@ where
             sg2diff_initialised: false,
             last_step: None,
             h_init: None,
+            n_equal_steps: 0,
+            prev_error_norm: None,
         }
     }
 
@@ -129,6 +140,8 @@ where
     pub fn initialise_diff_to_first_order(&mut self) {
         self.order = 1usize;
         self.h_init = Some(self.h);
+        self.n_equal_steps = 0;
+        self.prev_error_norm = None;
         self.diff.column_mut(0).copy_from(&self.y);
         self.diff.column_mut(1).axpy(self.h, &self.dy, M::T::zero());
         self.diff_initialised = true;
@@ -284,6 +297,8 @@ where
             sg2diff_initialised: false,
             last_step: None,
             h_init: None,
+            n_equal_steps: 0,
+            prev_error_norm: None,
         }
     }
 
@@ -322,6 +337,8 @@ where
             sg2diff_initialised: self.sg2diff_initialised,
             last_step: self.last_step,
             h_init: self.h_init,
+            n_equal_steps: self.n_equal_steps,
+            prev_error_norm: self.prev_error_norm,
         })
     }
 

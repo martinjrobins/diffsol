@@ -99,10 +99,12 @@ where
             return Ok(soln);
         }
         let mut state = solver.into_state();
+        // the root and f⁻ are for the model before the reset, and the reset is for the new model
+        let event = state.as_mut().reset_event_sens(problem, root_idx)?;
         problem.eqn.set_model_index(root_idx);
         state
             .as_mut()
-            .apply_reset_with_sens_mass::<M::LS, _>(problem, root_idx)?;
+            .apply_reset_event_with_sens_mass::<M::LS, _>(problem, event)?;
         solver = Tag::solver_sens_with_state::<LS>(problem, state)?;
     }
     Ok(soln)
@@ -383,13 +385,14 @@ where
                 ode_solver_error!(Other, "Adjoint backward pass returned no checkpointing")
             })?
             .first_checkpoint();
-        state.as_mut().apply_reset_with_adjoint(
-            problem.eqn(),
-            previous_checkpointing.terminal_reset_root_idx().unwrap(),
-            fwd_state_minus.as_ref(),
-            fwd_state_plus.as_ref(),
-            problem.integrate_out,
+        let root_idx = previous_checkpointing.terminal_reset_root_idx().unwrap();
+        // the values after the reset, with the model of the later segment
+        let plus = state.as_mut().adjoint_reset_plus(
+            &*problem,
+            &fwd_state_minus.as_ref(),
+            &fwd_state_plus.as_ref(),
         )?;
+        let fwd_state_minus = fwd_state_minus.clone();
         problem.eqn_mut().set_model_index(model_index);
         let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
         // TODO: remove clone here
@@ -398,12 +401,16 @@ where
             Some(fwd_solver),
             nout_override,
         )?;
-        // the reset changes the adjoint state, and the equations of the previous segment can be
-        // different, so make the state consistent with the new adjoint equations
+        // the rest of the jump, with the model of the previous segment. This also makes the adjoint
+        // state consistent with the new adjoint equations
         state.as_mut().set_consistent::<BwdLS, _>(&*problem)?;
-        state
-            .as_mut()
-            .set_consistent_augmented::<BwdLS, _, _>(&*problem, &mut adjoint_eqn)?;
+        state.as_mut().apply_adjoint_reset_mass::<BwdLS, _, _>(
+            &*problem,
+            &mut adjoint_eqn,
+            root_idx,
+            fwd_state_minus.as_ref(),
+            plus,
+        )?;
 
         adjoint = BwdTag::solver_adjoint_from_state::<BwdLS, _>(&*problem, state, adjoint_eqn)?;
     }
