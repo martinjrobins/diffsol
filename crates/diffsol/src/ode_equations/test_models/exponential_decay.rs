@@ -693,12 +693,15 @@ pub fn exponential_decay_with_single_reset_root_problem_adjoint<M: Matrix + 'sta
 }
 
 /// The problem of [exponential_decay_with_single_reset_root_problem_adjoint] with an identity
-/// mass matrix, which the adjoint reset does not support.
+/// mass matrix: the adjoint reset with a mass matrix must give the same gradients.
 #[allow(clippy::type_complexity)]
 pub fn exponential_decay_with_single_reset_root_problem_adjoint_with_mass<M: Matrix + 'static>(
+    integrate_out: bool,
 ) -> OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>> {
-    OdeBuilder::<M>::new()
+    // the tolerances of [exponential_decay_with_single_reset_root_problem_adjoint]
+    let mut builder = OdeBuilder::<M>::new()
         .p([0.1, 0.25])
+        .integrate_out(integrate_out)
         .rhs_adjoint_implicit(
             exponential_decay::<M>,
             exponential_decay_jacobian::<M>,
@@ -730,9 +733,14 @@ pub fn exponential_decay_with_single_reset_root_problem_adjoint_with_mass<M: Mat
             exponential_decay_reset_y_plus_2r_jac::<M>,
             exponential_decay_reset_y_plus_2r_adj::<M>,
             exponential_decay_reset_y_plus_2r_sens_adj::<M>,
-        )
-        .build()
-        .unwrap()
+        );
+    builder = builder.sens_rtol(1e-6).sens_atol([1e-6, 1e-6]);
+    builder = builder.param_rtol(1e-6).param_atol([1e-6, 1e-6]);
+    if integrate_out {
+        let val = M::T::from_f64(1e-6).unwrap();
+        builder = builder.out_rtol(1e-6).out_atol([val]);
+    }
+    builder.build().unwrap()
 }
 
 #[allow(clippy::type_complexity)]

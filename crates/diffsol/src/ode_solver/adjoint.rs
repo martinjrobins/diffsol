@@ -1,6 +1,6 @@
 use crate::{
     error::{DiffsolError, OdeSolverError},
-    ode_solver_error, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
+    ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
     CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver,
     Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpSensAdjoint, OdeEquations,
     OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar,
@@ -9,7 +9,7 @@ use crate::{
 
 use diffsol_la::{LinearSolver as LaLinearSolver, MatrixLinearOp};
 use num_traits::{One, Zero};
-use std::ops::{AddAssign, SubAssign};
+use std::ops::{AddAssign, Deref, MulAssign, SubAssign};
 
 pub trait AdjointOdeSolverMethod<'a, Eqn, Solver>:
     AugmentedOdeSolverMethod<'a, Eqn, AdjointEquations<'a, Eqn, Solver>>
@@ -37,10 +37,36 @@ where
             fwd_state_plus,
             integrate_out,
         )?;
-        // the reset changes s; with no mass matrix (a mass matrix is not supported for the
-        // reset) the consistent ds is the adjoint rhs at the new s
+        // the reset changes s; with no mass matrix the consistent ds is the adjoint rhs at the
+        // new s
         state.set_consistent_augmented_without_mass(adj_eqn);
         Ok(())
+    }
+
+    /// [Self::apply_reset_with_adjoint] for a problem with or without a mass matrix, and with
+    /// or without algebraic states (see [crate::StateRefMut::apply_reset_with_adjoint_mass]).
+    /// The linear solver `LS` factorises the blocks of the mass matrix and of the adjoint
+    /// Jacobian, and makes the state consistent.
+    fn apply_reset_with_adjoint_mass<LS>(
+        &mut self,
+        root_idx: usize,
+        fwd_state_minus: StateRef<'_, Eqn::V>,
+        fwd_state_plus: StateRef<'_, Eqn::V>,
+    ) -> Result<(), DiffsolError>
+    where
+        LS: LinearSolver<Eqn::M>,
+    {
+        let problem = self.problem();
+        let (mut state, adj_eqn) = self
+            .state_and_augmented_eqn_mut()
+            .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
+        state.apply_reset_with_adjoint_mass::<LS, _, _>(
+            problem,
+            adj_eqn,
+            root_idx,
+            fwd_state_minus,
+            fwd_state_plus,
+        )
     }
 
     /// Set the absolute tolerance of the adjoint state, for its error control and nonlinear
@@ -91,8 +117,12 @@ where
     /// reset, [crate::SegmentEnd::Stop]), the stop time `τ` changes with the parameters. This pass
     /// then adds that change to the gradient before the backward solve (see
     /// [crate::StateRefMut::state_mut_adjoint_terminal_root]): for the integral of the output if
-    /// `dgdu_eval` is empty, or else for the data of the stop column. This correction does not
-    /// support a mass matrix.
+    /// `dgdu_eval` is empty, or else for the data of the stop column.
+    ///
+    /// The problem can have a mass matrix, also with algebraic states (a DAE), for the data
+    /// jumps, the resets and the stop-time correction. The adjoint pairs with the forward
+    /// sensitivities only through the differential states, so each of these jumps is moved onto
+    /// the differential states, and the algebraic part of the adjoint is then solved again.
     ///
     /// The stop column is the column that the forward dense solve writes with the state at `τ`
     /// ([crate::OdeSolverMethod::solve_dense_with_checkpointing]): the first time of `t_eval` at
@@ -130,12 +160,6 @@ where
     {
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
         let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
-        // the adjoint reset does not support a mass matrix (see
-        // [crate::StateRefMut::apply_reset_with_adjoint]): fail before the backward solve, not at the
-        // first reset
-        if checkpointing_len > 1 && self.problem().eqn.mass().is_some() {
-            return Err(ode_solver_error!(MassMatrixNotSupported));
-        }
 
         let mut integrate_delta_g = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = self.augmented_eqn().unwrap().aug_context().clone();
@@ -215,19 +239,13 @@ where
                     Some(integrate_delta_g) => {
                         let dgdu_i = dgdu_eval.iter().map(|dgdu| dgdu.column(i));
                         integrate_delta_g.integrate_delta_g(solver, dgdu_i)?;
-                        // the jump changes s, so calculate ds and dsg again: the first step
-                        // after the jump uses them (BDF, and Runge-Kutta methods with an
-                        // explicit first stage). The consistent ds_v of a DAE costs a Jacobian
-                        // and a factorisation at each data point, which can double the cost of
-                        // the backward pass, and it is only the start of the next step: ds_v is
-                        // set to 0
+                        // the jump changes s, so calculate ds and dsg again
                         let problem = solver.problem();
                         let (mut state, adjoint_eqn) =
                             solver.state_and_augmented_eqn_mut().unwrap();
-                        state.set_consistent_augmented_with::<<Eqn::M as DefaultSolver>::LS, _, _>(
+                        state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
                             problem,
                             adjoint_eqn,
-                            false,
                         )
                     }
                     None => Ok(()),
@@ -255,7 +273,8 @@ where
                             "Missing reset root metadata between checkpointing segments"
                         )
                     })?;
-                self.apply_reset_with_adjoint(
+                // with no mass matrix this is the same as [Self::apply_reset_with_adjoint]
+                self.apply_reset_with_adjoint_mass::<<Eqn::M as DefaultSolver>::LS>(
                     root_idx,
                     fwd_state_minus.as_ref(),
                     fwd_state_plus.as_ref(),
@@ -275,8 +294,9 @@ where
 }
 
 /// If the last segment of the adjoint solver's path ends where the forward solve stopped at a
-/// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state (see
-/// [crate::StateRefMut::state_mut_adjoint_terminal_root]), then make `ds` and `dsg` consistent.
+/// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state, then
+/// make `ds` and `dsg` consistent (see [crate::StateRefMut::state_mut_adjoint_terminal_root_mass],
+/// which also supports a problem with no mass matrix).
 /// With an empty `dgdu_eval` the loss is the integral of the output. Otherwise the loss changes
 /// with the stop time only if there is a stop column (see [stop_column]).
 fn apply_stop_time_correction<'a, Eqn, Solver, S>(
@@ -288,6 +308,7 @@ fn apply_stop_time_correction<'a, Eqn, Solver, S>(
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
     Eqn::V: DefaultDenseMatrix,
+    Eqn::M: DefaultSolver,
     Solver: OdeSolverMethod<'a, Eqn>,
     S: AdjointOdeSolverMethod<'a, Eqn, Solver>,
 {
@@ -303,21 +324,17 @@ where
         // all the data is before the stop time: the loss does not change with it
         return Ok(());
     };
-    let integrate_out = solver.problem().integrate_out;
+    let problem = solver.problem();
     let (mut state, adj_eqn) = solver
         .state_and_augmented_eqn_mut()
         .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
-    state.state_mut_adjoint_terminal_root(
-        adj_eqn.eqn(),
+    state.state_mut_adjoint_terminal_root_mass::<<Eqn::M as DefaultSolver>::LS, _, _>(
+        problem,
+        adj_eqn,
         root_idx,
         fwd_state,
-        integrate_out,
         dgdu_at_root,
-    )?;
-    // the correction changes s; a mass matrix is not supported for it, so the consistent ds is
-    // the adjoint rhs at the new s
-    state.set_consistent_augmented_without_mass(adj_eqn);
-    Ok(())
+    )
 }
 
 /// The stop column of `t_eval` for a forward solve that stopped at `t_stop`: the first time at or
@@ -517,223 +534,239 @@ struct PartitionInfo<I> {
     pub differential_indices: I,
 }
 
-/// Holds mutable borrows of the scratch buffers in [`IntegrateDeltaG`],
-/// for passing them into the discrete delta helper functions.
-struct DeltaGBuf<'a, M: Matrix> {
-    tmp_nstates: &'a M::V,
-    tmp_nstates2: &'a mut M::V,
-    tmp_differential: &'a mut M::V,
-    tmp_algebraic: &'a mut M::V,
-    tmp_differential2: &'a mut M::V,
-    tmp_nparams: &'a mut M::V,
-    tmp_nout: &'a mut M::V,
+/// The blocks of the adjoint Jacobian `A` for a DAE with algebraic states: `A_aa` (factorised)
+/// and `A_da`, with the partition of the states and the scratch buffers of the projection (one
+/// lane per adjoint channel).
+struct AlgebraicBlocks<M: Matrix, LS: LinearSolver<M>> {
+    jac_aa: BlockInfoSol<M, LS>,
+    jac_ad: BlockInfo<M>,
+    partition: PartitionInfo<<M::V as Vector>::Index>,
+    tmp_algebraic: M::V,
+    tmp_differential: M::V,
+    tmp_differential2: M::V,
+    tmp_nparams: M::V,
 }
 
-/// Discrete delta: output operator `g(y)`, mass matrix `M = diag(M_dd, 0)`,
-/// and algebraic indices.
+/// The change of the adjoint state `λ` (and of the parameter gradient `sg`) for a change `v` of
+/// `Mᵀλ`, with the adjoint mass matrix `Mᵀ = diag(M_ddᵀ, 0)`.
 ///
-/// Let `G_y = ∂g/∂y`, `G_p = ∂g/∂p`, and let `A = -F_y^T` be the adjoint
-/// Jacobian, partitioned by differential (`d`) and algebraic (`a`) indices:
-///
-/// ```text
-///     A = [A_dd  A_da]
-///         [A_ad  A_aa]
-/// ```
-///
-/// Given the discrete cost gradient `dgdu` at this evaluation time:
+/// The adjoint pairs with the forward sensitivities only through `Mᵀλ`, that is through the
+/// differential states `d`. The sensitivities of the algebraic states `a` follow from the
+/// differential ones by the algebraic constraint. Thus a vector `v` that pairs with all of `s`
+/// is first moved onto the differential states. With `A` the adjoint Jacobian (`-F_yᵀ`),
+/// partitioned by the differential and the algebraic states:
 ///
 /// ```text
-/// v   = G_y^T · dgdu
-/// v_d, v_a = partition of v
-///
-/// λ_d^+ = λ_d^- + M_dd^{-1} · (v_d - A_da · A_aa^{-1} · v_a)
-/// sg^+  = sg^-  + G_p^T · dgdu + F_{p,a}^T · A_aa^{-1} · v_a
+/// λ_d += M_dd⁻ᵀ (v_d − A_da A_aa⁻¹ v_a)
+/// sg  += F_{p,a}ᵀ A_aa⁻¹ v_a
 /// ```
-#[allow(clippy::too_many_arguments)]
-fn apply_delta_g_out_mass_alg<M: Matrix, OutOp, RhsOp>(
-    buf: &mut DeltaGBuf<'_, M>,
-    s_i: &mut M::V,
-    sg_i: &mut M::V,
-    out: &OutOp,
-    fwd_rhs: &RhsOp,
-    p: &PartitionInfo<<M::V as Vector>::Index>,
-    rhs_jac_ad: &M,
-    sol_mdd: &impl LinearSolver<M>,
-    sol_jaa: &impl LinearSolver<M>,
-    t: M::T,
-) -> Result<(), DiffsolError>
+///
+/// With a mass matrix and no algebraic states, `λ += M⁻ᵀ v`. With no mass matrix, `λ += v`.
+/// [Self::project_add] does not change the algebraic part of `λ`: make the state consistent
+/// after it (see [crate::StateRefMut::set_consistent_augmented]).
+///
+/// The data jumps of the adjoint backward pass ([IntegrateDeltaG]), the reset jump
+/// ([crate::StateRefMut::apply_reset_with_adjoint_mass]) and the stop-time correction
+/// ([crate::StateRefMut::state_mut_adjoint_terminal_root_mass]) use it.
+pub(crate) struct AdjointMassProjection<M: Matrix, LS: LinearSolver<M>> {
+    mass_dd: Option<BlockInfoSol<M, LS>>,
+    algebraic: Option<AlgebraicBlocks<M, LS>>,
+}
+
+impl<M, LS> AdjointMassProjection<M, LS>
 where
-    OutOp: NonLinearOpAdjoint<V = M::V, T = M::T, M = M>
-        + NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
-    RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
+    M: Matrix,
+    LS: LinearSolver<M>,
 {
-    // g_p contribution: sg -= -g_p^T * dgdu  =>  sg += g_p^T * dgdu
-    out.sens_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nout, buf.tmp_nparams);
-    sg_i.sub_assign(&*buf.tmp_nparams);
+    /// Set up the block solvers from the structure of the adjoint mass matrix `mass` (`None`
+    /// for no mass matrix) and, if it has algebraic states, of the adjoint Jacobian that
+    /// `jacobian` gives (it is not called otherwise). `aug_ctx` is the context of the adjoint
+    /// state: one batch lane per adjoint channel. The block solvers stay at the problem's batch
+    /// count and their factorisations are broadcast over the channels. Call [Self::update]
+    /// before the first [Self::project_add].
+    pub(crate) fn new<J>(
+        mass: Option<&M>,
+        jacobian: impl FnOnce() -> Result<J, DiffsolError>,
+        nparams: usize,
+        aug_ctx: M::C,
+    ) -> Result<Self, DiffsolError>
+    where
+        J: Deref<Target = M>,
+    {
+        let Some(mass) = mass else {
+            return Ok(Self {
+                mass_dd: None,
+                algebraic: None,
+            });
+        };
+        let (algebraic_indices, differential_indices) = mass.partition_indices_by_zero_diagonal();
+        let [(dd, dd_idx), _, _, _] = mass.split(&algebraic_indices);
+        let mut mass_dd = BlockInfoSol {
+            block: dd,
+            src_indices: dd_idx,
+            solver: LS::default(),
+        };
+        mass_dd.solver.set_sparsity(&MatrixLinearOp(&mass_dd.block));
+        let algebraic = if algebraic_indices.len() > 0 {
+            let jacobian = jacobian()?;
+            let [_, (ad, ad_idx), _, (aa, aa_idx)] = jacobian.split(&algebraic_indices);
+            let mut jac_aa = BlockInfoSol {
+                block: aa,
+                src_indices: aa_idx,
+                solver: LS::default(),
+            };
+            jac_aa.solver.set_sparsity(&MatrixLinearOp(&jac_aa.block));
+            Some(AlgebraicBlocks {
+                jac_aa,
+                jac_ad: BlockInfo {
+                    block: ad,
+                    src_indices: ad_idx,
+                },
+                tmp_algebraic: M::V::zeros(algebraic_indices.len(), aug_ctx.clone()),
+                tmp_differential: M::V::zeros(differential_indices.len(), aug_ctx.clone()),
+                tmp_differential2: M::V::zeros(differential_indices.len(), aug_ctx.clone()),
+                tmp_nparams: M::V::zeros(nparams, aug_ctx),
+                partition: PartitionInfo {
+                    algebraic_indices,
+                    differential_indices,
+                },
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            mass_dd: Some(mass_dd),
+            algebraic,
+        })
+    }
 
-    // -g_y^T * dgdu
-    out.jac_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nout, buf.tmp_nstates2);
+    /// [Self::new], then [Self::update]: the solvers factorise `mass` and the Jacobian that
+    /// `jacobian` gives (called at most once).
+    pub(crate) fn new_updated(
+        mass: Option<&M>,
+        jacobian: impl FnOnce() -> Result<M, DiffsolError>,
+        nparams: usize,
+        aug_ctx: M::C,
+    ) -> Result<Self, DiffsolError> {
+        // the Jacobian that sets up the blocks is also the one to factorise
+        let mut jac = None;
+        let mut projection = Self::new(
+            mass,
+            || -> Result<&M, DiffsolError> { Ok(jac.insert(jacobian()?)) },
+            nparams,
+            aug_ctx,
+        )?;
+        if let Some(mass) = mass {
+            projection.factorise(mass, jac.as_ref())?;
+        }
+        Ok(projection)
+    }
 
-    // gather v_d and v_a from -g_y^T * dgdu
-    buf.tmp_differential
-        .gather(buf.tmp_nstates2, &p.differential_indices);
-    buf.tmp_algebraic
-        .gather(buf.tmp_nstates2, &p.algebraic_indices);
+    /// Factorise the blocks of the adjoint mass matrix that `mass` gives and, if there are
+    /// algebraic states, of the adjoint Jacobian that `jacobian` gives. Does nothing (and calls
+    /// neither) if there is no mass matrix.
+    pub(crate) fn update<MRef, J>(
+        &mut self,
+        mass: impl FnOnce() -> MRef,
+        jacobian: impl FnOnce() -> Result<J, DiffsolError>,
+    ) -> Result<(), DiffsolError>
+    where
+        MRef: Deref<Target = M>,
+        J: Deref<Target = M>,
+    {
+        if self.mass_dd.is_none() {
+            return Ok(());
+        }
+        let jacobian = match self.algebraic {
+            Some(_) => Some(jacobian()?),
+            None => None,
+        };
+        self.factorise(&mass(), jacobian.as_deref())
+    }
 
-    // accumulate (v_d - A_da * A_aa^{-1} * v_a) in tmp_differential
-    sol_jaa.solve_in_place(buf.tmp_algebraic)?;
-    rhs_jac_ad.gemv(
-        M::T::one(),
-        buf.tmp_algebraic,
-        -M::T::one(),
-        buf.tmp_differential,
-    );
+    /// Gather and factorise the blocks of `mass` and, with algebraic states, of `jacobian`
+    /// (`Some` exactly if there are algebraic states).
+    fn factorise(&mut self, mass: &M, jacobian: Option<&M>) -> Result<(), DiffsolError> {
+        debug_assert_eq!(self.algebraic.is_some(), jacobian.is_some());
+        if let (Some(alg), Some(jacobian)) = (self.algebraic.as_mut(), jacobian) {
+            alg.jac_ad.block.gather(jacobian, &alg.jac_ad.src_indices);
+            alg.jac_aa.block.gather(jacobian, &alg.jac_aa.src_indices);
+            LaLinearSolver::set_linearisation(
+                &mut alg.jac_aa.solver,
+                &MatrixLinearOp(&alg.jac_aa.block),
+            )?;
+        }
+        if let Some(mass_dd) = self.mass_dd.as_mut() {
+            mass_dd.block.gather(mass, &mass_dd.src_indices);
+            LaLinearSolver::set_linearisation(
+                &mut mass_dd.solver,
+                &MatrixLinearOp(&mass_dd.block),
+            )?;
+        }
+        Ok(())
+    }
 
-    // differential update: λ_d += M_dd^{-1} * (v_d - A_da * A_aa^{-1} * v_a)
-    sol_mdd.solve_in_place(buf.tmp_differential)?;
-    buf.tmp_differential2.gather(s_i, &p.differential_indices);
-    buf.tmp_differential2.add_assign(&*buf.tmp_differential);
-    buf.tmp_differential2.scatter(&p.differential_indices, s_i);
+    /// Apply `M_dd⁻ᵀ` (factorised by the last [Self::update]) to `x` in place. Does nothing if
+    /// there is no mass matrix.
+    pub(crate) fn mass_solve_in_place(&self, x: &mut M::V) -> Result<(), DiffsolError> {
+        match self.mass_dd.as_ref() {
+            Some(mass_dd) => Ok(mass_dd.solver.solve_in_place(x)?),
+            None => Ok(()),
+        }
+    }
 
-    // parameter contribution from the algebraic constraint:
-    // sg += -F_{p,a}^T * A_aa^{-1} * (-g_{y,a}^T * dgdu)
-    buf.tmp_nstates2.fill(M::T::zero());
-    buf.tmp_algebraic
-        .scatter(&p.algebraic_indices, buf.tmp_nstates2);
-    fwd_rhs.sens_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nstates2, buf.tmp_nparams);
-    sg_i.add_assign(&*buf.tmp_nparams);
-    Ok(())
-}
+    /// Add to `s` (the adjoint state) and `sg` (the parameter gradient) the change for the
+    /// change `v` of `Mᵀλ` (see [AdjointMassProjection]). `fwd_rhs` is the rhs of the forward
+    /// equations, and `y` and `t` the forward state and time of the factorisation. `v` is
+    /// used as scratch space: its value after the call is not specified.
+    pub(crate) fn project_add<RhsOp>(
+        &mut self,
+        v: &mut M::V,
+        s: &mut M::V,
+        sg: &mut M::V,
+        fwd_rhs: &RhsOp,
+        y: &M::V,
+        t: M::T,
+    ) -> Result<(), DiffsolError>
+    where
+        RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
+    {
+        match (self.mass_dd.as_ref(), self.algebraic.as_mut()) {
+            (Some(mass_dd), Some(alg)) => {
+                let p = &alg.partition;
+                alg.tmp_differential.gather(v, &p.differential_indices);
+                alg.tmp_algebraic.gather(v, &p.algebraic_indices);
 
-/// Discrete delta: output operator `g(y)` and mass matrix, no algebraic indices.
-///
-/// ```text
-/// v = G_y^T · dgdu
-///
-/// λ^+ = λ^- + M^{-1} · v
-/// sg^+ = sg^- + G_p^T · dgdu
-/// ```
-fn apply_delta_g_out_mass<M: Matrix, OutOp>(
-    buf: &mut DeltaGBuf<'_, M>,
-    s_i: &mut M::V,
-    sg_i: &mut M::V,
-    out: &OutOp,
-    sol_mdd: &impl LinearSolver<M>,
-    t: M::T,
-) -> Result<(), DiffsolError>
-where
-    OutOp: NonLinearOpAdjoint<V = M::V, T = M::T, M = M>
-        + NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
-{
-    out.sens_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nout, buf.tmp_nparams);
-    sg_i.sub_assign(&*buf.tmp_nparams);
+                // v_d - A_da A_aa⁻¹ v_a
+                alg.jac_aa.solver.solve_in_place(&mut alg.tmp_algebraic)?;
+                alg.jac_ad.block.gemv(
+                    -M::T::one(),
+                    &alg.tmp_algebraic,
+                    M::T::one(),
+                    &mut alg.tmp_differential,
+                );
 
-    out.jac_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nout, buf.tmp_nstates2);
-    sol_mdd.solve_in_place(buf.tmp_nstates2)?;
-    s_i.sub_assign(&*buf.tmp_nstates2);
-    Ok(())
-}
+                // λ_d += M_dd⁻ᵀ (v_d - A_da A_aa⁻¹ v_a)
+                mass_dd.solver.solve_in_place(&mut alg.tmp_differential)?;
+                alg.tmp_differential2.gather(s, &p.differential_indices);
+                alg.tmp_differential2.add_assign(&alg.tmp_differential);
+                alg.tmp_differential2.scatter(&p.differential_indices, s);
 
-/// Discrete delta: output operator `g(y)`, no mass matrix.
-///
-/// ```text
-/// v = G_y^T · dgdu
-///
-/// λ^+ = λ^- + v
-/// sg^+ = sg^- + G_p^T · dgdu
-/// ```
-fn apply_delta_g_out<M: Matrix, OutOp>(
-    buf: &mut DeltaGBuf<'_, M>,
-    s_i: &mut M::V,
-    sg_i: &mut M::V,
-    out: &OutOp,
-    t: M::T,
-) where
-    OutOp: NonLinearOpAdjoint<V = M::V, T = M::T, M = M>
-        + NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
-{
-    out.sens_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nout, buf.tmp_nparams);
-    sg_i.sub_assign(&*buf.tmp_nparams);
-
-    out.jac_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nout, buf.tmp_nstates2);
-    s_i.sub_assign(&*buf.tmp_nstates2);
-}
-
-/// Discrete delta: no output operator, mass matrix and algebraic indices.
-///
-/// Without an output function, `dgdu` is applied directly to the adjoint state.
-/// Let `A = -F_y^T` be the adjoint Jacobian, partitioned `A_dd, A_da, A_ad, A_aa`.
-///
-/// ```text
-/// λ_d^+ = λ_d^- + M_dd^{-1} · (dgdu_d - A_da · A_aa^{-1} · dgdu_a)
-/// sg^+  = sg^-  + F_{p,a}^T · A_aa^{-1} · dgdu_a
-/// ```
-#[allow(clippy::too_many_arguments)]
-fn apply_delta_g_no_out_mass_alg<M: Matrix, RhsOp>(
-    buf: &mut DeltaGBuf<'_, M>,
-    s_i: &mut M::V,
-    sg_i: &mut M::V,
-    p: &PartitionInfo<<M::V as Vector>::Index>,
-    rhs_jac_ad: &M,
-    fwd_rhs: &RhsOp,
-    sol_mdd: &impl LinearSolver<M>,
-    sol_jaa: &impl LinearSolver<M>,
-    t: M::T,
-) -> Result<(), DiffsolError>
-where
-    RhsOp: NonLinearOpSensAdjoint<V = M::V, T = M::T, M = M>,
-{
-    buf.tmp_differential
-        .gather(buf.tmp_nout, &p.differential_indices);
-    buf.tmp_algebraic.gather(buf.tmp_nout, &p.algebraic_indices);
-
-    // accumulate (dgdu_d - A_da * A_aa^{-1} * dgdu_a) in tmp_differential
-    sol_jaa.solve_in_place(buf.tmp_algebraic)?;
-    rhs_jac_ad.gemv(
-        -M::T::one(),
-        buf.tmp_algebraic,
-        M::T::one(),
-        buf.tmp_differential,
-    );
-
-    // differential update: λ_d += M_dd^{-1} * (dgdu_d - A_da * A_aa^{-1} * dgdu_a)
-    sol_mdd.solve_in_place(buf.tmp_differential)?;
-    buf.tmp_differential2.gather(s_i, &p.differential_indices);
-    buf.tmp_differential2.add_assign(&*buf.tmp_differential);
-    buf.tmp_differential2.scatter(&p.differential_indices, s_i);
-
-    // parameter contribution from the algebraic constraint:
-    // sg += F_{p,a}^T * A_aa^{-1} * dgdu_a = sg - (-F_{p,a}^T * A_aa^{-1} * dgdu_a)
-    buf.tmp_nstates2.fill(M::T::zero());
-    buf.tmp_algebraic
-        .scatter(&p.algebraic_indices, buf.tmp_nstates2);
-    fwd_rhs.sens_transpose_mul_inplace(buf.tmp_nstates, t, buf.tmp_nstates2, buf.tmp_nparams);
-    sg_i.sub_assign(&*buf.tmp_nparams);
-    Ok(())
-}
-
-/// Discrete delta: no output operator, mass matrix, no algebraic indices.
-///
-/// ```text
-/// λ^+ = λ^- + M^{-1} · dgdu
-/// ```
-fn apply_delta_g_no_out_mass<M: Matrix>(
-    buf: &mut DeltaGBuf<'_, M>,
-    s_i: &mut M::V,
-    sol_mdd: &impl LinearSolver<M>,
-) -> Result<(), DiffsolError> {
-    sol_mdd.solve_in_place(buf.tmp_nout)?;
-    s_i.add_assign(&*buf.tmp_nout);
-    Ok(())
-}
-
-/// Discrete delta: no output operator, no mass matrix.
-///
-/// ```text
-/// λ^+ = λ^- + dgdu
-/// ```
-fn apply_delta_g_no_out<M: Matrix>(buf: &DeltaGBuf<'_, M>, s_i: &mut M::V) {
-    s_i.add_assign(&*buf.tmp_nout);
+                // the parameter term of the algebraic constraint:
+                // sg += F_{p,a}ᵀ A_aa⁻¹ v_a = sg - (-F_pᵀ (A_aa⁻¹ v_a in the algebraic states))
+                v.fill(M::T::zero());
+                alg.tmp_algebraic.scatter(&p.algebraic_indices, v);
+                fwd_rhs.sens_transpose_mul_inplace(y, t, v, &mut alg.tmp_nparams);
+                sg.sub_assign(&alg.tmp_nparams);
+            }
+            (Some(mass_dd), None) => {
+                mass_dd.solver.solve_in_place(v)?;
+                s.add_assign(&*v);
+            }
+            _ => s.add_assign(&*v),
+        }
+        Ok(())
+    }
 }
 
 /// Copy each vector of `channels` (one lane per problem batch `b`) into the lanes
@@ -753,17 +786,16 @@ pub(crate) fn scatter_channels<'b, V: Vector + 'b>(
     }
 }
 
+/// The jumps of the adjoint at the times of the data. With the cost gradient `dgdu` at the time
+/// and the output `g(y)`, the jump of `Mᵀλ` is `v = g_yᵀ dgdu` (`v = dgdu` with no output
+/// function), and `sg += g_pᵀ dgdu`. [AdjointMassProjection] then gives the jump of `λ`.
 pub(crate) struct IntegrateDeltaG<M: Matrix, LS: LinearSolver<M>> {
-    rhs_jac_aa: Option<BlockInfoSol<M, LS>>,
-    rhs_jac_ad: Option<BlockInfo<M>>,
-    mass_dd: Option<BlockInfoSol<M, LS>>,
-    partition: Option<PartitionInfo<<M::V as Vector>::Index>>,
-    tmp_algebraic: M::V,
-    tmp_differential: M::V,
-    tmp_differential2: M::V,
-    tmp_nparams: M::V,
+    projection: AdjointMassProjection<M, LS>,
+    /// the interpolated forward state, at the problem's batch count
     tmp_nstates: M::V,
+    /// the jump `v` with an output function, one lane per adjoint channel
     tmp_nstates2: M::V,
+    tmp_nparams: M::V,
     tmp_nout: M::V,
 }
 
@@ -774,100 +806,46 @@ where
 {
     /// `aug_ctx` is the augmented context: one batch lane per adjoint channel, used for every
     /// scratch buffer that holds per-channel data (all of them except the interpolated forward
-    /// state). The block solvers stay at the problem's batch count and their factorisations are
-    /// broadcast over the channels.
+    /// state).
     pub(crate) fn new<'a, Eqn, Solver>(solver: &Solver, aug_ctx: M::C) -> Result<Self, DiffsolError>
     where
         Eqn: OdeEquations<M = M, V = M::V, T = M::T, C = M::C> + 'a,
         Solver: OdeSolverMethod<'a, Eqn>,
     {
         let eqn = &solver.problem().eqn;
-        let ctx = solver.problem().eqn.context();
-        let (partition, mass_dd, rhs_jac_aa, rhs_jac_ad) = if let Some(_mass) = eqn.mass() {
-            let mass_matrix = solver.mass().unwrap();
-            let (algebraic_indices, differential_indices) =
-                mass_matrix.partition_indices_by_zero_diagonal();
-
-            // setup mass solver
-            let [(dd, dd_idx), _, _, _] = mass_matrix.split(&algebraic_indices);
-            let mut mass_dd = BlockInfoSol {
-                block: dd,
-                src_indices: dd_idx,
-                solver: LS::default(),
-            };
-            mass_dd.solver.set_sparsity(&MatrixLinearOp(&mass_dd.block));
-
-            // setup jacobian solver if there are algebraic indices
-            let (rhs_jac_aa, rhs_jac_ad) = if algebraic_indices.len() > 0 {
-                let jacobian = solver
-                    .jacobian()
-                    .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))?;
-                let [_, (ad, ad_idx), _, (aa, aa_idx)] = jacobian.split(&algebraic_indices);
-                let mut rhs_jac_aa = BlockInfoSol {
-                    block: aa,
-                    src_indices: aa_idx,
-                    solver: LS::default(),
-                };
-                rhs_jac_aa
-                    .solver
-                    .set_sparsity(&MatrixLinearOp(&rhs_jac_aa.block));
-                let rhs_jac_ad = BlockInfo {
-                    block: ad,
-                    src_indices: ad_idx,
-                };
-                (Some(rhs_jac_aa), Some(rhs_jac_ad))
-            } else {
-                (None, None)
-            };
-            let partition = PartitionInfo {
-                algebraic_indices,
-                differential_indices,
-            };
-            (Some(partition), Some(mass_dd), rhs_jac_aa, rhs_jac_ad)
-        } else {
-            (None, None, None, None)
-        };
+        let ctx = eqn.context();
         let nparams = eqn.rhs().nparams();
         let nstates = eqn.rhs().nstates();
         let nout = eqn.out().map(|o| o.nout()).unwrap_or(nstates);
-        let tmp_nstates = M::V::zeros(nstates, ctx.clone());
-        let tmp_nstates2 = M::V::zeros(nstates, aug_ctx.clone());
-        let tmp_nparams = M::V::zeros(nparams, aug_ctx.clone());
-        let tmp_nout = M::V::zeros(nout, aug_ctx.clone());
-        let nalgebraic = partition
-            .as_ref()
-            .map(|p| p.algebraic_indices.len())
-            .unwrap_or(0);
-        let ndifferential = nstates - nalgebraic;
-        let tmp_algebraic = M::V::zeros(nalgebraic, aug_ctx.clone());
-        let tmp_differential = M::V::zeros(ndifferential, aug_ctx.clone());
-        let tmp_differential2 = M::V::zeros(ndifferential, aug_ctx);
+        let mass = eqn.mass().map(|_| solver.mass().unwrap());
+        let projection = AdjointMassProjection::new(
+            mass.as_deref(),
+            || {
+                solver
+                    .jacobian()
+                    .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))
+            },
+            nparams,
+            aug_ctx.clone(),
+        )?;
         Ok(Self {
-            rhs_jac_aa,
-            rhs_jac_ad,
-            mass_dd,
-            tmp_nparams,
-            tmp_algebraic,
-            partition,
-            tmp_nstates,
-            tmp_nout,
-            tmp_differential,
-            tmp_differential2,
-            tmp_nstates2,
+            projection,
+            tmp_nstates: M::V::zeros(nstates, ctx.clone()),
+            tmp_nstates2: M::V::zeros(nstates, aug_ctx.clone()),
+            tmp_nparams: M::V::zeros(nparams, aug_ctx.clone()),
+            tmp_nout: M::V::zeros(nout, aug_ctx),
         })
     }
+
     /// The forward state at the time of the last [Self::integrate_delta_g].
     pub(crate) fn forward_state(&self) -> &M::V {
         &self.tmp_nstates
     }
 
-    /// Apply `M_dd^{-1}` (the differential block of the mass matrix, factorised by the last
-    /// [Self::integrate_delta_g]) to `x` in place. Does nothing if there is no mass matrix.
+    /// Apply `M_dd⁻ᵀ` (the differential block of the adjoint mass matrix, factorised by the
+    /// last [Self::integrate_delta_g]) to `x` in place. Does nothing if there is no mass matrix.
     pub(crate) fn mass_solve_in_place(&self, x: &mut M::V) -> Result<(), DiffsolError> {
-        match self.mass_dd.as_ref() {
-            Some(mass_dd) => Ok(mass_dd.solver.solve_in_place(x)?),
-            None => Ok(()),
-        }
+        self.projection.mass_solve_in_place(x)
     }
 
     pub(crate) fn integrate_delta_g<'a, 'b, Eqn, S1, Solver>(
@@ -887,35 +865,19 @@ where
             .unwrap()
             .interpolate_forward_state(t, &mut self.tmp_nstates)?;
 
-        // if there are algebraic indices, setup the solver for (f*_y^a)^{-1} and M_dd*^-1
-        if let Some(rhs_jac_aa) = self.rhs_jac_aa.as_mut() {
-            let jacobian = solver.jacobian().unwrap();
-            let rhs_jac_ad = self.rhs_jac_ad.as_mut().unwrap();
-            rhs_jac_ad.block.gather(&jacobian, &rhs_jac_ad.src_indices);
-            rhs_jac_aa.block.gather(&jacobian, &rhs_jac_aa.src_indices);
-            LaLinearSolver::set_linearisation(
-                &mut rhs_jac_aa.solver,
-                &MatrixLinearOp(&rhs_jac_aa.block),
-            )?;
-        };
-
-        // if there is a mass matrix, setup the solver for M_dd*^-1
-        if let Some(mass_dd) = self.mass_dd.as_mut() {
-            let mass = solver.mass().unwrap();
-            mass_dd.block.gather(&mass, &mass_dd.src_indices);
-            LaLinearSolver::set_linearisation(
-                &mut mass_dd.solver,
-                &MatrixLinearOp(&mass_dd.block),
-            )?;
-        }
-
-        // tmp_nout = all
-        // tmp_nstates = all
-        // tmp_nstates = out
-        // tmp_differential = algebraic or mass
-        // tmp_algebraic = algebraic
-        // tmp_differential2 = algebraic
-        // tmp_nparams = out
+        // factorise M_dd and, with algebraic states, A_aa at this time
+        self.projection.update(
+            || {
+                solver
+                    .mass()
+                    .expect("the solver has the mass matrix of the problem")
+            },
+            || {
+                solver
+                    .jacobian()
+                    .ok_or(DiffsolError::from(OdeSolverError::JacobianNotAvailable))
+            },
+        )?;
 
         let out = solver.augmented_eqn().unwrap().eqn().out();
         let fwd_rhs = solver.augmented_eqn().unwrap().eqn().rhs();
@@ -924,48 +886,22 @@ where
         // gather the per-channel cost gradients into the channel lanes, then apply the jump to
         // every channel in one pass
         scatter_channels(dgdus, nchannels, &mut self.tmp_nout);
-        {
-            let s_i = &mut *state_mut.s;
-            let sg_i = &mut *state_mut.sg;
-
-            let mut buf = DeltaGBuf {
-                tmp_nstates: &self.tmp_nstates,
-                tmp_nstates2: &mut self.tmp_nstates2,
-                tmp_differential: &mut self.tmp_differential,
-                tmp_algebraic: &mut self.tmp_algebraic,
-                tmp_differential2: &mut self.tmp_differential2,
-                tmp_nparams: &mut self.tmp_nparams,
-                tmp_nout: &mut self.tmp_nout,
-            };
-            let sol_mdd_opt = self.mass_dd.as_ref().map(|m| &m.solver);
-            let sol_jaa_opt = self.rhs_jac_aa.as_ref().map(|m| &m.solver);
-
-            if let (Some(out), Some(sol_mdd), Some(sol_jaa)) =
-                (out.as_ref(), sol_mdd_opt, sol_jaa_opt)
-            {
-                let p = self.partition.as_ref().unwrap();
-                let rhs_jac_ad = &self.rhs_jac_ad.as_ref().unwrap().block;
-                apply_delta_g_out_mass_alg(
-                    &mut buf, s_i, sg_i, out, &fwd_rhs, p, rhs_jac_ad, sol_mdd, sol_jaa, t,
-                )?;
-            } else if let (Some(out), Some(sol_mdd)) = (out.as_ref(), sol_mdd_opt) {
-                apply_delta_g_out_mass(&mut buf, s_i, sg_i, out, sol_mdd, t)?;
-            } else if let Some(out) = out.as_ref() {
-                apply_delta_g_out(&mut buf, s_i, sg_i, out, t);
-            } else if let (Some(sol_mdd), Some(sol_jaa)) = (sol_mdd_opt, sol_jaa_opt) {
-                let p = self.partition.as_ref().unwrap();
-                let rhs_jac_ad = &self.rhs_jac_ad.as_ref().unwrap().block;
-                apply_delta_g_no_out_mass_alg(
-                    &mut buf, s_i, sg_i, p, rhs_jac_ad, &fwd_rhs, sol_mdd, sol_jaa, t,
-                )?;
-            } else if let Some(sol_mdd) = sol_mdd_opt {
-                apply_delta_g_no_out_mass(&mut buf, s_i, sol_mdd)?;
-            } else {
-                apply_delta_g_no_out(&buf, s_i);
+        let x = &self.tmp_nstates;
+        let v = match out.as_ref() {
+            Some(out) => {
+                // the adjoint methods give the negative transpose: sg -= -g_pᵀ dgdu, and
+                // v = -(-g_yᵀ dgdu)
+                out.sens_transpose_mul_inplace(x, t, &self.tmp_nout, &mut self.tmp_nparams);
+                state_mut.sg.sub_assign(&self.tmp_nparams);
+                out.jac_transpose_mul_inplace(x, t, &self.tmp_nout, &mut self.tmp_nstates2);
+                self.tmp_nstates2.mul_assign(scale(-M::T::one()));
+                &mut self.tmp_nstates2
             }
-        }
-
-        Ok(())
+            // with no output function the output is the state: v = dgdu
+            None => &mut self.tmp_nout,
+        };
+        self.projection
+            .project_add(v, state_mut.s, state_mut.sg, &fwd_rhs, x, t)
     }
 }
 
@@ -1012,7 +948,7 @@ mod terminal_root_tests {
             .collect()
     }
 
-    fn assert_close(what: &str, actual: &[f64], expected: &[f64], tol: f64) {
+    pub(super) fn assert_close(what: &str, actual: &[f64], expected: &[f64], tol: f64) {
         assert_eq!(actual.len(), expected.len(), "{what}: length");
         for (j, (a, e)) in actual.iter().zip(expected).enumerate() {
             assert!(
@@ -1281,4 +1217,299 @@ mod terminal_root_tests {
 
     terminal_root_tests!(bdf, bdf, bdf_sens, bdf_solver_adjoint);
     terminal_root_tests!(esdirk34, esdirk34, esdirk34_sens, esdirk34_solver_adjoint);
+}
+
+/// Tests of the adjoint resets and the stop-time correction with a mass matrix: with no
+/// algebraic states ([LogisticResetMass]), and for a DAE whose root and reset depend on the
+/// algebraic state ([LogisticDaeReset], [LogisticDaeRoot]). The adjoint gradients are compared
+/// with the forward sensitivities and with central finite differences.
+#[cfg(test)]
+mod mass_event_tests {
+    use crate::{
+        ode_equations::test_models::hessian_models::{
+            model_problem, HessModel, LogisticDaeReset, LogisticDaeRoot, LogisticResetMass,
+            ModelEqn,
+        },
+        Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, DefaultDenseMatrix, DefaultSolver,
+        DenseMatrix, Matrix, MatrixCommon, NalgebraMat, OdeSolverMethod, OdeSolverProblem,
+        OdeSolverState, OdeSolverStopReason, Op, SegmentEnd, SensitivitiesOdeSolverMethod, Vector,
+    };
+
+    use super::terminal_root_tests::assert_close;
+
+    type M = NalgebraMat<f64>;
+    type V = <M as MatrixCommon>::V;
+    type Dense = <V as DefaultDenseMatrix>::M;
+    type Ls = <M as DefaultSolver>::LS;
+
+    const P: [f64; 3] = [2.0, 2.0, 1.0];
+    /// For the models with a reset: times between the resets, far enough from them for the
+    /// central differences in `p`. The solves end at the last time.
+    const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
+    /// For [LogisticDaeRoot]: the root is at `τ ≈ 0.7`. The last time is after it, so its column
+    /// is the stop column. The solves end at the root.
+    const ROOT_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
+    const TOL: f64 = 1e-11;
+
+    fn problem<D: HessModel>(p: &[f64]) -> OdeSolverProblem<ModelEqn<D, M>> {
+        model_problem::<D, M>(p, TOL, TOL)
+    }
+
+    /// The weights `W` (`nout x ncols`, column-major) of the data loss `L = Σ W ∘ g(t_c)`, so
+    /// `dgdu = W`.
+    fn weights(nout: usize, ncols: usize) -> Vec<f64> {
+        (0..nout * ncols)
+            .map(|k| 0.3 + 0.2 * (k % 3) as f64 - 0.5 * (k % 2) as f64)
+            .collect()
+    }
+
+    fn dgdu(nout: usize, ncols: usize) -> Dense {
+        Dense::from_vec(nout, ncols, weights(nout, ncols), Default::default())
+    }
+
+    /// Central finite differences of each entry of `f` with respect to each parameter at [P]:
+    /// `[entry][param]`.
+    fn fd(f: impl Fn(&[f64]) -> Vec<f64>) -> Vec<Vec<f64>> {
+        let cols: Vec<Vec<f64>> = (0..P.len())
+            .map(|j| {
+                let h = 1e-5;
+                let mut p = P;
+                p[j] += h;
+                let fp = f(&p);
+                p[j] -= 2.0 * h;
+                let fm = f(&p);
+                fp.iter()
+                    .zip(&fm)
+                    .map(|(a, b)| (a - b) / (2.0 * h))
+                    .collect()
+            })
+            .collect();
+        (0..cols[0].len())
+            .map(|i| cols.iter().map(|c| c[i]).collect())
+            .collect()
+    }
+
+    // The finite differences use ESDIRK34 solves: the step and order sequence of a BDF solve
+    // changes with the parameters, so the BDF loss is not smooth enough for them.
+
+    /// The data loss `L(p)` from a dense solve.
+    fn data_loss<D: HessModel>(p: &[f64], t_eval: &[f64]) -> f64 {
+        let problem = problem::<D>(p);
+        let mut solver = problem.esdirk34::<Ls>().unwrap();
+        let (ys, _) = solver.solve_dense(t_eval).unwrap();
+        assert_eq!(ys.ncols(), t_eval.len());
+        let w = weights(ys.nrows(), ys.ncols());
+        (0..ys.ncols())
+            .flat_map(|c| (0..ys.nrows()).map(move |i| (i, c)))
+            .map(|(i, c)| w[c * ys.nrows() + i] * ys.get_index(i, c))
+            .sum()
+    }
+
+    /// The integral of each output from `0` to the end of a solve to `t_end` (or to the root).
+    fn integral<D: HessModel>(p: &[f64], t_end: f64) -> Vec<f64> {
+        let mut problem = problem::<D>(p);
+        problem.integrate_out = true;
+        let mut solver = problem.esdirk34::<Ls>().unwrap();
+        let (path, _, _, _) = solver.solve_with_checkpointing(t_end, None).unwrap();
+        path.last()
+            .unwrap()
+            .last_checkpoint()
+            .as_ref()
+            .g
+            .clone_as_vec()
+    }
+
+    /// The gradient of the data loss from the forward sensitivities of a BDF dense solve.
+    fn forward_grad<D: HessModel>(t_eval: &[f64]) -> Vec<f64> {
+        let problem = problem::<D>(&P);
+        let mut solver = problem.bdf_sens::<Ls>().unwrap();
+        let (ys, sens, _) = solver.solve_dense_sensitivities(t_eval).unwrap();
+        let w = weights(ys.nrows(), ys.ncols());
+        sens.iter()
+            .map(|s| {
+                (0..s.ncols())
+                    .flat_map(|c| (0..s.nrows()).map(move |i| (i, c)))
+                    .map(|(i, c)| w[c * s.nrows() + i] * s.get_index(i, c))
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// The adjoint gradient of the data loss (with data, as one channel), or of the integral of
+    /// each output (with no data, one channel per output): `[channel][param]`.
+    macro_rules! adjoint_grad {
+        ($d:ty, $fwd:ident, $adj:ident, $t_eval:expr, $with_data:expr) => {{
+            let t_eval: &[f64] = $t_eval;
+            let with_data: bool = $with_data;
+            let mut problem = problem::<$d>(&P);
+            problem.integrate_out = !with_data;
+            let mut solver = problem.$fwd::<Ls>().unwrap();
+            let (path, _, _, _) = solver
+                .solve_with_checkpointing(*t_eval.last().unwrap(), None)
+                .unwrap();
+            let nchannels = with_data.then_some(1);
+            let adjoint = problem
+                .$adj::<Ls, _>(path, Some(solver), nchannels)
+                .unwrap();
+            let (state, _) = if with_data {
+                let dgdu = dgdu(problem.eqn.nout(), t_eval.len());
+                adjoint
+                    .solve_adjoint_backwards_pass(t_eval, &[&dgdu])
+                    .unwrap()
+            } else {
+                adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap()
+            };
+            state
+                .as_ref()
+                .sg
+                .clone_as_vec()
+                .chunks(P.len())
+                .map(|c| c.to_vec())
+                .collect::<Vec<_>>()
+        }};
+    }
+
+    /// The forward solve applies resets (or stops at the root), so the tests use the corrections.
+    fn check_events<D: HessModel>(t_eval: &[f64], stop: bool) {
+        let problem = problem::<D>(&P);
+        let mut solver = problem.bdf::<Ls>().unwrap();
+        let (path, _, _, reason) = solver
+            .solve_with_checkpointing(*t_eval.last().unwrap(), None)
+            .unwrap();
+        if stop {
+            assert!(matches!(reason, OdeSolverStopReason::RootFound(_, _)));
+            assert!(matches!(path.last().unwrap().end(), SegmentEnd::Stop(_)));
+        } else {
+            assert_eq!(reason, OdeSolverStopReason::TstopReached);
+            assert!(path.len() > 2, "the forward solve must apply two resets");
+        }
+    }
+
+    /// The tests of model `$d` for BDF and ESDIRK34, in modules `$name::bdf` and
+    /// `$name::esdirk34`.
+    macro_rules! mass_event_tests {
+        ($name:ident, $d:ty, $t_eval:expr, $stop:expr) => {
+            mod $name {
+                use super::*;
+                mass_event_tests!(@solver bdf, $d, $t_eval, $stop, bdf, bdf_solver_adjoint);
+                mass_event_tests!(
+                    @solver esdirk34,
+                    $d,
+                    $t_eval,
+                    $stop,
+                    esdirk34,
+                    esdirk34_solver_adjoint
+                );
+            }
+        };
+        (@solver $name:ident, $d:ty, $t_eval:expr, $stop:expr, $fwd:ident, $adj:ident) => {
+            mod $name {
+                use super::*;
+
+                #[test]
+                fn forward_solve_has_events() {
+                    check_events::<$d>(&$t_eval, $stop);
+                }
+
+                #[test]
+                fn data_adjoint_matches_forward_sens_and_fd() {
+                    let grad = adjoint_grad!($d, $fwd, $adj, &$t_eval, true);
+                    let expected = forward_grad::<$d>(&$t_eval);
+                    // the BDF adjoint of the same model with no mass matrix (LogisticReset)
+                    // is also within about 3e-6 of the forward sensitivities: this is the
+                    // accuracy of the solves
+                    assert_close("data adjoint vs forward", &grad[0], &expected, 1e-5);
+                    let fd = fd(|p| vec![data_loss::<$d>(p, &$t_eval)]);
+                    assert_close("data adjoint vs fd", &grad[0], &fd[0], 1e-4);
+                }
+
+                #[test]
+                fn integral_adjoint_matches_fd() {
+                    let t_end = *$t_eval.last().unwrap();
+                    let grad = adjoint_grad!($d, $fwd, $adj, &$t_eval, false);
+                    let fd = fd(|p| integral::<$d>(p, t_end));
+                    assert_eq!(grad.len(), fd.len());
+                    for (i, (g, e)) in grad.iter().zip(&fd).enumerate() {
+                        assert_close(&format!("integral adjoint {i} vs fd"), g, e, 1e-4);
+                    }
+                }
+            }
+        };
+    }
+
+    /// After each data jump of a DAE, the adjoint state must be fully consistent, also the
+    /// algebraic part of `ds`. With an incorrect algebraic part (it was 0), each rejected step is
+    /// tried again from the same start, and the backward pass of this problem took 2059
+    /// (ESDIRK34) and 7006 (BDF) steps, in place of 973 and 4748. The step limits catch this.
+    macro_rules! many_data_points_test {
+        ($name:ident, $fwd:ident, $adj:ident, $max_steps:expr) => {
+            #[test]
+            fn $name() {
+                use crate::OdeSolverConfig;
+                let t_eval: Vec<f64> = (1..=42).map(|i| 0.05 * i as f64).collect();
+                let problem = problem::<LogisticDaeReset>(&P);
+                let mut solver = problem.$fwd::<Ls>().unwrap();
+                let (path, _, _, _) = solver
+                    .solve_with_checkpointing(*t_eval.last().unwrap(), None)
+                    .unwrap();
+                let mut adjoint = problem.$adj::<Ls, _>(path, Some(solver), Some(1)).unwrap();
+                *adjoint.config_mut().as_base_mut().maximum_number_timesteps = $max_steps;
+                let dgdu = dgdu(problem.eqn.nout(), t_eval.len());
+                let (state, _) = adjoint
+                    .solve_adjoint_backwards_pass(&t_eval, &[&dgdu])
+                    .unwrap();
+                // the ESDIRK34 adjoint is about 1.2e-5 (relative) from the forward
+                // sensitivities here, also with the old algebraic part of ds
+                let expected = forward_grad::<LogisticDaeReset>(&t_eval);
+                assert_close(
+                    "many data points",
+                    &state.as_ref().sg.clone_as_vec(),
+                    &expected,
+                    2e-5,
+                );
+            }
+        };
+    }
+    many_data_points_test!(
+        many_data_points_esdirk34,
+        esdirk34,
+        esdirk34_solver_adjoint,
+        1500
+    );
+    many_data_points_test!(many_data_points_bdf, bdf, bdf_solver_adjoint, 6000);
+
+    /// The second-order adjoint does not support a reset with a mass matrix: it must still
+    /// return an error.
+    #[test]
+    fn second_order_adjoint_refuses_mass_reset() {
+        let problem = problem::<LogisticResetMass>(&P);
+        let mut solver = problem.bdf_sens::<Ls>().unwrap();
+        let (path, _, _) = solver
+            .solve_dense_with_sens_checkpointing(&RESET_T_EVAL, None)
+            .unwrap();
+        assert!(path.len() > 1, "the forward solve must apply a reset");
+        let nt = RESET_T_EVAL.len();
+        let dgdu = dgdu(1, nt);
+        let d2 = Dense::zeros(1, nt, Default::default());
+        let adjoint = problem
+            .bdf_solver_adjoint2::<Ls, _>(path, Some(solver), Some(1))
+            .unwrap();
+        let Err(err) = adjoint.solve_adjoint2_backwards_pass(&RESET_T_EVAL, &[&dgdu], &[&d2])
+        else {
+            panic!("the second-order pass must fail");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::DiffsolError::OdeSolverError(
+                    crate::error::OdeSolverError::MassMatrixNotSupported
+                )
+            ),
+            "{err:?}"
+        );
+    }
+
+    mass_event_tests!(mass_reset, LogisticResetMass, RESET_T_EVAL, false);
+    mass_event_tests!(dae_reset, LogisticDaeReset, RESET_T_EVAL, false);
+    mass_event_tests!(dae_stop, LogisticDaeRoot, ROOT_T_EVAL, true);
 }

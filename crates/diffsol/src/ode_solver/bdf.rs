@@ -3053,10 +3053,10 @@ mod test {
             .unwrap();
         test_adjoint_sum_squares(adjoint_solver, dgdp, soln, data, times.as_slice());
         insta::assert_yaml_snapshot!(problem.eqn.rhs().statistics(), @r###"
-        number_of_calls: 163
+        number_of_calls: 193
         number_of_jac_muls: 15
         number_of_matrix_evals: 5
-        number_of_jac_adj_muls: 236
+        number_of_jac_adj_muls: 296
         "###);
     }
 
@@ -3879,38 +3879,52 @@ mod test {
         test_solve_dense_sensitivities_with_reset(solver, &soln);
     }
 
-    /// The adjoint reset does not support a mass matrix: the backward pass must fail before it
-    /// solves the adjoint equations, and not at the first reset.
+    /// The adjoint reset and the stop-time correction with an identity mass matrix give the
+    /// gradients of the problem with no mass matrix.
     #[test]
-    fn test_solve_adjoint_with_reset_and_mass_fails_early_bdf() {
+    fn test_solve_adjoint_with_single_reset_root_and_mass_bdf() {
         use crate::ode_equations::test_models::exponential_decay::exponential_decay_with_single_reset_root_problem_adjoint_with_mass;
-        let problem = exponential_decay_with_single_reset_root_problem_adjoint_with_mass::<M>();
-        let t_eval = [5.0, 10.0];
-        let mut s = problem.bdf::<LS>().unwrap();
-        let (checkpointer, y, _stop_reason) =
-            s.solve_dense_with_checkpointing(&t_eval, None).unwrap();
-        assert!(
-            checkpointer.len() > 1,
-            "the forward solve must apply a reset"
+        // the identity mass matrix does not change the solution
+        let (_, soln) = exponential_decay_with_single_reset_root_problem_adjoint::<M>(true);
+        let problem = exponential_decay_with_single_reset_root_problem_adjoint_with_mass::<M>(true);
+        test_solve_adjoint_with_single_reset_root(
+            |state| match state {
+                Some(state) => problem.bdf_solver(state),
+                None => problem.bdf::<LS>(),
+            },
+            &soln,
+            |adjoint_eqn| problem.bdf_state_adjoint::<LS, _>(adjoint_eqn),
+            |state, adjoint_eqn| problem.bdf_solver_adjoint_from_state::<LS, _>(state, adjoint_eqn),
+            true,
         );
-        let adjoint_solver = problem
-            .bdf_solver_adjoint::<LS, _>(checkpointer, Some(s), Some(1))
-            .unwrap();
-        let before = problem.eqn.rhs().statistics();
-        let Err(err) = adjoint_solver.solve_adjoint_backwards_pass(&t_eval, &[&y]) else {
-            panic!("the backward pass must fail");
-        };
-        assert!(
-            matches!(
-                err,
-                crate::DiffsolError::OdeSolverError(
-                    crate::error::OdeSolverError::MassMatrixNotSupported
-                )
-            ),
-            "{err:?}"
+    }
+
+    #[test]
+    fn test_solve_adjoint_sum_squares_with_single_reset_root_and_mass_bdf() {
+        use crate::ode_equations::test_models::exponential_decay::exponential_decay_with_single_reset_root_problem_adjoint_with_mass;
+        let (_, soln) = exponential_decay_with_single_reset_root_problem_adjoint::<M>(false);
+        let times = single_reset_root_discrete_times(soln.solution_points[0].t);
+        let mut problem =
+            exponential_decay_with_single_reset_root_problem_adjoint_with_mass::<M>(false);
+        let (dgdp, data) = setup_test_adjoint_sum_squares_with_single_reset_root::<LS, _>(
+            &mut problem,
+            times.as_slice(),
         );
-        let after = problem.eqn.rhs().statistics();
-        assert_eq!(after.number_of_jac_adj_muls, before.number_of_jac_adj_muls);
+        let problem =
+            exponential_decay_with_single_reset_root_problem_adjoint_with_mass::<M>(false);
+        test_solve_adjoint_sum_squares_with_single_reset_root(
+            |state| match state {
+                Some(state) => problem.bdf_solver(state),
+                None => problem.bdf::<LS>(),
+            },
+            &soln,
+            |adjoint_eqn| problem.bdf_state_adjoint::<LS, _>(adjoint_eqn),
+            |state, adjoint_eqn| problem.bdf_solver_adjoint_from_state::<LS, _>(state, adjoint_eqn),
+            true,
+            dgdp,
+            data,
+            times.as_slice(),
+        );
     }
 
     /// The dense forward solve writes the output at a root time before it applies the reset, so

@@ -108,6 +108,10 @@ g_p &= g_m m_p
 
 where \\(m_u\\) and \\(m_p\\) are the partial derivatives of the model output function with respect to the state variables and parameters, respectively. Therefore, a user only has to supply \\(g_m\\) at each of the time points \\(t_i\\) and diffsol will be able to calculate the correct gradients as part of the backwards solution of the adjoint ODE system.
 
+### Resets
+
+The continuous adjoint method supports resets. The checkpointed forward solve applies each reset and splits the checkpoints at the reset. At each reset, the backward solve then updates \\(\lambda\\) and the gradient \\(\frac{dG}{dp}\\) with the adjoint of the reset.
+
 ## Discrete gradients
 
 An ODE solver method calculates the solution as a sequence of steps. Each step is a function \\(\Phi\\) that maps the solver state \\(s_i\\) at step \\(i\\) to the solver state at the next step:
@@ -180,5 +184,3 @@ This is the gradient of the loss that the solver actually calculates, with fixed
 - The solve must not stop at roots of a root function. A step that finds a root gives an error. Thus the discrete gradients do not support resets.
 
 If any of these limitations affect you, please open an issue on [the repository](https://github.com/martinjrobins/diffsol).
-
-The continuous adjoint method supports resets. The checkpointed forward solve applies each reset and splits the checkpoints at the reset. At each reset, the backward solve then updates \\(\lambda\\) and the gradient \\(\frac{dG}{dp}\\) with the adjoint of the reset. The adjoint of a reset does not support a mass matrix.
