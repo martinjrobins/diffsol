@@ -629,7 +629,7 @@ where
         Self: Sized,
     {
         let (mut ret, mut tmp_nout, mut tmp_nstates) = dense_allocate_return(self, t_eval)?;
-        let (stop_reason, col, _) = solve_dense(
+        let (stop_reason, _, _) = solve_dense(
             &mut ret,
             t_eval,
             &mut tmp_nout,
@@ -642,7 +642,6 @@ where
             0,
         )?;
 
-        write_stop_column(self, stop_reason, col, &mut ret, &mut tmp_nout);
         Ok((ret, stop_reason))
     }
 
@@ -753,7 +752,7 @@ where
         let (mut ret, mut tmp_nout, mut tmp_nstates) = dense_allocate_return(self, t_eval)?;
         let max_steps_between_checkpoints =
             max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS);
-        let (stop_reason, col, checkpointers) = solve_dense(
+        let (stop_reason, _, checkpointers) = solve_dense(
             &mut ret,
             t_eval,
             &mut tmp_nout,
@@ -765,32 +764,8 @@ where
             CheckpointMode::States,
             max_steps_between_checkpoints,
         )?;
-        write_stop_column(self, stop_reason, col, &mut ret, &mut tmp_nout);
 
         Ok((checkpointers.unwrap(), ret, stop_reason))
-    }
-}
-
-/// If the dense solve stopped at a root before all of `t_eval` was written, write the solution at
-/// the root time into the stop column `col`, and remove the columns after it.
-fn write_stop_column<'a, Eqn, S>(
-    s: &S,
-    stop_reason: OdeSolverStopReason<Eqn::T>,
-    col: usize,
-    ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
-    tmp_nout: &mut Eqn::V,
-) where
-    Eqn: OdeEquations + 'a,
-    Eqn::V: DefaultDenseMatrix,
-    S: OdeSolverMethod<'a, Eqn>,
-{
-    if let OdeSolverStopReason::RootFound(_, _) = stop_reason {
-        if col < ret.ncols() {
-            write_state_out(s.problem(), &s.state(), ret, col, tmp_nout);
-            if col + 1 < ret.ncols() {
-                ret.resize_cols(col + 1);
-            }
-        }
     }
 }
 
@@ -908,6 +883,14 @@ where
     ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn)>;
 }
 
+/// The step loop of the dense solves: write the solution at the times `t_eval` into the columns of
+/// `ret`, from column `start_col`. Returns the stop reason, the first column that was not written
+/// before a stop, and the checkpoints.
+///
+/// With `continue_after_reset`, `reset` is applied at each root if the problem has a reset
+/// operator. If it has none, the solve stops at the root: this function then writes the solution
+/// at the root time into the stop column, and removes the columns after it. A staged solve (no
+/// `continue_after_reset`) stops at each root, and its caller writes the stop column.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn solve_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
@@ -965,7 +948,7 @@ where
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
                 // at a stop (a root of a problem with no reset) a time at the root is the stop
-                // column, which the caller writes
+                // column, which is written after the loop (or by the caller of a staged solve)
                 let stop = s.problem().eqn.reset().is_none();
                 while col < t_eval.len()
                     && (t_eval[col] < t_root || (!stop && t_eval[col] == t_root))
@@ -1002,10 +985,15 @@ where
             }
         }
     }
-    if !matches!(stop_reason, OdeSolverStopReason::RootFound(_, _)) {
-        if let Some(checkpointing) = checkpointing.as_mut() {
-            checkpointing.finish_terminal_segment(&*s);
+    if matches!(stop_reason, OdeSolverStopReason::RootFound(_, _)) {
+        if continue_after_reset && col < ret.ncols() {
+            write_state_out(s.problem(), &s.state(), ret, col, tmp_nout);
+            if col + 1 < ret.ncols() {
+                ret.resize_cols(col + 1);
+            }
         }
+    } else if let Some(checkpointing) = checkpointing.as_mut() {
+        checkpointing.finish_terminal_segment(&*s);
     }
     Ok((
         stop_reason,

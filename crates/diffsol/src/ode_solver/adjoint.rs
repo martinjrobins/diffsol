@@ -121,7 +121,7 @@ where
     /// reset, [crate::SegmentEnd::Stop]), the stop time `τ` changes with the parameters. This pass
     /// then adds that change to the gradient before the backward solve (see
     /// [crate::StateRefMut::state_mut_adjoint_terminal_root]): for the integral of the output if
-    /// `dgdu_eval` is empty, or else for the data of the stop column.
+    /// the problem integrates its output, and for the data of the stop column.
     ///
     /// The problem can have a mass matrix, also with algebraic states (a DAE), for the data
     /// jumps, the resets and the stop-time correction. The adjoint pairs with the forward
@@ -193,24 +193,8 @@ where
             ));
         }
 
-        // if the last segment ends at a stop: its root, and the rounding tolerance within which a
-        // time is at the stop time (see [crate::Checkpointing::roundoff])
-        let stop = match self
-            .augmented_eqn()
-            .unwrap()
-            .checkpointing_end(checkpointing_len - 1)
-        {
-            SegmentEnd::Stop(root_idx) => {
-                let tol = self
-                    .augmented_eqn()
-                    .unwrap()
-                    .checkpointing_roundoff(checkpointing_len - 1, last_checkpoint_t);
-                Some((root_idx, tol))
-            }
-            _ => None,
-        };
-        let stop_col = stop.and_then(|(_, tol)| stop_column(t_eval, last_checkpoint_t, tol));
-        if let Some((root_idx, _)) = stop {
+        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
+        if let Some(root_idx) = stop_root {
             apply_stop_time_correction(&mut self, root_idx, stop_col, dgdu_eval)?;
         }
         // the data of the stop column is at the stop time, and the times after it are not used
@@ -297,12 +281,37 @@ where
     }
 }
 
+/// The root and the stop column (see [stop_column]) of the adjoint solver's path, if its last
+/// segment ends where the forward solve stopped at a root ([crate::SegmentEnd::Stop]). Both are
+/// `None` if it does not.
+pub(crate) fn adjoint_stop<'a, Eqn, Solver, S>(
+    solver: &S,
+    t_eval: &[Eqn::T],
+) -> (Option<usize>, Option<usize>)
+where
+    Eqn: OdeEquationsImplicitAdjoint + 'a,
+    Eqn::V: DefaultDenseMatrix,
+    Solver: OdeSolverMethod<'a, Eqn>,
+    S: AdjointOdeSolverMethod<'a, Eqn, Solver>,
+{
+    let aug_eqn = solver.augmented_eqn().unwrap();
+    let last = aug_eqn.checkpointing_len() - 1;
+    let SegmentEnd::Stop(root_idx) = aug_eqn.checkpointing_end(last) else {
+        return (None, None);
+    };
+    let (_, t_stop) = aug_eqn.checkpointing_bounds(last);
+    // the rounding tolerance within which a time is at the stop time (see
+    // [crate::Checkpointing::roundoff])
+    let tol = aug_eqn.checkpointing_roundoff(last, t_stop);
+    (Some(root_idx), stop_column(t_eval, t_stop, tol))
+}
+
 /// If the last segment of the adjoint solver's path ends where the forward solve stopped at a
 /// root ([crate::SegmentEnd::Stop]), add the change of the stop time to the adjoint state, then
 /// make `ds` and `dsg` consistent (see [crate::StateRefMut::state_mut_adjoint_terminal_root_mass],
 /// which also supports a problem with no mass matrix).
-/// With an empty `dgdu_eval` the loss is the integral of the output. Otherwise the loss changes
-/// with the stop time only if there is a stop column (see [stop_column]).
+/// The loss changes with the stop time if the problem integrates its output, or if there is data
+/// in a stop column (see [stop_column]).
 fn apply_stop_time_correction<'a, Eqn, Solver, S>(
     solver: &mut S,
     root_idx: usize,
@@ -319,15 +328,11 @@ where
     let aug_eqn = solver.augmented_eqn().unwrap();
     let fwd_state = aug_eqn.checkpointing_last_state(aug_eqn.checkpointing_len() - 1);
     let fwd_state = fwd_state.as_ref();
-    // the data term of the stop column, or the integral of the output if there is no data
-    let dgdu_at_root = if dgdu_eval.is_empty() {
-        None
-    } else if let Some(col) = stop_col {
-        Some(dgdu_eval.iter().map(move |dgdu| dgdu.column(col)))
-    } else {
-        // all the data is before the stop time: the loss does not change with it
-        return Ok(());
-    };
+    // the data term of the stop column. If all the data is before the stop time, there is only
+    // the integral term (or no correction, if the problem does not integrate its output)
+    let dgdu_at_root = stop_col
+        .filter(|_| !dgdu_eval.is_empty())
+        .map(|col| dgdu_eval.iter().map(move |dgdu| dgdu.column(col)));
     let problem = solver.problem();
     let (mut state, adj_eqn) = solver
         .state_and_augmented_eqn_mut()
@@ -1317,6 +1322,29 @@ mod terminal_root_tests {
                         .map(|s| s.iter().zip(&w).map(|(s, w)| s * w).sum())
                         .collect();
                     assert_close("data before the stop", &grad, &expected, 1e-5);
+                }
+
+                #[test]
+                fn integral_and_data_adjoint_matches_fd() {
+                    // the loss is the integral of the output and the data; with two times, all
+                    // the data is before the stop
+                    for n in [3, 2] {
+                        let expected = fd(|p| {
+                            let ys = dense_solve(p);
+                            let data: f64 = (0..n).map(|c| W[c] * ys.get_index(0, c)).sum();
+                            data + integral_loss(p)
+                        });
+                        let mut problem = problem(&P);
+                        problem.integrate_out = true;
+                        let mut solver = problem.$fwd::<Ls>().unwrap();
+                        let (path, _, _, _) = solver.solve_with_checkpointing(2.0, None).unwrap();
+                        let adjoint = problem.$adj::<Ls, _>(path, Some(solver), Some(1)).unwrap();
+                        let (state, _) = adjoint
+                            .solve_adjoint_backwards_pass(&T_EVAL[..n], &[&dgdu(&W[..n])])
+                            .unwrap();
+                        let grad = state.as_ref().sg.clone_as_vec();
+                        assert_close("integral and data", &grad, &expected, 1e-5);
+                    }
                 }
 
                 #[test]

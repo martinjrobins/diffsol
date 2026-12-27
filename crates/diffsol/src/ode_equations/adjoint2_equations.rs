@@ -139,6 +139,20 @@ impl<V: Vector> Adjoint2Lanes<V> {
     pub(crate) fn gather_sens(&self, sens: &V, dst: &mut V) {
         dst.gather_batches(sens, &self.lanes_dir);
     }
+
+    /// [Self::gather_lambda] into a new vector.
+    pub(crate) fn lambda_lanes(&self, lambda: &V) -> V {
+        let mut dst = self.zeros(lambda.len());
+        self.gather_lambda(lambda, &mut dst);
+        dst
+    }
+
+    /// [Self::gather_sens] into a new vector.
+    pub(crate) fn sens_lanes(&self, sens: &V) -> V {
+        let mut dst = self.zeros(sens.len());
+        self.gather_sens(sens, &mut dst);
+        dst
+    }
 }
 
 /// `λ` and the forward sensitivities `s` in the lanes of `μ` (see [Adjoint2Context]).

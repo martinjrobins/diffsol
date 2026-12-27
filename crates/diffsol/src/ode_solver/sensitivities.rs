@@ -6,7 +6,7 @@ use crate::{
         CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
     ode_solver::solution::{Solution, SolutionMode},
-    ode_solver::state::{root_flow_denominator, root_time_sens},
+    ode_solver::state::{flow_derivative, root_flow_denominator, root_time_sens},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, CheckpointingPath, Context,
     DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
     OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason,
@@ -194,7 +194,6 @@ where
                     root_idx,
                     &mut ret_sens,
                     col,
-                    &mut tmp_nout,
                     &mut tmp_nsens_out,
                     &mut tmp_out_sens,
                 )?;
@@ -421,7 +420,6 @@ where
 {
     s.interpolate_inplace(t, tmp_nstates)?;
     s.interpolate_sens_inplace(t, tmp_nsens)?;
-    let nchannels = ret_sens.len();
     if let Some(out) = s.problem().eqn.out() {
         out.call_inplace(tmp_nstates, t, tmp_nout);
         ret.column_mut(col).copy_from(tmp_nout);
@@ -429,18 +427,37 @@ where
         out.jac_mul_inplace(tmp_nstates, t, tmp_nsens, tmp_nsens_out);
         tmp_out_sens.update(&out, tmp_nstates, t);
         tmp_out_sens.add_to(tmp_nsens_out);
-        for (j, sens) in ret_sens.iter_mut().enumerate() {
-            augmented_channel(tmp_nsens_out, nchannels, j, tmp_nout);
-            sens.column_mut(col).copy_from(&*tmp_nout);
-        }
+        write_channels(tmp_nsens_out, col, ret_sens, tmp_nout);
     } else {
         ret.column_mut(col).copy_from(tmp_nstates);
-        for (j, sens) in ret_sens.iter_mut().enumerate() {
-            augmented_channel(tmp_nsens, nchannels, j, tmp_nstates);
-            sens.column_mut(col).copy_from(&*tmp_nstates);
-        }
+        write_channels(tmp_nsens, col, ret_sens, tmp_nstates);
     }
     Ok(())
+}
+
+/// Write each channel of `src` (one lane per (batch, channel)) into column `col` of its matrix in
+/// `ret`. `tmp` holds one channel.
+pub(crate) fn write_channels<V: Vector + DefaultDenseMatrix>(
+    src: &V,
+    col: usize,
+    ret: &mut [<V as DefaultDenseMatrix>::M],
+    tmp: &mut V,
+) {
+    let nchannels = ret.len();
+    for (j, m) in ret.iter_mut().enumerate() {
+        augmented_channel(src, nchannels, j, tmp);
+        m.column_mut(col).copy_from(&*tmp);
+    }
+}
+
+/// The values of the stop-time correction of [write_stop_sens_out].
+pub(crate) struct StopSens<V> {
+    /// `d = r_y f + r_t` of the root, one value per batch
+    pub(crate) d: V,
+    /// the derivative `τ_j` of the stop time, one value per (batch, direction)
+    pub(crate) tau: V,
+    /// the time derivative `u̇` of the output (`f` with no output function)
+    pub(crate) udot: V,
 }
 
 /// Write the sensitivities of the output into column `col` of `ret_sens`, for a solve that
@@ -450,6 +467,8 @@ where
 /// `τ_j = -[r_y s_j + r_p e_j]_k / d` (see [root_time_sens]). The output at the stop then has the
 /// sensitivity `u_y s_j + u_p e_j + τ_j u̇`, with `u̇ = u_y f + u_t` (with no output function, the
 /// output is the state and the sensitivity is `s_j + τ_j f`).
+///
+/// Returns the values of the correction, for the second-order sensitivities.
 ///
 /// # Errors
 /// Returns an error if the problem has no root function, if `root_idx` is out of bounds or if
@@ -461,10 +480,9 @@ pub(crate) fn write_stop_sens_out<Eqn>(
     root_idx: usize,
     ret_sens: &mut [<Eqn::V as DefaultDenseMatrix>::M],
     col: usize,
-    tmp_nout: &mut Eqn::V,
     tmp_nsens_out: &mut Eqn::V,
     tmp_out_sens: &mut ParamTerm<'_, <Eqn as Op>::M>,
-) -> Result<(), DiffsolError>
+) -> Result<StopSens<Eqn::V>, DiffsolError>
 where
     Eqn: OdeEquationsImplicitSens,
     Eqn::V: DefaultDenseMatrix,
@@ -499,9 +517,7 @@ where
             out.jac_mul_inplace(state.y, state.t, state.s, tmp_nsens_out);
             tmp_out_sens.update(&out, state.y, state.t);
             tmp_out_sens.add_to(tmp_nsens_out);
-            let mut udot = out.time_partial(state.y, state.t);
-            out.jac_mul_inplace(state.y, state.t, state.dy, tmp_nout);
-            udot += &*tmp_nout;
+            let udot = flow_derivative(&out, state.t, state.y, state.dy);
             (tmp_nsens_out, udot)
         }
         None => {
@@ -516,13 +532,13 @@ where
         }
     });
 
-    let nchannels = ret_sens.len();
     let mut tmp = Eqn::V::zeros(udot.len(), problem.context().clone());
-    for (j, sens) in ret_sens.iter_mut().enumerate() {
-        augmented_channel(sens_out, nchannels, j, &mut tmp);
-        sens.column_mut(col).copy_from(&tmp);
-    }
-    Ok(())
+    write_channels(sens_out, col, ret_sens, &mut tmp);
+    Ok(StopSens {
+        d,
+        tau: tau_p,
+        udot,
+    })
 }
 
 #[cfg(test)]

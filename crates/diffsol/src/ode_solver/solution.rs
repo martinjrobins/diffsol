@@ -154,7 +154,6 @@ impl<V: DefaultDenseMatrix> Solution<V> {
                         root_idx,
                         &mut self.y_sens,
                         col,
-                        &mut self.tmp_nout,
                         &mut self.tmp_nsens_out,
                         &mut out_sens,
                     )?;

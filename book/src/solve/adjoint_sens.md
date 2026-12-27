@@ -116,7 +116,7 @@ Give the backwards pass the data times as far as the stop column, and the gradie
 {{#include ../../../examples/intro-logistic-closures/src/solve_adjoint_sens_stop.rs:backward}}
 ```
 
-If you use the staged solve `solve_soln_with_checkpointing` with a [`Solution`](https://docs.rs/diffsol/latest/diffsol/ode_solver/solution/struct.Solution.html), the times `ts` of the solution end at \\(\\tau\\), and you can give them to the backwards pass. A cost function that is the integral of the output (no data) also changes with \\(\\tau\\), and the backwards pass corrects it in the same way. The stop-time correction also supports a mass matrix and DAEs.
+If you use the staged solve `solve_soln_with_checkpointing` with a [`Solution`](https://docs.rs/diffsol/latest/diffsol/ode_solver/solution/struct.Solution.html), the times `ts` of the solution end at \\(\\tau\\), and you can give them to the backwards pass. A cost function that is the integral of the output (no data) also changes with \\(\\tau\\), and the backwards pass corrects it in the same way. If the problem sets `integrate_out` and you also give data, the cost function is the sum of the two, and both are corrected. The second-order backwards pass (`solve_adjoint2_backwards_pass`) uses the same stop column, and its Hessian-vector products include the change of \\(\\tau\\). The stop-time correction also supports a mass matrix and DAEs.
 
 ## The discrete adjoint
 
