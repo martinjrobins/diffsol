@@ -280,8 +280,9 @@ pub enum SegmentEnd {
     /// the reset.
     Reset(usize),
     /// At root `root_idx`, where the solve stopped (with no reset). The stop time changes with
-    /// the parameters, and the first-order adjoint pass includes this change
-    /// ([crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass]).
+    /// the parameters, and the first- and second-order adjoint passes include this change
+    /// ([crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass],
+    /// [crate::Adjoint2OdeSolverMethod::solve_adjoint2_backwards_pass]).
     ///
     /// A staged solve ([crate::OdeSolverMethod::solve_soln_with_checkpointing]) stops at each
     /// root and records this end. If the staged solve then continues on the same path, the end

@@ -7,29 +7,33 @@ use std::ops::{AddAssign, MulAssign, SubAssign};
 use crate::{
     error::DiffsolError,
     matrix::MatrixRef,
+    ode_equations::adjoint2_equations::Adjoint2Lanes,
     ode_equations::sens2_equations::{
-        hess_with_time_mul, hess_with_time_transpose_mul, sens_directions,
-        sens_hess_with_time_transpose_mul,
+        hess_with_time_mul, hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul,
     },
     ode_solver::adjoint::{
-        cost_gradient_scale, scale_atol, scatter_channels, solve_adjoint_backwards_segment,
-        validate_adjoint_backwards_inputs, IntegrateDeltaG, ProjectionScratch,
+        adjoint_stop, cost_gradient_scale, scale_atol, scatter_channels,
+        solve_adjoint_backwards_segment, validate_adjoint_backwards_inputs, IntegrateDeltaG,
+        ProjectionScratch,
     },
     ode_solver::state::{
-        adjoint_reset_root_basis, consistent_sens_rates, dot, reset_correction,
-        root_flow_denominator, AdjointResetJump,
+        adjoint_reset_root_basis, channel_output, consistent_sens_rates, dot, flow_derivative,
+        reset_correction, root_flow_denominator, root_time_sens, AdjointResetJump, AdjointStopJump,
     },
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
     AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, ExplicitRk, LinearOp, LinearSolver, Matrix, MatrixCommon, NonLinearOp,
-    NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Sdirk,
-    SensEquations, StateRef, StateRefMut, Vector, VectorIndex, VectorRef,
+    NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpJacobian,
+    NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op,
+    Sdirk, SensEquations, StateRef, StateRefMut, Vector, VectorIndex, VectorRef,
 };
 
 /// The linear solver of the reset jumps of the backward pass.
 type JumpLs<Eqn> = <<Eqn as Op>::M as DefaultSolver>::LS;
+
+/// The data jumps of the backward pass.
+type Jumps2<Eqn> = IntegrateDeltaG2<<Eqn as Op>::M, JumpLs<Eqn>>;
 
 /// A solver of the first-order adjoint equations ([`AdjointEquations`]) and the second-order
 /// adjoint equations ([`Adjoint2Equations`]) backwards in time, for Hessian-vector products of a
@@ -82,13 +86,20 @@ where
     /// second-order adjoints at each reset (see [crate::StateRefMut::apply_reset_with_adjoint]
     /// for the first-order jump).
     ///
+    /// If the forward solve stopped at a root (with no reset), the stop time `τ` changes with the
+    /// parameters, and `sg` and `sg2` include this change, for the integral of the output and for
+    /// the data of the stop column. The stop column is as for the first-order pass
+    /// ([AdjointOdeSolverMethod::solve_adjoint_backwards_pass]): the first time of `t_eval` at or
+    /// after `τ`. Its blocks of `dgdu_eval` and `d2gdu2_eval` are the derivatives of the loss
+    /// with respect to the output at `τ`, and the data after it is not used.
+    ///
     /// The problem can have a mass matrix, also with algebraic states (a DAE), for the data
-    /// jumps and the resets, as the first-order pass. The mass matrix must be constant: it must
+    /// jumps, the resets and the stop, as the first-order pass. The mass matrix must be constant: it must
     /// not depend on the parameters or on time.
     ///
     /// # Errors
     /// As [AdjointOdeSolverMethod::solve_adjoint_backwards_pass], and also if the shapes of
-    /// `d2gdu2_eval` are not correct, or if the forward solve stopped at a root.
+    /// `d2gdu2_eval` are not correct.
     #[allow(clippy::type_complexity)]
     fn solve_adjoint2_backwards_pass(
         mut self,
@@ -114,11 +125,13 @@ where
             ));
         }
 
+        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
+        let aug_eqn = self.augmented_eqn().unwrap();
         let mut jumps = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = aug_eqn.aug_context().clone();
             let problem = self.problem();
             if problem.adjoint_atol.is_none() {
-                let scale = cost_gradient_scale(&aug_ctx, dgdu_eval);
+                let scale = cost_gradient_scale(&aug_ctx, dgdu_eval, stop_col);
                 self.set_adjoint_atol(scale_atol(&problem.atol, &scale));
             }
             Some(IntegrateDeltaG2::<_, <Eqn::M as DefaultSolver>::LS>::new(
@@ -127,6 +140,14 @@ where
         } else {
             None
         };
+
+        // the forward solve stopped at a root: add the change of the stop time, with the data of
+        // the stop column. The segments then use only the data before the stop
+        if let Some(root_idx) = stop_root {
+            let data = jumps.as_mut().zip(stop_col);
+            apply_stop2_with_adjoint(&mut self, root_idx, data, dgdu_eval, d2gdu2_eval)?;
+        }
+        let t_eval = &t_eval[..stop_col.unwrap_or(t_eval.len())];
 
         for segment_index in (0..checkpointing_len).rev() {
             let (segment_t0, segment_t1) = self
@@ -200,8 +221,7 @@ where
     }
 }
 
-/// Check the inputs of the second-order pass that the first-order pass does not check, and the
-/// scope limits of the second-order pass.
+/// Check the inputs of the second-order pass that the first-order pass does not check.
 fn validate_adjoint2_inputs<'a, Eqn, Solver, AdjointSolver>(
     solver: &AdjointSolver,
     t_eval: &[Eqn::T],
@@ -239,17 +259,6 @@ where
         ));
     }
     // (the builders already refuse checkpoints without the forward sensitivities)
-    let aug_eqn = solver.augmented_eqn().unwrap();
-    let checkpointing_len = aug_eqn.checkpointing_len();
-    if aug_eqn
-        .checkpointing_root_idx(checkpointing_len - 1)
-        .is_some()
-    {
-        return Err(ode_solver_error!(
-            Other,
-            "The second-order adjoint does not support a forward solve that stops at a root"
-        ));
-    }
     Ok(())
 }
 
@@ -361,6 +370,76 @@ where
         })
     }
 
+    /// Set `dgdu_mu = dgdu_ij` and `w_mu = D2_ij dg_jk`, in the lanes of `μ`, from the change of
+    /// the output `dg_mu = dg_jk`.
+    fn loss_derivatives(
+        &mut self,
+        lanes: &Adjoint2Lanes<M::V>,
+        j: usize,
+        dgdu_eval: &[&<M::V as DefaultDenseMatrix>::M],
+        d2gdu2_eval: &[&<M::V as DefaultDenseMatrix>::M],
+    ) where
+        M::V: DefaultDenseMatrix,
+    {
+        let nchannels = lanes.nchannels();
+        let dgdus = dgdu_eval.iter().map(|dgdu| dgdu.column(j));
+        scatter_channels(dgdus, nchannels, &mut self.chan);
+        lanes.gather_lambda(&self.chan, &mut self.dgdu_mu);
+
+        // one column of D2_ij at a time
+        let nout = self.dg_mu.len();
+        self.w_mu.fill(M::T::zero());
+        for c in 0..nout {
+            let cols = d2gdu2_eval.iter().map(|d2| d2.column(j * nout + c));
+            scatter_channels(cols, nchannels, &mut self.chan);
+            lanes.gather_lambda(&self.chan, &mut self.col_mu);
+            self.a_mu
+                .for_each_batch([&self.dg_mu], move |a, [dg], _| a[0] = dg[c]);
+            self.w_mu
+                .batched_axpy(&self.a_mu, &self.col_mu, M::T::one());
+        }
+    }
+
+    /// Set the jump of `Mᵀμ` in `inc_mu`, and the negative jump of `dq` in `inc_p`, for the
+    /// direction `(u, v_k)` with `u` in `s_mu`, and also `a` in time if the data is at a time that
+    /// changes with `p` (`None` if it does not):
+    ///
+    /// ```text
+    /// inc_mu = g_y^T w + (g_yy[u] + g_yp[v_k] + a g_yt)^T dgdu
+    /// inc_p  = -(g_p^T w + (g_py[u] + g_pp[v_k] + a g_pt)^T dgdu)
+    /// ```
+    ///
+    /// with `dgdu` and `w` from [Self::loss_derivatives], at the forward state of the first-order
+    /// jump. With no output function `inc_mu = w`, and `inc_p` stays 0.
+    fn data_jump<Eqn>(&mut self, eqn: &Eqn, lanes: &Adjoint2Lanes<M::V>, t: M::T, a: Option<&M::V>)
+    where
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
+    {
+        let Some(out) = eqn.out() else {
+            self.inc_mu.copy_from(&self.w_mu);
+            return;
+        };
+        let x = self.first.forward_state();
+        let (dgdu, u, v) = (&self.dgdu_mu, &self.s_mu, lanes.directions());
+        let (h, hp) = (&mut self.tmp_mu, &mut self.tmp_p);
+        match a {
+            Some(a) => {
+                hess_with_time_transpose_mul(&out, x, t, dgdu, (u, v, a), h);
+                sens_hess_with_time_transpose_mul(&out, x, t, dgdu, (u, v, a), hp);
+            }
+            None => {
+                out.hess_transpose_mul_inplace(x, t, dgdu, u, v, h);
+                out.sens_hess_transpose_mul_inplace(x, t, dgdu, u, v, hp);
+            }
+        }
+        // the sign rule: the adjoint methods return the negative transpose
+        out.jac_transpose_mul_inplace(x, t, &self.w_mu, &mut self.inc_mu);
+        self.inc_mu.add_assign(&*h);
+        self.inc_mu.mul_assign(scale(-M::T::one()));
+        out.sens_transpose_mul_inplace(x, t, &self.w_mu, &mut self.inc_p);
+        self.inc_p.add_assign(&*hp);
+    }
+
     /// Apply the jumps for the time `t_eval[j]` (the time of the solver).
     fn apply<'a, Eqn, Solver, AdjointSolver>(
         &mut self,
@@ -380,7 +459,6 @@ where
         self.first.integrate_delta_g(solver, dgdus)?;
 
         let t = solver.state().t;
-        let one = M::T::one();
         let eqn = &solver.problem().eqn;
         // `true` if there is an impulse ν (then it is in `nu_mu`)
         let has_nu = {
@@ -388,9 +466,7 @@ where
             aug_eqn.interpolate_forward_sens(t, &mut self.s_dir)?;
             let out = eqn.out();
             let lanes = solver.adjoint2_eqn().lanes();
-            let nchannels = lanes.nchannels();
             let x = self.first.forward_state();
-            let v = lanes.directions();
 
             // dg_jk = g_y s_k + g_p v_k
             match out.as_ref() {
@@ -404,52 +480,8 @@ where
             lanes.gather_sens(&self.dg_dir, &mut self.dg_mu);
             lanes.gather_sens(&self.s_dir, &mut self.s_mu);
 
-            // dgdu_ij in the lanes of μ
-            let dgdus = dgdu_eval.iter().map(|dgdu| dgdu.column(j));
-            scatter_channels(dgdus, nchannels, &mut self.chan);
-            lanes.gather_lambda(&self.chan, &mut self.dgdu_mu);
-
-            // w = D2_ij dg_jk, one column of D2_ij at a time
-            let nout = self.dg_mu.len();
-            self.w_mu.fill(M::T::zero());
-            for c in 0..nout {
-                let cols = d2gdu2_eval.iter().map(|d2| d2.column(j * nout + c));
-                scatter_channels(cols, nchannels, &mut self.chan);
-                lanes.gather_lambda(&self.chan, &mut self.col_mu);
-                self.a_mu
-                    .for_each_batch([&self.dg_mu], move |a, [dg], _| a[0] = dg[c]);
-                self.w_mu.batched_axpy(&self.a_mu, &self.col_mu, one);
-            }
-
-            match out.as_ref() {
-                Some(out) => {
-                    // the sign rule: the adjoint methods return the negative transpose, so
-                    // inc_mu = -(jump of Mᵀμ) before the scale, and inc_p = -(jump of dq)
-                    out.jac_transpose_mul_inplace(x, t, &self.w_mu, &mut self.inc_mu);
-                    out.hess_transpose_mul_inplace(
-                        x,
-                        t,
-                        &self.dgdu_mu,
-                        &self.s_mu,
-                        v,
-                        &mut self.tmp_mu,
-                    );
-                    self.inc_mu.add_assign(&self.tmp_mu);
-                    self.inc_mu.mul_assign(scale(-one));
-                    out.sens_transpose_mul_inplace(x, t, &self.w_mu, &mut self.inc_p);
-                    out.sens_hess_transpose_mul_inplace(
-                        x,
-                        t,
-                        &self.dgdu_mu,
-                        &self.s_mu,
-                        v,
-                        &mut self.tmp_p,
-                    );
-                    self.inc_p.add_assign(&self.tmp_p);
-                }
-                // with no output function g = y, and dq does not change
-                None => self.inc_mu.copy_from(&self.w_mu),
-            }
+            self.loss_derivatives(lanes, j, dgdu_eval, d2gdu2_eval);
+            self.data_jump(eqn, lanes, t, None);
 
             // the impulse ν of the first-order jump on λ_a, in the lanes of μ
             match self.first.algebraic_multiplier() {
@@ -479,6 +511,399 @@ where
             t,
         )
     }
+}
+
+/// The algebraic states of the adjoint mass matrix `mass_t`, or `None` if there are none.
+fn algebraic_states<M: Matrix>(mass_t: Option<&M>) -> Option<<M::V as Vector>::Index> {
+    mass_t
+        .map(|m| m.partition_indices_by_zero_diagonal().0)
+        .filter(|a| a.len() > 0)
+}
+
+/// The rhs `Mᵀλ̇ = -f_y^T λ - g_y^T e_i` (with its algebraic rows set to 0) and the output
+/// `q̇ = -f_p^T λ - g_p^T e_i` of the first-order adjoint equations at the forward state `y`, one
+/// lane per (batch, output `i`). The terms of the output `g` are only there if `integrate_out`.
+/// `algebraic` holds the algebraic states (from [algebraic_states]).
+fn first_order_adjoint_rhs<Eqn>(
+    eqn: &Eqn,
+    algebraic: Option<&<Eqn::V as Vector>::Index>,
+    t: Eqn::T,
+    y: &Eqn::V,
+    lambda: &Eqn::V,
+    integrate_out: bool,
+) -> (Eqn::V, Eqn::V)
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+{
+    let rhs = eqn.rhs();
+    let (nstates, nparams) = (rhs.nstates(), rhs.nparams());
+    let aug_ctx = lambda.context().clone();
+    let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
+    let mut ldot = Eqn::V::zeros(nstates, aug_ctx.clone());
+    let mut qdot = Eqn::V::zeros(nparams, aug_ctx.clone());
+    rhs.jac_transpose_mul_inplace(y, t, lambda, &mut ldot);
+    rhs.sens_transpose_mul_inplace(y, t, lambda, &mut qdot);
+    if integrate_out {
+        let mut e = Eqn::V::zeros(eqn.nout(), aug_ctx.clone());
+        // a channel with no output has no integral term (see [channel_output])
+        e.for_each_batch([], |e, [], lane| {
+            if let Some(e) = e.get_mut(lane % nchannels) {
+                *e = Eqn::T::one();
+            }
+        });
+        match eqn.out() {
+            Some(out) => {
+                let mut tmp = Eqn::V::zeros(nstates, aug_ctx.clone());
+                out.jac_transpose_mul_inplace(y, t, &e, &mut tmp);
+                ldot += &tmp;
+                let mut tmp = Eqn::V::zeros(nparams, aug_ctx);
+                out.sens_transpose_mul_inplace(y, t, &e, &mut tmp);
+                qdot += &tmp;
+            }
+            // with no output function the output is the state: -g_y^T e_i = -e_i
+            None => ldot -= &e,
+        }
+    }
+    if let Some(algebraic) = algebraic {
+        ldot.assign_at_indices(algebraic, Eqn::T::zero());
+    }
+    (ldot, qdot)
+}
+
+/// The derivative with time of the output `g` along the direction `(u, v_k, τ_k)`, in the lanes
+/// of `μ`: `g_y u + g_p v_k + g_t τ_k`, or `u` with no output function.
+fn output_derivative<Eqn>(
+    eqn: &Eqn,
+    lanes: &Adjoint2Lanes<Eqn::V>,
+    t: Eqn::T,
+    y: &Eqn::V,
+    u: &Eqn::V,
+    tau: &Eqn::V,
+) -> Eqn::V
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+{
+    match eqn.out() {
+        Some(out) => {
+            let mut dg = lanes.zeros(out.nout());
+            let mut tmp = lanes.zeros(out.nout());
+            out.jac_mul_inplace(y, t, u, &mut dg);
+            out.sens_mul_inplace(y, t, lanes.directions(), &mut tmp);
+            dg += &tmp;
+            dg.batched_axpy(tau, &out.time_partial(y, t), Eqn::T::one());
+            dg
+        }
+        None => u.clone(),
+    }
+}
+
+/// The derivatives along `v_k` of the time `τ(p)` of a root and of the forward solution at it
+/// (before a reset, or at a stop). All the vectors except `d` are in the lanes of `μ`.
+struct RootEvent2<V: Vector> {
+    /// `d = r_y f + r_t`, one value per batch
+    d: V,
+    /// `τ_k = -(r_y s_k + r_p v_k) / d`
+    tau: V,
+    /// the state part `s_k + f τ_k` of the direction with time `ξ_k = (s_k + f τ_k, v_k, τ_k)`
+    xi: V,
+    /// `D_k f = ṡ_k + ÿ τ_k`
+    df: V,
+    /// the parts `f` and 1 of the direction `φ = (f, 0, 1)`
+    phi_f: V,
+    phi_t: V,
+}
+
+impl<V: Vector> RootEvent2<V> {
+    /// The event of root `root_idx` at the forward state `fwd` (with its sensitivities). `what`
+    /// names the correction for the errors.
+    fn new<LS, Eqn>(
+        problem: &OdeSolverProblem<Eqn>,
+        sens_eqn: &mut SensEquations<'_, Eqn>,
+        lanes: &Adjoint2Lanes<V>,
+        root_idx: usize,
+        fwd: &StateRef<'_, V>,
+        what: &str,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<V = V, T = V::T, C = V::C>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        let root = problem.eqn.root().ok_or_else(|| {
+            ode_solver_error!(Other, "No root operator configured for this problem")
+        })?;
+        let (t, y, f, s) = (fwd.t, fwd.y, fwd.dy, fwd.s);
+        let one = V::T::one();
+        let d = root_flow_denominator(&root, root_idx, t, y, f, what)?;
+        // the consistent ṡ (f_y s + f_p v with no mass matrix) and ÿ (f_y f + f_t)
+        let (sdot, ydd) = consistent_sens_rates::<LS, _>(problem, sens_eqn, fwd)?;
+        let seed = Some(lanes.sens_directions());
+        let tau_dir = root_time_sens::<Eqn::M, _>(&root, root_idx, t, y, s, seed, &d);
+
+        let tau = lanes.sens_lanes(&tau_dir);
+        let mut xi = lanes.sens_lanes(s);
+        xi.batched_axpy(&tau, f, one);
+        let mut df = lanes.sens_lanes(&sdot);
+        df.batched_axpy(&tau, &ydd, one);
+        let mut phi_f = lanes.zeros(f.len());
+        phi_f.for_each_batch([f], |dst, [f], _| dst.copy_from_slice(f));
+        let phi_t = V::from_element(1, one, lanes.context().clone());
+        Ok(Self {
+            d,
+            tau,
+            xi,
+            df,
+            phi_f,
+            phi_t,
+        })
+    }
+
+    /// The derivative along `ξ_k` of the time derivative `F_y f + F_t` of an operator `F`:
+    /// `D̃²F[ξ_k, φ] + F_y D_k f`. `v` holds the directions `v_k`.
+    fn flow_derivative<O>(&self, op: &O, (t, y, v): (V::T, &V, &V)) -> V
+    where
+        O: NonLinearOpHessian<V = V, T = V::T, C = V::C>,
+    {
+        let ctx = v.context();
+        let mut ret = V::zeros(op.nout(), ctx.clone());
+        let mut tmp = V::zeros(op.nout(), ctx.clone());
+        let zero_p = V::zeros(v.len(), ctx.clone());
+        let phi_dir = (&self.phi_f, &zero_p, &self.phi_t);
+        hess_with_time_mul(op, y, t, (&self.xi, v, &self.tau), phi_dir, &mut ret);
+        op.jac_mul_inplace(y, t, &self.df, &mut tmp);
+        ret += &tmp;
+        ret
+    }
+
+    /// The derivative along `ξ_k` of the adjoint products `(-F_y^T b, -F_p^T b)` of an operator
+    /// `F`, where `b` changes by `db`: `-(F_y^T db + Ĥ_F[ξ_k]^T b)` and its parameter part.
+    fn transpose_derivative<O>(
+        &self,
+        op: &O,
+        (t, y, v): (V::T, &V, &V),
+        (b, db): (&V, &V),
+    ) -> (V, V)
+    where
+        O: NonLinearOpHessianAdjoint<V = V, T = V::T, C = V::C>
+            + NonLinearOpSensHessianAdjoint<V = V, T = V::T, C = V::C>,
+    {
+        let ctx = v.context();
+        let xi_dir = (&self.xi, v, &self.tau);
+        let mut w = V::zeros(y.len(), ctx.clone());
+        let mut tmp = V::zeros(y.len(), ctx.clone());
+        op.jac_transpose_mul_inplace(y, t, db, &mut w);
+        hess_with_time_transpose_mul(op, y, t, b, xi_dir, &mut tmp);
+        w += &tmp;
+        let mut dq = V::zeros(v.len(), ctx.clone());
+        let mut tmp = V::zeros(v.len(), ctx.clone());
+        op.sens_transpose_mul_inplace(y, t, db, &mut dq);
+        sens_hess_with_time_transpose_mul(op, y, t, b, xi_dir, &mut tmp);
+        dq += &tmp;
+        (w, dq)
+    }
+
+    /// Add the terms of the root and of the time shift back to the fixed time `τ` to the jumps
+    /// `w` of `Mᵀμ` and `dq` of `sg2`:
+    ///
+    /// ```text
+    /// w  += -Ĥ_r[ξ_k]^T e α - r_y^T e D_k α - Mᵀλ̇ τ_k
+    /// dq += -Ĥᵖ_r[ξ_k]^T e α - r_p^T e D_k α - q̇ τ_k
+    /// ```
+    ///
+    /// `alpha` and `dalpha` are root basis vectors, and `ldot = Mᵀλ̇` and `qdot` are from
+    /// [first_order_adjoint_rhs], all in the lanes of `μ`.
+    fn add_root_terms<R>(
+        &self,
+        root: &R,
+        (t, y, v): (V::T, &V, &V),
+        (alpha, dalpha): (&V, &V),
+        (ldot, qdot): (&V, &V),
+        (w, dq): (&mut V, &mut V),
+    ) where
+        R: NonLinearOpHessianAdjoint<V = V, T = V::T, C = V::C>
+            + NonLinearOpSensHessianAdjoint<V = V, T = V::T, C = V::C>,
+    {
+        let one = V::T::one();
+        let (root_w, root_dq) = self.transpose_derivative(root, (t, y, v), (alpha, dalpha));
+        *w += &root_w;
+        *dq += &root_dq;
+        let mut neg_tau = self.tau.clone();
+        neg_tau.mul_assign(scale(-one));
+        w.batched_axpy(&neg_tau, ldot, one);
+        dq.batched_axpy(&neg_tau, qdot, one);
+    }
+}
+
+/// Apply the first- and the second-order corrections for a forward solve that stopped at root
+/// `root_idx` (with no reset), at the time `τ` of the solver, together with the jumps of the data
+/// of the stop column. `data` holds the jumps and the index of the stop column (`None` if there is
+/// no data at the stop).
+///
+/// The stop time `τ(p)` changes with the parameters. With `h_i` the loss of the stop column (with
+/// gradient `dgdu_i` and Hessian `D2_i`) and `ġ = g_y f + g_t`, the first-order values are
+/// `α = C / d`, `C = dgdu_i · ġ + g_i` (the second term only if the problem integrates its output),
+/// and `Mᵀλ = g_y^T dgdu_i - r_y^T e α`. The second-order values are the derivative of these at
+/// `(y(τ(p)), p, τ(p))`, with the time shift back to the fixed time `τ`. For each lane `(i, k)`,
+/// with the directions `ξ_k` and `φ` of [RootEvent2]:
+///
+/// ```text
+/// Dg_k  = g_y (s_k + f τ_k) + g_p v_k + g_t τ_k
+/// D_k ġ = D̃²g[ξ_k, φ] + g_y (ṡ_k + ÿ τ_k)
+/// D_k C = (D2_i Dg_k) · ġ + dgdu_i · D_k ġ + (Dg_k)_i
+/// D_k α = (D_k C - α D_k d) / d
+/// Mᵀμ   = g_y^T D2_i Dg_k + Ĥ_g[ξ_k]^T dgdu_i - Ĥ_r[ξ_k]^T e α - r_y^T e D_k α - Mᵀλ̇ τ_k
+/// Δdq   = g_p^T D2_i Dg_k + Ĥᵖ_g[ξ_k]^T dgdu_i - Ĥᵖ_r[ξ_k]^T e α - r_p^T e D_k α - q̇ τ_k
+/// ```
+///
+/// `λ̇` and `q̇` are for the `λ` after both first-order changes, so the data and the stop-time
+/// correction are one step. The projection onto the differential states is as for the reset (see
+/// [apply_reset2_with_adjoint]).
+fn apply_stop2_with_adjoint<'a, Eqn, Solver, AdjointSolver>(
+    solver: &mut AdjointSolver,
+    root_idx: usize,
+    mut data: Option<(&mut Jumps2<Eqn>, usize)>,
+    dgdu_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
+    d2gdu2_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    Eqn::V: DefaultDenseMatrix,
+    Eqn::M: DefaultSolver,
+    Solver: OdeSolverMethod<'a, Eqn>,
+    AdjointSolver: Adjoint2OdeSolverMethod<'a, Eqn, Solver>,
+{
+    let problem = solver.problem();
+    let eqn = &problem.eqn;
+    let integrate_out = problem.integrate_out;
+    let aug_eqn = solver.augmented_eqn().unwrap();
+    let last = aug_eqn.checkpointing_last_state(aug_eqn.checkpointing_len() - 1);
+    let fwd = last.as_ref();
+    let (t, y, f) = (fwd.t, fwd.y, fwd.dy);
+
+    // the first-order correction, then the first-order data jump. The projection is at the same
+    // point, so the impulses ν of the two are added
+    let dgdu_at_root = data
+        .as_ref()
+        .map(|&(_, col)| dgdu_eval.iter().map(move |dgdu| dgdu.column(col)));
+    let jump = {
+        let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
+        state.state_mut_adjoint_terminal_root_mass_nu::<JumpLs<Eqn>, _, _>(
+            problem,
+            adjoint_eqn,
+            root_idx,
+            last.as_ref(),
+            dgdu_at_root,
+        )?
+    };
+    let Some(AdjointStopJump {
+        projection,
+        mut nu,
+        alpha,
+    }) = jump
+    else {
+        // all the data is before the stop time: the loss does not change with it
+        return Ok(());
+    };
+    if let Some((jumps, col)) = data.as_mut() {
+        let col = *col;
+        let dgdus = dgdu_eval.iter().map(|dgdu| dgdu.column(col));
+        jumps.first.integrate_delta_g(solver, dgdus)?;
+        if let (Some(nu), Some(nu_data)) = (nu.as_mut(), jumps.first.algebraic_multiplier()) {
+            *nu += nu_data;
+        }
+    }
+    {
+        let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
+        state.set_consistent_augmented::<JumpLs<Eqn>, _, _>(problem, adjoint_eqn)?;
+    }
+    let mass_t = solver.augmented_eqn().unwrap().mass().map(|m| m.matrix(t));
+    let algebraic = algebraic_states(mass_t.as_ref());
+    let lambda = solver.state().s;
+    let (ldot, qdot) =
+        first_order_adjoint_rhs(eqn, algebraic.as_ref(), t, y, lambda, integrate_out);
+
+    // all the values in the lanes of μ
+    let lanes = solver.adjoint2_eqn().lanes();
+    let mu_ctx = lanes.context().clone();
+    let v = lanes.directions().clone();
+    let event = RootEvent2::new::<JumpLs<Eqn>, _>(
+        problem,
+        &mut SensEquations::new(problem)?,
+        lanes,
+        root_idx,
+        &fwd,
+        "second-order stop-time adjoint correction",
+    )?;
+    let (ldot, qdot, alpha) = (
+        lanes.lambda_lanes(&ldot),
+        lanes.lambda_lanes(&qdot),
+        lanes.lambda_lanes(&alpha),
+    );
+    let nu = nu.map(|nu| lanes.lambda_lanes(&nu));
+    let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
+    let mut w = lanes.zeros(nstates);
+    let mut ddq = lanes.zeros(nparams);
+    // D_k C
+    let mut dc = lanes.zeros(1);
+    let dg = output_derivative(eqn, lanes, t, y, &event.xi, &event.tau);
+    if integrate_out {
+        let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
+        dc.for_each_batch([&dg], |dc, [dg], lane| {
+            dc[0] = channel_output(dg, (lane / nk) % nchannels);
+        });
+    }
+    if let Some((jumps, col)) = data {
+        jumps.dg_mu.copy_from(&dg);
+        jumps.s_mu.copy_from(&event.xi);
+        jumps.loss_derivatives(lanes, col, dgdu_eval, d2gdu2_eval);
+        jumps.data_jump(eqn, lanes, t, Some(&event.tau));
+        w += &jumps.inc_mu;
+        ddq -= &jumps.inc_p;
+        // D2_i Dg_k and dgdu_i
+        let (d2_dg, dgdu) = (&jumps.w_mu, &jumps.dgdu_mu);
+        // ġ (one lane per batch) and D_k ġ
+        let (gdot, dgdot) = match eqn.out() {
+            Some(out) => (
+                flow_derivative(&out, t, y, f),
+                event.flow_derivative(&out, (t, y, &v)),
+            ),
+            // with no output function the output is the state
+            None => (f.clone(), event.df.clone()),
+        };
+        dc.for_each_batch(
+            [d2_dg, &gdot, dgdu, &dgdot],
+            |dc, [d2_dg, gdot, dgdu, dgdot], _| dc[0] += dot(d2_dg, gdot) + dot(dgdu, dgdot),
+        );
+    }
+    let root = eqn.root().expect("a root operator");
+    let dd = event.flow_derivative(&root, (t, y, &v));
+    let mut dalpha = lanes.zeros(alpha.len());
+    dalpha.for_each_batch([&dc, &alpha, &dd, &event.d], |da, [dc, alpha, dd, d], _| {
+        da[root_idx] = (dc[0] - alpha[root_idx] * dd[root_idx]) / d[0];
+    });
+    event.add_root_terms(
+        &root,
+        (t, y, &v),
+        (&alpha, &dalpha),
+        (&ldot, &qdot),
+        (&mut w, &mut ddq),
+    );
+
+    // move the jump of Mᵀμ onto μ, with the derivative of the projection along ξ
+    let mut scratch = projection.scratch(mu_ctx);
+    let (mut state, _, adjoint2_eqn) = solver.state_and_adjoint_eqns_mut();
+    state.sg2.add_assign(&ddq);
+    projection.project_add2(
+        &mut scratch,
+        &mut w,
+        nu.as_ref(),
+        (&event.xi, &v, Some(&event.tau)),
+        state.s2,
+        state.sg2,
+        &eqn.rhs(),
+        y,
+        t,
+    )?;
+    state.set_consistent_augmented2::<JumpLs<Eqn>, _, _>(problem, adjoint2_eqn)
 }
 
 /// Apply the jumps of the first- and the second-order adjoints at a reset, with the forward
@@ -553,11 +978,13 @@ where
     let t = fwd_minus.t;
     let (y_m, y_p, f_m, f_p) = (fwd_minus.y, fwd_plus.y, fwd_minus.dy, fwd_plus.dy);
     let (s_m, s_p) = (fwd_minus.s, fwd_plus.s);
-    let v_dir = sens_directions(problem)?;
-    let dir_ctx = v_dir.context().clone();
+    let ndir_lanes = {
+        let lanes = solver.adjoint2_eqn().lanes();
+        lanes.sens_directions().context().nbatch()
+    };
     if [s_m, s_p]
         .iter()
-        .any(|s| s.len() != nstates || s.context().nbatch() != dir_ctx.nbatch())
+        .any(|s| s.len() != nstates || s.context().nbatch() != ndir_lanes)
     {
         return Err(ode_solver_error!(
             Other,
@@ -565,48 +992,23 @@ where
         ));
     }
 
-    // the values of the forward solution at the reset, one lane per batch or per direction
-    let d = root_flow_denominator(
-        &root,
+    // the values of the forward solution at the reset
+    let mut sens_eqn = SensEquations::new(problem)?;
+    let event = RootEvent2::new::<JumpLs<Eqn>, _>(
+        problem,
+        &mut sens_eqn,
+        solver.adjoint2_eqn().lanes(),
         root_idx,
-        t,
-        y_m,
-        f_m,
+        &fwd_minus,
         "second-order reset adjoint correction",
     )?;
     let c = reset_correction(&reset, t, y_m, f_m, f_p);
-    // the consistent ṡ (f_y s + f_p v with no mass matrix) and ÿ (f_y f + f_t) on each side
-    let mut sens_eqn = SensEquations::new(problem)?;
-    let (sdot_m, ydd_m) =
-        consistent_sens_rates::<JumpLs<Eqn>, _>(problem, &mut sens_eqn, &fwd_minus)?;
     let (sdot_p, ydd_p) =
         consistent_sens_rates::<JumpLs<Eqn>, _>(problem, &mut sens_eqn, &fwd_plus)?;
-    // τ_k = -(r_y s⁻_k + r_p v_k) / d
-    let mut root_s = Eqn::V::zeros(nroots, dir_ctx.clone());
-    let mut tmp_root = Eqn::V::zeros(nroots, dir_ctx.clone());
-    root.jac_mul_inplace(y_m, t, s_m, &mut root_s);
-    root.sens_mul_inplace(y_m, t, &v_dir, &mut tmp_root);
-    root_s += &tmp_root;
-    let mut tau = Eqn::V::zeros(1, dir_ctx);
-    tau.for_each_batch([&root_s, &d], |tau, [rs, d], _| {
-        tau[0] = -rs[root_idx] / d[0]
-    });
 
-    // the rhs `λ̇ = -f_y^T λ - g_y^T e_i` and the output `q̇ = -f_p^T λ - g_p^T e_i` of the
-    // first-order adjoint equations at the forward state `y`, one lane per (batch, output `i`)
-    let aug_ctx = solver.state().s.context().clone();
-    let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
-    let unit_out = integrate_out.then(|| {
-        let mut e = Eqn::V::zeros(eqn.nout(), aug_ctx.clone());
-        e.for_each_batch([], |e, [], lane| e[lane % nchannels] = one);
-        e
-    });
-    // the adjoint mass matrix Mᵀ, and the algebraic states (rows of Mᵀλ̇ that are 0)
+    let nchannels = solver.adjoint2_eqn().lanes().nchannels();
+    // the adjoint mass matrix Mᵀ
     let mass_t = solver.augmented_eqn().unwrap().mass().map(|m| m.matrix(t));
-    let algebraic = mass_t
-        .as_ref()
-        .map(|m| m.partition_indices_by_zero_diagonal().0)
-        .filter(|a| a.len() > 0);
     let apply_mass_t = |x: &Eqn::V| match mass_t.as_ref() {
         Some(m) => {
             let mut y = Eqn::V::zeros(x.len(), x.context().clone());
@@ -615,30 +1017,9 @@ where
         }
         None => x.clone(),
     };
-    // `Mᵀλ̇`: the rhs of the first-order adjoint equations with its algebraic rows set to 0
+    let algebraic = algebraic_states(mass_t.as_ref());
     let adjoint_rhs = |y: &Eqn::V, lambda: &Eqn::V| {
-        let mut ldot = Eqn::V::zeros(nstates, aug_ctx.clone());
-        let mut qdot = Eqn::V::zeros(nparams, aug_ctx.clone());
-        rhs.jac_transpose_mul_inplace(y, t, lambda, &mut ldot);
-        rhs.sens_transpose_mul_inplace(y, t, lambda, &mut qdot);
-        if let Some(e) = unit_out.as_ref() {
-            match eqn.out() {
-                Some(out) => {
-                    let mut tmp = Eqn::V::zeros(nstates, aug_ctx.clone());
-                    out.jac_transpose_mul_inplace(y, t, e, &mut tmp);
-                    ldot += &tmp;
-                    let mut tmp = Eqn::V::zeros(nparams, aug_ctx.clone());
-                    out.sens_transpose_mul_inplace(y, t, e, &mut tmp);
-                    qdot += &tmp;
-                }
-                // with no output function the output is the state: -g_y^T e_i = -e_i
-                None => ldot -= e,
-            }
-        }
-        if let Some(algebraic) = algebraic.as_ref() {
-            ldot.assign_at_indices(algebraic, Eqn::T::zero());
-        }
-        (ldot, qdot)
+        first_order_adjoint_rhs(eqn, algebraic.as_ref(), t, y, lambda, integrate_out)
     };
 
     // the values before the first-order jump changes λ; Mᵀλ⁺ and Mᵀμ⁺ pair with the
@@ -653,7 +1034,7 @@ where
         root_idx,
         t,
         (y_m, y_p),
-        (&c, &d),
+        (&c, &event.d),
         &lambda_p,
         integrate_out,
     );
@@ -676,122 +1057,68 @@ where
     let lanes = solver.adjoint2_eqn().lanes();
     let mu_ctx = lanes.context().clone();
     let (nk, v) = (lanes.ndirections(), lanes.directions());
-    let lambda_lanes = |x: &Eqn::V| {
-        let mut dst = lanes.zeros(x.len());
-        lanes.gather_lambda(x, &mut dst);
-        dst
-    };
-    let dir_lanes = |x: &Eqn::V| {
-        let mut dst = lanes.zeros(x.len());
-        lanes.gather_sens(x, &mut dst);
-        dst
-    };
-    let batch_lanes = |x: &Eqn::V| {
-        let mut dst = lanes.zeros(x.len());
-        dst.for_each_batch([x], |dst, [x], _| dst.copy_from_slice(x));
-        dst
-    };
     let (lambda_p, ldot_p, qdot_p) = (
-        lambda_lanes(&lambda_p),
-        lambda_lanes(&ldot_p),
-        lambda_lanes(&qdot_p),
+        lanes.lambda_lanes(&lambda_p),
+        lanes.lambda_lanes(&ldot_p),
+        lanes.lambda_lanes(&qdot_p),
     );
     let (ldot_m, qdot_m, alpha) = (
-        lambda_lanes(&ldot_m),
-        lambda_lanes(&qdot_m),
-        lambda_lanes(&alpha),
+        lanes.lambda_lanes(&ldot_m),
+        lanes.lambda_lanes(&qdot_m),
+        lanes.lambda_lanes(&alpha),
     );
-    let tau = dir_lanes(&tau);
-    let mut neg_tau = tau.clone();
-    neg_tau.mul_assign(scale(-one));
-    // ξ = (s⁻ + f⁻ τ, v, τ), ζ = (s⁺ + f⁺ τ, v, τ), and D_k f± = ṡ± + ÿ± τ
-    let mut xi = dir_lanes(s_m);
-    xi.batched_axpy(&tau, f_m, one);
-    let mut zeta = dir_lanes(s_p);
-    zeta.batched_axpy(&tau, f_p, one);
-    let mut df_m = dir_lanes(&sdot_m);
-    df_m.batched_axpy(&tau, &ydd_m, one);
-    let mut df_p = dir_lanes(&sdot_p);
-    df_p.batched_axpy(&tau, &ydd_p, one);
+    let tau = &event.tau;
+    // ζ = (s⁺ + f⁺ τ, v, τ), and D_k f⁺ = ṡ⁺ + ÿ⁺ τ
+    let mut zeta = lanes.sens_lanes(s_p);
+    zeta.batched_axpy(tau, f_p, one);
+    let mut df_p = lanes.sens_lanes(&sdot_p);
+    df_p.batched_axpy(tau, &ydd_p, one);
     // w = μ⁺ + λ̇⁺ τ
     let mut w = mu_p;
-    w.batched_axpy(&tau, &ldot_p, one);
-    let xi_dir = (&xi, v, &tau);
-    let phi_dir = (
-        &batch_lanes(f_m),
-        &lanes.zeros(nparams),
-        &Eqn::V::from_element(1, one, lanes.context().clone()),
-    );
+    w.batched_axpy(tau, &ldot_p, one);
 
     // D_k c and D_k d
-    let mut dc = lanes.zeros(nstates);
-    let mut tmp = lanes.zeros(nstates);
-    hess_with_time_mul(&reset, y_m, t, xi_dir, phi_dir, &mut dc);
-    reset.jac_mul_inplace(y_m, t, &df_m, &mut tmp);
-    dc += &tmp;
+    let at = (t, y_m, v);
+    let mut dc = event.flow_derivative(&reset, at);
     dc -= &df_p;
-    let mut dd = lanes.zeros(nroots);
-    let mut tmp_root = lanes.zeros(nroots);
-    hess_with_time_mul(&root, y_m, t, xi_dir, phi_dir, &mut dd);
-    root.jac_mul_inplace(y_m, t, &df_m, &mut tmp_root);
-    dd += &tmp_root;
+    let dd = event.flow_derivative(&root, at);
     // D_k (l⁻ - l⁺) of output `i` of each lane
     let mut dl = lanes.zeros(1);
     if integrate_out {
-        let dl_side = |y: &Eqn::V, dir: &Eqn::V| match eqn.out() {
-            Some(out) => {
-                let mut dg = lanes.zeros(out.nout());
-                let mut tmp = lanes.zeros(out.nout());
-                out.jac_mul_inplace(y, t, dir, &mut dg);
-                out.sens_mul_inplace(y, t, v, &mut tmp);
-                dg += &tmp;
-                dg.batched_axpy(&tau, &out.time_partial(y, t), one);
-                dg
-            }
-            None => dir.clone(),
-        };
-        let (dl_m, dl_p) = (dl_side(y_m, &xi), dl_side(y_p, &zeta));
+        let dl_m = output_derivative(eqn, lanes, t, y_m, &event.xi, tau);
+        let dl_p = output_derivative(eqn, lanes, t, y_p, &zeta, tau);
         dl.for_each_batch([&dl_m, &dl_p], |dl, [m, p], lane| {
             let i = (lane / nk) % nchannels;
-            dl[0] = m[i] - p[i];
+            dl[0] = channel_output(m, i) - channel_output(p, i);
         });
     }
     // D_k α, in the entry `root_idx` of a root basis vector
     let mut dalpha = lanes.zeros(nroots);
     dalpha.for_each_batch(
-        [&w, &c, &lambda_p, &dc, &dl, &alpha, &dd, &d],
+        [&w, &c, &lambda_p, &dc, &dl, &alpha, &dd, &event.d],
         |da, [w, c, lambda, dc, dl, alpha, dd, d], _| {
             da[root_idx] =
                 (dot(w, c) + dot(lambda, dc) + dl[0] - alpha[root_idx] * dd[root_idx]) / d[0];
         },
     );
 
-    // the sign rule: the adjoint methods return the negative transpose
     // μ⁻ = G_y^T w + Ĥ_G[ξ]^T λ⁺ - Ĥ_r[ξ]^T e α - r_y^T e D_k α - λ̇⁻ τ
-    let mut mu_m = lanes.zeros(nstates);
-    reset.jac_transpose_mul_inplace(y_m, t, &w, &mut tmp);
-    mu_m -= &tmp;
-    hess_with_time_transpose_mul(&reset, y_m, t, &lambda_p, xi_dir, &mut tmp);
-    mu_m -= &tmp;
-    hess_with_time_transpose_mul(&root, y_m, t, &alpha, xi_dir, &mut tmp);
-    mu_m += &tmp;
-    root.jac_transpose_mul_inplace(y_m, t, &dalpha, &mut tmp);
-    mu_m += &tmp;
-    mu_m.batched_axpy(&neg_tau, &ldot_m, one);
     // Δdq = G_p^T w + Ĥᵖ_G[ξ]^T λ⁺ - Ĥᵖ_r[ξ]^T e α - r_p^T e D_k α + τ (q̇⁺ - q̇⁻)
+    // the sign rule: the adjoint methods return the negative transpose
+    let (reset_mu, reset_dq) = event.transpose_derivative(&reset, at, (&lambda_p, &w));
+    let mut mu_m = lanes.zeros(nstates);
+    mu_m -= &reset_mu;
     let mut ddq = lanes.zeros(nparams);
-    let mut tmp_p = lanes.zeros(nparams);
-    reset.sens_transpose_mul_inplace(y_m, t, &w, &mut tmp_p);
-    ddq -= &tmp_p;
-    sens_hess_with_time_transpose_mul(&reset, y_m, t, &lambda_p, xi_dir, &mut tmp_p);
-    ddq -= &tmp_p;
-    sens_hess_with_time_transpose_mul(&root, y_m, t, &alpha, xi_dir, &mut tmp_p);
-    ddq += &tmp_p;
-    root.sens_transpose_mul_inplace(y_m, t, &dalpha, &mut tmp_p);
-    ddq += &tmp_p;
-    ddq.batched_axpy(&tau, &qdot_p, one);
-    ddq.batched_axpy(&neg_tau, &qdot_m, one);
-    let nu = nu.map(|nu| lambda_lanes(&nu));
+    ddq -= &reset_dq;
+    ddq.batched_axpy(tau, &qdot_p, one);
+    event.add_root_terms(
+        &root,
+        at,
+        (&alpha, &dalpha),
+        (&ldot_m, &qdot_m),
+        (&mut mu_m, &mut ddq),
+    );
+    let nu = nu.map(|nu| lanes.lambda_lanes(&nu));
     let v = v.clone();
 
     // μ⁻ from the jump of Mᵀμ⁻, with the derivative of the projection along ξ (the point
@@ -805,7 +1132,7 @@ where
         &mut scratch,
         &mut mu_m,
         nu.as_ref(),
-        (&xi, &v, Some(&tau)),
+        (&event.xi, &v, Some(tau)),
         state.s2,
         state.sg2,
         &rhs,
@@ -901,9 +1228,9 @@ mod tests {
         ode_equations::test_models::{
             ad_test_model::ad_test_problem,
             hessian_models::{
-                model_problem, HessModel, Logistic, LogisticDaeReset, LogisticReset,
-                LogisticResetFd, LogisticResetMass, LogisticResetQuad, LogisticRoot, ModelEqn,
-                Robertson,
+                model_problem, HessModel, Logistic, LogisticDaeReset, LogisticDaeRoot,
+                LogisticReset, LogisticResetFd, LogisticResetMass, LogisticResetQuad, LogisticRoot,
+                ModelEqn, NoReset, Robertson,
             },
         },
         Adjoint2OdeSolverMethod, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, Matrix,
@@ -1177,6 +1504,17 @@ mod tests {
                 (a - e).abs() <= rtol * size + 1e-12,
                 "{name}: entry {l}: {a} != {e} (size {size})"
             );
+        }
+    }
+
+    fn assert_pass_close(name: &str, actual: &Pass, expected: &Pass, rtol: f64) {
+        for i in 0..expected.grad.len() {
+            let n = format!("{name}: gradient {i}");
+            assert_close(&n, &actual.grad[i], &expected.grad[i], rtol);
+            for k in 0..expected.hess[i].len() {
+                let n = format!("{name}: H_{i} v_{k}");
+                assert_close(&n, &actual.hess[i][k], &expected.hess[i][k], rtol);
+            }
         }
     }
 
@@ -1522,15 +1860,13 @@ mod tests {
         // with `curvature = 0` and one time, the loss is the output `z(t)`
         let mut quad = model_problem::<LogisticResetQuad, M>(&RESET_P, 1e-10, 1e-10);
         let (grad, hess) = reference(&mut quad, &t, &loss);
+        let expected = Pass { grad, hess };
         let mut problem = model_problem::<LogisticReset, M>(&RESET_P, 1e-10, 1e-10);
         problem.integrate_out = true;
         for max_steps in [None, Some(2)] {
             for (solver, pass) in passes(&problem, &t, None, max_steps, true) {
                 let n = format!("reset integrate_out {solver} {max_steps:?}");
-                assert_close(&format!("{n}: gradient"), &pass.grad[0], &grad[0], 1e-5);
-                for (k, h) in pass.hess[0].iter().enumerate() {
-                    assert_close(&format!("{n}: H v_{k}"), h, &hess[0][k], 1e-5);
-                }
+                assert_pass_close(&n, &pass, &expected, 1e-5);
             }
         }
     }
@@ -1556,32 +1892,43 @@ mod tests {
     /// of the outputs at the times).
     #[test]
     fn logistic_integrate_out_with_data_is_the_sum() {
-        let p = [1.0, 2.0, 0.3];
-        let t_eval = [0.5, 1.0, 3.0, 6.0];
+        check_integral_with_data::<Logistic>(
+            "integrate_out with data",
+            &[1.0, 2.0, 0.3],
+            &[0.5, 1.0, 3.0, 6.0],
+            Some(1),
+        );
+    }
+
+    /// There is one loss more than the outputs: it has no integral, so it is only its data.
+    fn check_integral_with_data<D: HessModel>(
+        name: &str,
+        p: &[f64],
+        t_eval: &[f64],
+        max_steps: Option<usize>,
+    ) {
+        let mut problem = model_problem::<D, M>(p, 1e-10, 1e-10);
+        let nout = crate::Op::nout(&problem.eqn);
         let loss = Loss {
-            nloss: 1,
-            nout: 1,
+            nloss: nout + 1,
+            nout,
             curvature: 0.0,
         };
-        let mut problem = model_problem::<Logistic, M>(&p, 1e-10, 1e-10);
-        let data = passes(&problem, &t_eval, Some(&loss), Some(1), true);
+        let data = passes(&problem, t_eval, Some(&loss), max_steps, true);
         problem.integrate_out = true;
-        let integral = passes(&problem, &t_eval[3..], None, Some(1), true);
-        let both = passes(&problem, &t_eval, Some(&loss), Some(1), true);
-        for ((solver, both), ((_, data), (_, integral))) in
-            both.iter().zip(data.iter().zip(&integral))
+        let integral = passes(&problem, &t_eval[t_eval.len() - 1..], None, max_steps, true);
+        let both = passes(&problem, t_eval, Some(&loss), max_steps, true);
+        let add = |a: &mut Vec<f64>, b: &Vec<f64>| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        for (((solver, both), (_, mut sum)), (_, integral)) in both.iter().zip(data).zip(&integral)
         {
-            for k in 0..3 {
-                let sum: Vec<f64> = (0..3)
-                    .map(|l| data.hess[0][k][l] + integral.hess[0][k][l])
-                    .collect();
-                let n = format!("integrate_out with data {solver}: H v_{k}");
-                assert_close(&n, &both.hess[0][k], &sum, 1e-5);
+            assert_eq!((sum.grad.len(), integral.grad.len()), (nout + 1, nout));
+            for (a, b) in sum.grad.iter_mut().zip(&integral.grad) {
+                add(a, b);
             }
-            let sum: Vec<f64> = (0..3)
-                .map(|l| data.grad[0][l] + integral.grad[0][l])
-                .collect();
-            assert_close(&format!("{solver}: gradient"), &both.grad[0], &sum, 1e-5);
+            for (a, b) in sum.hess.iter_mut().zip(&integral.hess) {
+                a.iter_mut().zip(b).for_each(|(a, b)| add(a, b));
+            }
+            assert_pass_close(&format!("{name} {solver}"), both, &sum, 1e-5);
         }
     }
 
@@ -1745,15 +2092,7 @@ mod tests {
         for max_steps in [None, Some(2)] {
             for (solver, pass) in passes(&problem, &t, None, max_steps, false) {
                 let n = format!("reset mass integrate_out {solver} {max_steps:?}");
-                assert_close(
-                    &format!("{n}: gradient"),
-                    &pass.grad[0],
-                    &expected.grad[0],
-                    1e-5,
-                );
-                for (k, h) in pass.hess[0].iter().enumerate() {
-                    assert_close(&format!("{n}: H v_{k}"), h, &expected.hess[0][k], 1e-5);
-                }
+                assert_pass_close(&n, &pass, &expected, 1e-5);
             }
         }
     }
@@ -1768,6 +2107,186 @@ mod tests {
             &[2.1],
             1e-3,
         );
+    }
+
+    /// Times for a solve that stops at the root (`τ ≈ 0.605` with [RESET_P]): the last time is
+    /// after the root, so it is the stop column.
+    const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
+
+    /// A solve that stops at a root, with data at the stop: compare with the forward second-order
+    /// sensitivities, whose stop column includes the change of the stop time.
+    fn check_stop<D: HessModel>(name: &str, nloss: usize, max_steps: Option<usize>, rtol: f64) {
+        let problem = model_problem::<NoReset<D>, M>(&RESET_P, 1e-10, 1e-10);
+        check(name, problem, &STOP_T_EVAL, nloss, max_steps, true, rtol);
+    }
+
+    #[test]
+    fn stop_matches_forward_second_order() {
+        check_stop::<LogisticReset>("stop", 1, None, 5e-5);
+        check_stop::<LogisticReset>("stop replay", 1, Some(2), 5e-5);
+        check_stop::<LogisticResetFd>("stop fd", 1, None, 1e-4);
+        check_stop::<LogisticResetQuad>("stop quad", 2, None, 5e-5);
+    }
+
+    #[test]
+    fn stop_with_mass_matches_forward_second_order() {
+        check_stop::<LogisticResetMass>("stop mass", 1, None, 5e-5);
+        check_stop::<LogisticDaeReset>("stop dae", 2, None, 1e-4);
+        check_stop::<LogisticDaeReset>("stop dae replay", 1, Some(2), 1e-4);
+    }
+
+    #[test]
+    fn stop_with_seed_and_two_losses() {
+        let mut problem = model_problem::<LogisticRoot, M>(&RESET_P, 1e-10, 1e-10);
+        let ctx = problem.context().clone_with_nbatch(2).unwrap();
+        let seed = vec![1.0, -0.5, 0.2, 0.3, 0.7, -1.1];
+        problem.sens_seed = Some(<M as crate::MatrixCommon>::V::from_vec(seed, ctx));
+        check("stop seed", problem, &STOP_T_EVAL, 2, None, true, 5e-5);
+    }
+
+    #[test]
+    fn batched_stop_with_seed_and_two_losses() {
+        check_batched_with_seed_and_two_losses::<LogisticRoot>(&RESET_P, &STOP_T_EVAL);
+    }
+
+    /// The integral of the output up to the stop, against the model with the integral as a state.
+    #[test]
+    fn stop_integrate_out_matches_quadrature_state() {
+        let t = [2.0];
+        let loss = Loss {
+            nloss: 1,
+            nout: 1,
+            curvature: 0.0,
+        };
+        let mut quad = model_problem::<NoReset<LogisticResetQuad>, M>(&RESET_P, 1e-10, 1e-10);
+        let (grad, hess) = reference(&mut quad, &t, &loss);
+        let expected = Pass { grad, hess };
+        let mut problem = model_problem::<LogisticRoot, M>(&RESET_P, 1e-10, 1e-10);
+        problem.integrate_out = true;
+        for (solver, pass) in passes(&problem, &t, None, None, true) {
+            assert_pass_close(&format!("stop integral {solver}"), &pass, &expected, 1e-5);
+        }
+        let mut problem = model_problem::<NoReset<LogisticResetMass>, M>(&RESET_P, 1e-10, 1e-10);
+        problem.integrate_out = true;
+        for (solver, pass) in passes(&problem, &t, None, None, false) {
+            let n = format!("stop mass integral {solver}");
+            assert_pass_close(&n, &pass, &expected, 1e-5);
+        }
+    }
+
+    #[test]
+    fn stop_dae_integrate_out_matches_finite_differences() {
+        check_integrate_out_fd::<LogisticDaeRoot>("stop dae integral", &RESET_P, &[2.0], 1e-3);
+    }
+
+    /// As [logistic_integrate_out_with_data_is_the_sum], for a solve with resets.
+    #[test]
+    fn reset_integrate_out_with_data_is_the_sum() {
+        check_integral_with_data::<LogisticReset>("reset", &RESET_P, &RESET_T_EVAL, None);
+        check_integral_with_data::<LogisticDaeReset>("reset dae", &RESET_P, &RESET_T_EVAL, None);
+    }
+
+    /// As [logistic_integrate_out_with_data_is_the_sum], for a solve that stops at a root.
+    #[test]
+    fn stop_integrate_out_with_data_is_the_sum() {
+        check_integral_with_data::<LogisticRoot>("stop", &RESET_P, &STOP_T_EVAL, None);
+        check_integral_with_data::<LogisticDaeRoot>("stop dae", &RESET_P, &STOP_T_EVAL, None);
+    }
+
+    /// The backward pass of BDF for a forward solve to the times `forward_t_eval`, with data at
+    /// `t_eval` (which can have more or fewer times).
+    fn stop_pass(forward_t_eval: &[f64], t_eval: &[f64], loss: &Loss, g: &[Vec<f64>]) -> Pass {
+        type E = ModelEqn<LogisticRoot, M>;
+        let problem = model_problem::<LogisticRoot, M>(&RESET_P, 1e-10, 1e-10);
+        let ctx = *problem.context();
+        let mut solver = problem.bdf_sens::<Ls<E>>().unwrap();
+        let (path, _, _) = solver
+            .solve_dense_with_sens_checkpointing(forward_t_eval, None)
+            .unwrap();
+        let dgdu = loss.dgdu_eval::<E>(g, &ctx);
+        let d2 = loss.d2gdu2_eval::<E>(t_eval.len(), &ctx);
+        let adjoint = problem
+            .bdf_solver_adjoint2::<Ls<E>, _>(path, Some(solver), Some(1))
+            .unwrap();
+        backward("bdf", adjoint, t_eval, &dgdu, &d2, 3)
+    }
+
+    /// With all the data before the stop, there is no correction: the result is that of a solve
+    /// which ends at the last data time.
+    #[test]
+    fn stop_with_data_before_it() {
+        let loss = Loss {
+            nloss: 1,
+            nout: 1,
+            curvature: 1.0,
+        };
+        let g = [vec![1.1], vec![1.3]];
+        let before = &STOP_T_EVAL[..2];
+        let pass = stop_pass(&STOP_T_EVAL, before, &loss, &g);
+        let expected = stop_pass(before, before, &loss, &g);
+        // the steps of the two forward solves are different, so this is the accuracy of the
+        // interpolation of the forward solution
+        assert_pass_close("data before the stop", &pass, &expected, 1e-4);
+    }
+
+    /// The data after the stop column is not used, also not for the scale of the adjoint `atol`.
+    #[test]
+    fn stop_with_data_after_stop_column() {
+        let loss = Loss {
+            nloss: 1,
+            nout: 1,
+            curvature: 1.0,
+        };
+        let g = [vec![1.1], vec![1.3], vec![1.6], vec![1e6]];
+        let expected = stop_pass(&STOP_T_EVAL, &STOP_T_EVAL, &loss, &g[..3]);
+        let pass = stop_pass(&STOP_T_EVAL, &[0.2, 0.4, 2.0, 3.0], &loss, &g);
+        assert_pass_close("data after the stop column", &pass, &expected, 1e-12);
+    }
+
+    /// The dense solve with the checkpoints of the sensitivities writes the stop column, and
+    /// removes the columns after it, as the dense solve with no checkpoints.
+    #[test]
+    fn dense_with_sens_checkpointing_writes_stop_column() {
+        type E = ModelEqn<LogisticRoot, M>;
+        let problem = model_problem::<LogisticRoot, M>(&RESET_P, 1e-8, 1e-8);
+        let t_eval = [0.2, 0.4, 2.0, 3.0];
+        let mut solver = problem.bdf_sens::<Ls<E>>().unwrap();
+        let (expected, _) = solver.solve_dense(&t_eval).unwrap();
+        let mut solver = problem.bdf_sens::<Ls<E>>().unwrap();
+        let (_, ys, _) = solver
+            .solve_dense_with_sens_checkpointing(&t_eval, None)
+            .unwrap();
+        assert_eq!(cols(&ys).len(), 3);
+        assert_eq!(cols(&ys), cols(&expected));
+    }
+
+    /// A grazing root (`r_y f + r_t = 0`) is an error, as for the first-order correction.
+    #[test]
+    fn grazing_stop_is_an_error() {
+        type E = ModelEqn<LogisticRoot, M>;
+        let problem = model_problem::<LogisticRoot, M>(&RESET_P, 1e-8, 1e-8);
+        let mut solver = problem.bdf_sens::<Ls<E>>().unwrap();
+        let (path, _, _) = solver
+            .solve_dense_with_sens_checkpointing(&STOP_T_EVAL, None)
+            .unwrap();
+        let mut fwd = solver.state_clone();
+        // at y = 0: f = 0 and r_t = -r y / 10 = 0
+        fwd.as_mut().y.fill(0.0);
+        fwd.as_mut().dy.fill(0.0);
+        let adjoint = problem
+            .bdf_solver_adjoint2::<Ls<E>, _>(path, Some(solver), Some(1))
+            .unwrap();
+        let err = super::RootEvent2::new::<Ls<E>, _>(
+            &problem,
+            &mut crate::SensEquations::new(&problem).unwrap(),
+            adjoint.adjoint2_eqn().lanes(),
+            0,
+            &fwd.as_ref(),
+            "test",
+        )
+        .err()
+        .expect("a grazing root must fail");
+        assert!(err.to_string().contains("zero"), "{err}");
     }
 
     #[test]
@@ -1812,25 +2331,6 @@ mod tests {
         assert!(err.contains("one matrix for each matrix"), "{err}");
         let err = run(true, loss.d2gdu2_eval::<LogisticEqn>(1, &ctx));
         assert!(err.contains("columns"), "{err}");
-
-        // a root with no reset: the forward solve stops at the root, so the path ends at a root
-        type LRoot = ModelEqn<LogisticRoot, M>;
-        let root_problem = model_problem::<LogisticRoot, M>(&RESET_P, 1e-8, 1e-8);
-        let mut solver = root_problem.bdf_sens::<Ls<LRoot>>().unwrap();
-        let (path, _, _, _) = solver.solve_with_sens_checkpointing(2.1, None).unwrap();
-        let dgdu = loss.dgdu_eval::<LRoot>(&[vec![0.0], vec![0.0]], &ctx);
-        let d2 = loss.d2gdu2_eval::<LRoot>(2, &ctx);
-        let adjoint = root_problem
-            .bdf_solver_adjoint2::<Ls<LRoot>, _>(path, Some(solver), Some(1))
-            .unwrap();
-        let t = adjoint.state().t;
-        assert!(t < 2.1, "the solve must stop at the root");
-        let err = adjoint
-            .solve_adjoint2_backwards_pass(&[0.5 * t, t], &[&dgdu[0]], &[&d2[0]])
-            .err()
-            .expect("a root must fail")
-            .to_string();
-        assert!(err.contains("root"), "{err}");
 
         // a replay solver that does not solve the sensitivities
         let mut solver = problem.bdf_sens::<L>().unwrap();

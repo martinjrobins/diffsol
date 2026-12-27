@@ -77,7 +77,9 @@ impl<V: Vector> Adjoint2Lanes<V> {
             (true, Some(out)) => {
                 let mut e = V::zeros(out.nout(), mu_ctx.clone());
                 for b in 0..nbatch {
-                    for (c, &(i, _)) in combos.iter().enumerate() {
+                    // a channel with no output has no integral term (see `channel_output`)
+                    let with_output = |&(_, &(i, _)): &(usize, &(usize, usize))| i < out.nout();
+                    for (c, &(i, _)) in combos.iter().enumerate().filter(with_output) {
                         e.get_batch_mut(b * combos.len() + c)
                             .fill_index(i, V::T::one());
                     }
@@ -138,6 +140,20 @@ impl<V: Vector> Adjoint2Lanes<V> {
     /// one direction per lane).
     pub(crate) fn gather_sens(&self, sens: &V, dst: &mut V) {
         dst.gather_batches(sens, &self.lanes_dir);
+    }
+
+    /// [Self::gather_lambda] into a new vector.
+    pub(crate) fn lambda_lanes(&self, lambda: &V) -> V {
+        let mut dst = self.zeros(lambda.len());
+        self.gather_lambda(lambda, &mut dst);
+        dst
+    }
+
+    /// [Self::gather_sens] into a new vector.
+    pub(crate) fn sens_lanes(&self, sens: &V) -> V {
+        let mut dst = self.zeros(sens.len());
+        self.gather_sens(sens, &mut dst);
+        dst
     }
 }
 

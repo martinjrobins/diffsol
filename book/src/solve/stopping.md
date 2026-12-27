@@ -6,7 +6,7 @@ You can stop the solver at a specific time, or when a certain event occurs (a ro
 
 The high-level `solve` and `solve_dense` methods stop the solver when either the final time `tfinal` is reached, or when one of the elements of the root function returns a value that changes sign. The internal state of the solver (`t`, `y`, `dy` etc.) is set to the time that the zero-crossing occurred.
 
-If the solve stops at a root, `solve_dense` (and `solve_dense_with_checkpointing` and `solve_dense_sensitivities`) gives the solution at the evaluation times before the root, then one more column, the stop column. The stop column is the first evaluation time at or after the root, and it holds the solution at the root time. The matrix has no columns after the stop column.
+If the solve stops at a root, `solve_dense` (and `solve_dense_with_checkpointing` and `solve_dense_sensitivities`) gives the solution at the evaluation times before the root, then one more column, the stop column. The stop column is the first evaluation time at or after the root, and it holds the solution at the root time. The matrix has no columns after the stop column. In the stop column, the first-order sensitivities (`solve_dense_sensitivities`) and the second-order sensitivities (`solve_dense_second_order_sensitivities`) include the change of the root time with the parameters.
 
 If a `reset` function is also defined, `solve` and `solve_dense` apply the reset automatically at the root time and continue integrating to the requested final time or final evaluation point. In `solve_dense`, any user-specified evaluation time that lands exactly on the event receives the pre-reset state.
 
