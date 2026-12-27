@@ -233,6 +233,28 @@
 //! problems). For adjoint problems, use [OdeBuilder::reset_adjoint_implicit] during the
 //! backwards pass to provide the corrections to the adjoint equations.
 //!
+//! ### Resets that change the equations
+//!
+//! The equations can change at a reset, for example the model index `N` of a DiffSL model
+//! ([OdeEquations::set_model_index]). Solve one segment at a time, and change the equations
+//! between the segments. With sensitivities, some terms of the jump at the reset are for the
+//! equations before the reset (the derivatives of the root function, and the time derivatives and
+//! the output before the reset), and the others are for the equations after it (the derivatives of
+//! the reset function, and the time derivatives and the output after the reset). Thus each jump
+//! has two stages, and you change the equations between them:
+//!
+//! | Jump | First stage | Second stage |
+//! |---|---|---|
+//! | Forward, first order | [StateRefMut::reset_event_sens], old equations | [StateRefMut::apply_reset_event_with_sens_mass], new equations |
+//! | Forward, second order | [StateRefMut::reset_event_sens2_mass], old equations | [StateRefMut::apply_reset_event_with_sens2_mass], new equations |
+//! | Adjoint, first order | [StateRefMut::adjoint_reset_plus], new equations | [StateRefMut::apply_adjoint_reset_mass], old equations |
+//! | Adjoint, second order | [StateRefMut::adjoint2_reset_plus], new equations | [StateRefMut::apply_adjoint2_reset], old equations |
+//!
+//! The backward pass goes from the last segment to the first, so its first stage uses the
+//! equations after the reset. For the checkpoints of the forward solve, use
+//! [OdeSolverMethod::solve_soln_with_checkpointing], or
+//! [SensitivitiesOdeSolverMethod::solve_soln_with_sens_checkpointing] for the second order.
+//!
 //! ## Nonlinear and linear solvers
 //!
 //! diffsol provides generic nonlinear and linear solvers that are used internally by the ODE
@@ -462,6 +484,8 @@ pub use ode_solver::state::{StateRef, StateRefMut};
 pub use ode_solver::{
     adjoint::AdjointOdeSolverMethod,
     adjoint2::Adjoint2OdeSolverMethod,
+    adjoint2_reset::Adjoint2ResetPlus,
+    adjoint_reset::AdjointResetPlus,
     bdf::Bdf,
     bdf_state::BdfState,
     builder::OdeBuilder,
@@ -469,6 +493,7 @@ pub use ode_solver::{
     checkpointing::CheckpointingPath,
     checkpointing::HermiteInterpolator,
     checkpointing::SegmentEnd,
+    checkpointing::SegmentStart,
     config::{
         BdfConfig, ExplicitRkConfig, OdeSolverConfig, OdeSolverConfigMut, OdeSolverConfigRef,
         SdirkConfig,
@@ -483,6 +508,7 @@ pub use ode_solver::{
     sdirk_state::RkState,
     sensitivities::SensitivitiesOdeSolverMethod,
     sensitivities2::Sensitivities2OdeSolverMethod,
+    sensitivities_reset::ResetEvent,
     solution::Solution,
     state::OdeSolverState,
     step_ad::{DenseVjpTape, StepVjp},

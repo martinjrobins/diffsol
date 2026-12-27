@@ -2,15 +2,15 @@ use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
     ode_solver::method::{
-        allocate_return, dense_allocate_return, solve, solve_dense, write_state_out,
-        CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
+        allocate_return, dense_allocate_return, solve, solve_dense, solve_soln_checkpointed,
+        write_state_out, CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
+    ode_solver::sensitivities_stop::write_stop_sens_out,
     ode_solver::solution::{Solution, SolutionMode},
-    ode_solver::state::{flow_derivative, root_flow_denominator, root_time_sens},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, CheckpointingPath, Context,
     DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
-    OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason,
-    Op, SensEquations, StateRef, Vector, VectorViewMut,
+    OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverStopReason, Op,
+    SensEquations, Vector, VectorViewMut,
 };
 
 pub trait SensitivitiesOdeSolverMethod<'a, Eqn>:
@@ -104,7 +104,7 @@ where
     ///
     /// The sensitivities are returned as a Vec of dense matrices of identical shape as the ODE solution,
     /// where the ith element of the Vec corresponds to the sensitivities with respect to the ith parameter,
-    /// or in the ith direction of [`OdeSolverProblem::sens_seed`] if the problem has a seed.
+    /// or in the ith direction of [`crate::OdeSolverProblem::sens_seed`] if the problem has a seed.
     /// `stop_reason` indicates whether the solve reached `t_eval[t_eval.len()-1]` or stopped on a root.
     ///
     /// # Post-condition
@@ -206,6 +206,35 @@ where
             }
         }
         Ok((ret, ret_sens, stop_reason))
+    }
+
+    /// As [OdeSolverMethod::solve_soln_with_checkpointing], but the checkpoints also hold the
+    /// forward sensitivities. `soln` gets only the solution (or the output), not the
+    /// sensitivities.
+    ///
+    /// This is the staged form of [Self::solve_with_sens_checkpointing]: it stops at each root
+    /// and does not apply the reset. Use it for the second-order adjoint if the equations change
+    /// at a reset: apply the reset with [crate::StateRefMut::reset_event_sens] and
+    /// [crate::StateRefMut::apply_reset_event_with_sens_mass], then continue on the same path
+    /// with a new solver.
+    fn solve_soln_with_sens_checkpointing(
+        mut self,
+        soln: &mut Solution<Eqn::V>,
+        checkpointing: &mut CheckpointingPath<Eqn, Self::State>,
+        max_steps_between_checkpoints: Option<usize>,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        solve_soln_checkpointed(
+            &mut self,
+            soln,
+            checkpointing,
+            CheckpointMode::StatesAndSens,
+            max_steps_between_checkpoints,
+        )?;
+        Ok(self)
     }
 
     /// As [OdeSolverMethod::solve_with_checkpointing], but the checkpoints also hold the forward
@@ -448,97 +477,6 @@ pub(crate) fn write_channels<V: Vector + DefaultDenseMatrix>(
         augmented_channel(src, nchannels, j, tmp);
         m.column_mut(col).copy_from(&*tmp);
     }
-}
-
-/// The values of the stop-time correction of [write_stop_sens_out].
-pub(crate) struct StopSens<V> {
-    /// `d = r_y f + r_t` of the root, one value per batch
-    pub(crate) d: V,
-    /// the derivative `τ_j` of the stop time, one value per (batch, direction)
-    pub(crate) tau: V,
-    /// the time derivative `u̇` of the output (`f` with no output function)
-    pub(crate) udot: V,
-}
-
-/// Write the sensitivities of the output into column `col` of `ret_sens`, for a solve that
-/// stopped at root `root_idx` (with no reset) at the time `τ` of `state`.
-///
-/// The stop time changes with the parameters: for each sensitivity channel `j`,
-/// `τ_j = -[r_y s_j + r_p e_j]_k / d` (see [root_time_sens]). The output at the stop then has the
-/// sensitivity `u_y s_j + u_p e_j + τ_j u̇`, with `u̇ = u_y f + u_t` (with no output function, the
-/// output is the state and the sensitivity is `s_j + τ_j f`).
-///
-/// Returns the values of the correction, for the second-order sensitivities.
-///
-/// # Errors
-/// Returns an error if the problem has no root function, if `root_idx` is out of bounds or if
-/// `d` is zero.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_stop_sens_out<Eqn>(
-    problem: &OdeSolverProblem<Eqn>,
-    state: &StateRef<'_, Eqn::V>,
-    root_idx: usize,
-    ret_sens: &mut [<Eqn::V as DefaultDenseMatrix>::M],
-    col: usize,
-    tmp_nsens_out: &mut Eqn::V,
-    tmp_out_sens: &mut ParamTerm<'_, <Eqn as Op>::M>,
-) -> Result<StopSens<Eqn::V>, DiffsolError>
-where
-    Eqn: OdeEquationsImplicitSens,
-    Eqn::V: DefaultDenseMatrix,
-{
-    let root = problem
-        .eqn
-        .root()
-        .ok_or_else(|| ode_solver_error!(Other, "No root operator configured for this problem"))?;
-    let d = root_flow_denominator(
-        &root,
-        root_idx,
-        state.t,
-        state.y,
-        state.dy,
-        "stop-time sensitivity correction",
-    )?;
-    let tau_p = root_time_sens(
-        &root,
-        root_idx,
-        state.t,
-        state.y,
-        state.s,
-        problem.sens_seed.as_ref(),
-        &d,
-    );
-
-    // the sensitivities of the output at fixed time, and the time derivative of the output
-    let mut state_sens;
-    let (sens_out, udot) = match problem.eqn.out() {
-        Some(out) => {
-            // dg/dp = g_y * S + g_p, see `dense_write_out_sensitivities`
-            out.jac_mul_inplace(state.y, state.t, state.s, tmp_nsens_out);
-            tmp_out_sens.update(&out, state.y, state.t);
-            tmp_out_sens.add_to(tmp_nsens_out);
-            let udot = flow_derivative(&out, state.t, state.y, state.dy);
-            (tmp_nsens_out, udot)
-        }
-        None => {
-            state_sens = state.s.clone();
-            (&mut state_sens, state.dy.clone())
-        }
-    };
-    // add the change of the stop time, τ_j u̇, in each channel
-    sens_out.for_each_batch([&tau_p, &udot], |sens, [tau, udot], _| {
-        for (s, u) in sens.iter_mut().zip(udot.iter()) {
-            *s += tau[0] * *u;
-        }
-    });
-
-    let mut tmp = Eqn::V::zeros(udot.len(), problem.context().clone());
-    write_channels(sens_out, col, ret_sens, &mut tmp);
-    Ok(StopSens {
-        d,
-        tau: tau_p,
-        udot,
-    })
 }
 
 #[cfg(test)]

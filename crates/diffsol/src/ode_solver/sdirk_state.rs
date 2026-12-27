@@ -45,6 +45,10 @@ where
     pub(crate) h: V::T,
     /// The last step taken to reach this state, if any.
     pub(crate) last_step: Option<RkStepRecord<V::T>>,
+    /// The error norm of the last accepted step, for the PI controller of the step size.
+    /// `None` after a change of the state or a failed attempt. It is in the state so that a solver
+    /// that starts from a checkpoint makes the same steps as the solver that made the checkpoint.
+    pub(crate) prev_error_norm: Option<V::T>,
 }
 
 impl<V, M> RkState<V, M>
@@ -71,6 +75,7 @@ where
             t: V::T::zero(),
             h: V::T::zero(),
             last_step: None,
+            prev_error_norm: None,
         }
     }
 
@@ -127,6 +132,7 @@ where
             t: state.t,
             h: state.h,
             last_step: None,
+            prev_error_norm: None,
         }
     }
 
@@ -152,6 +158,7 @@ where
     fn as_mut(&mut self) -> StateRefMut<'_, V> {
         // a modified state is no longer the end of the recorded step
         self.last_step = None;
+        self.prev_error_norm = None;
         StateRefMut {
             y: &mut self.y,
             dy: &mut self.dy,
@@ -210,6 +217,7 @@ where
             t: self.t,
             h: self.h,
             last_step: self.last_step,
+            prev_error_norm: self.prev_error_norm,
         })
     }
 }

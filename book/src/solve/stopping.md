@@ -12,7 +12,7 @@ If a `reset` function is also defined, `solve` and `solve_dense` apply the reset
 
 The public `solve_dense_sensitivities` method also applies resets automatically when the equations provide sensitivity-aware root and reset operators. The checkpointing methods used for adjoint sensitivities, `solve_with_checkpointing` and `solve_dense_with_checkpointing`, also apply the reset and continue. They split the checkpoints into segments at each reset, and the backwards adjoint solve applies the reset to the adjoint state at the boundary between segments.
 
-The lower-level `step` method and the staged solves `solve_soln`, `solve_soln_sensitivities` and `solve_soln_with_checkpointing` do not apply resets. They stop at a root and return `RootFound`, so that the caller can decide how to resume.
+The lower-level `step` method and the staged solves `solve_soln`, `solve_soln_sensitivities`, `solve_soln_with_checkpointing` and `solve_soln_with_sens_checkpointing` do not apply resets. They stop at a root and return `RootFound`, so that the caller can decide how to resume. Use them if the equations change at a reset (for example the model index `N` of a DiffSL model). With sensitivities, the jump at such a reset has two stages, one with the equations before the reset and one with the equations after it: see [`StateRefMut`](https://docs.rs/diffsol/latest/diffsol/struct.StateRefMut.html).
 
 ## Manual time-stepping
 

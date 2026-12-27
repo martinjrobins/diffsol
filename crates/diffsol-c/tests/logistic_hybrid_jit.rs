@@ -4,7 +4,7 @@ mod common;
 use common::lane_matrix;
 
 #[cfg(feature = "diffsl-llvm")]
-use common::matrix_tensor;
+use common::{all_ode_solvers, matrix_tensor};
 use common::{
     assert_close, available_jit_backends, lane_f64, logistic_state, vector_tensor, ASSERT_TOL,
     LOGISTIC_X0,
@@ -114,15 +114,21 @@ fn make_hybrid_ode(
         ScalarType::F64 => 1e-8,
         ScalarType::F32 => 1e-6,
     };
+    set_tolerances(&ode, tol, 1e-6, 1e-6);
+    ode
+}
+
+/// Set the relative and absolute tolerances of the state, of the sensitivities and the parameter
+/// gradient, and of the output.
+fn set_tolerances(ode: &OdeWrapper, tol: f64, sens_tol: f64, out_tol: f64) {
     ode.set_rtol(tol).unwrap();
     ode.set_atol(tol).unwrap();
-    ode.set_sens_rtol(Some(1e-6)).unwrap();
-    ode.set_sens_atol(Some(1e-6)).unwrap();
-    ode.set_param_rtol(Some(1e-6)).unwrap();
-    ode.set_param_atol(Some(1e-6)).unwrap();
-    ode.set_out_rtol(Some(1e-6)).unwrap();
-    ode.set_out_atol(Some(1e-6)).unwrap();
-    ode
+    ode.set_sens_rtol(Some(sens_tol)).unwrap();
+    ode.set_sens_atol(Some(sens_tol)).unwrap();
+    ode.set_param_rtol(Some(sens_tol)).unwrap();
+    ode.set_param_atol(Some(sens_tol)).unwrap();
+    ode.set_out_rtol(Some(out_tol)).unwrap();
+    ode.set_out_atol(Some(out_tol)).unwrap();
 }
 
 fn hybrid_segment(t: f64) -> (usize, f64, f64) {
@@ -476,6 +482,123 @@ fn logistic_hybrid_split_adjoint_matches_analytical_gradient() {
                 5e-4,
                 "hybrid split adjoint gradient",
             );
+        }
+    }
+}
+
+/// A hybrid model where the rhs, the stop, the reset and the output use `N`, with roots that
+/// depend on the state: root 1 is active for `N = 0`, and root 2 for `N = 1`.
+#[cfg(feature = "diffsl-llvm")]
+const MODEL_INDEX_ODE: &str = "
+    in_i { p0 = 1.0, p1 = 0.9, p2 = 0.8, q = 0.5 }
+    u_i { y = 1 }
+    F_i { in_i[N] * y * (1 - 0.05 * y) }
+    stop_i { 1, y - 2 * in_i[N], y - 3.5 * in_i[N] }
+    reset_i { y * (1 + 0.1 * in_i[N]) + 0.05 * q * t }
+    out_i { in_i[N] * y + 0.1 * q * y * y }
+";
+
+/// As [MODEL_INDEX_ODE], with a mass matrix and an algebraic state.
+#[cfg(feature = "diffsl-llvm")]
+const MODEL_INDEX_DAE: &str = "
+    in_i { p0 = 1.0, p1 = 0.9, p2 = 0.8, q = 0.5 }
+    u_i { y = 1, z = 1.05 }
+    dudt_i { dydt = 0, dzdt = 0 }
+    M_i { 2 * dydt, 0 }
+    F_i { 2 * in_i[N] * y * (1 - 0.05 * z), z - y - 0.1 * q * in_i[N] * y * y }
+    stop_i { 1, z - 2 * in_i[N], z - 3.5 * in_i[N] }
+    reset_i { y * (1 + 0.1 * in_i[N]) + 0.05 * q * t + 0.01 * z, z }
+    out_i { in_i[N] * z + 0.1 * q * y * y }
+";
+
+/// The forward sensitivities and the two adjoint gradients of a model that changes with `N` in
+/// all its functions, against central differences of the solution.
+#[cfg(feature = "diffsl-llvm")]
+#[test]
+fn model_index_sensitivities_match_finite_differences() {
+    const P: [f64; 4] = [1.0, 0.9, 0.8, 0.5];
+    const H: f64 = 1e-4;
+    let t_eval = [0.3, 0.6, 0.9, 1.1, 1.35, 1.5];
+    let final_time = 1.5;
+    let check = |actual: f64, expected: f64, label: &str| {
+        assert_close(actual, expected, 1e-3 * expected.abs().max(1.0), label);
+    };
+    for (code, has_mass) in [(MODEL_INDEX_ODE, false), (MODEL_INDEX_DAE, true)] {
+        // the explicit solver has no support for a mass matrix
+        let solvers = all_ode_solvers().into_iter();
+        for ode_solver in solvers.filter(|s| !(has_mass && matches!(s, OdeSolverType::Tsit45))) {
+            let ode = OdeWrapper::new_jit(
+                code,
+                JitBackendType::Llvm,
+                ScalarType::F64,
+                MatrixType::NalgebraDense,
+                LinearSolverType::Default,
+                ode_solver,
+            )
+            .unwrap();
+            set_tolerances(&ode, 1e-8, 1e-7, 1e-8);
+
+            let dense = |p: &[f64]| {
+                let soln = ode
+                    .solve_dense(vector_tensor(p).view(), vector_tensor(&t_eval).view())
+                    .unwrap();
+                lane_matrix(&soln.get_ys().unwrap(), 0)
+            };
+            let integral = |p: &[f64]| {
+                let (integral, _) = ode
+                    .solve_continuous_adjoint(vector_tensor(p).view(), final_time)
+                    .unwrap();
+                lane_f64(&integral, 0)[0]
+            };
+
+            let forward = ode
+                .solve_fwd_sens(
+                    vector_tensor(&P).view(),
+                    vector_tensor(&t_eval).view(),
+                    None,
+                )
+                .unwrap();
+            let sens = forward.get_sens().unwrap();
+            assert_eq!(sens.len(), P.len());
+
+            let (_, continuous) = ode
+                .solve_continuous_adjoint(vector_tensor(&P).view(), final_time)
+                .unwrap();
+            let continuous = lane_matrix(&continuous, 0);
+
+            // the loss of the split adjoint is the half sum of squares of the output
+            let (solution, checkpoint) = ode
+                .solve_adjoint_fwd(vector_tensor(&P).view(), vector_tensor(&t_eval).view())
+                .unwrap();
+            let dgdu: Vec<f64> = lane_matrix(&solution.get_ys().unwrap(), 0)
+                .iter()
+                .copied()
+                .collect();
+            let split = ode
+                .solve_adjoint_bkwd(
+                    &solution,
+                    &checkpoint,
+                    matrix_tensor(1, t_eval.len(), &dgdu).view(),
+                )
+                .unwrap();
+            let split = lane_matrix(&split, 0);
+
+            for k in 0..P.len() {
+                let (mut plus, mut minus) = (P, P);
+                plus[k] += H;
+                minus[k] -= H;
+                let label = |what: &str| format!("{ode_solver:?} {what} d{k}");
+                let dy = (dense(&plus) - dense(&minus)) / (2.0 * H);
+                let sens = lane_matrix(&sens[k], 0);
+                let mut dloss = 0.0;
+                for col in 0..t_eval.len() {
+                    check(sens[(0, col)], dy[(0, col)], &label("forward"));
+                    dloss += dgdu[col] * dy[(0, col)];
+                }
+                check(split[(k, 0)], dloss, &label("split adjoint"));
+                let dintegral = (integral(&plus) - integral(&minus)) / (2.0 * H);
+                check(continuous[(k, 0)], dintegral, &label("continuous adjoint"));
+            }
         }
     }
 }

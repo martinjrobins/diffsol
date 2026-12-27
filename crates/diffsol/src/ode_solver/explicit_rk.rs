@@ -256,7 +256,7 @@ where
         if self.aug2.is_some() {
             return Err(ode_solver_error!(
                 Other,
-                crate::ode_solver::state::RESET_NEEDS_SENS2
+                crate::ode_solver::sensitivities_reset::RESET_NEEDS_SENS2
             ));
         }
         let problem = self.problem();

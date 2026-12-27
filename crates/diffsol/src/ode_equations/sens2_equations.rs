@@ -253,21 +253,23 @@ pub(crate) fn hess_with_time_mul<O>(
 ///
 /// `lambda`, `u`, `v` and `y` have the lanes of the directions, `x` has the lanes of the state
 /// (see the [lane rule for directions](crate#lanes-of-directions)). `a` has one value (length 1)
-/// for each lane of the directions.
+/// for each lane of the directions, or is `None` for a direction with no time part.
 pub(crate) fn hess_with_time_transpose_mul<O>(
     op: &O,
     x: &O::V,
     t: O::T,
     lambda: &O::V,
-    (u, v, a): (&O::V, &O::V, &O::V),
+    (u, v, a): (&O::V, &O::V, Option<&O::V>),
     y: &mut O::V,
 ) where
     O: NonLinearOpHessianAdjoint,
 {
-    let mut time = O::V::zeros(y.len(), y.context().clone());
     op.hess_transpose_mul_inplace(x, t, lambda, u, v, y);
-    op.hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
-    y.batched_axpy(a, &time, O::T::one());
+    if let Some(a) = a {
+        let mut time = O::V::zeros(y.len(), y.context().clone());
+        op.hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
+        y.batched_axpy(a, &time, O::T::one());
+    }
 }
 
 /// The parameter part of [hess_with_time_transpose_mul]:
@@ -280,15 +282,17 @@ pub(crate) fn sens_hess_with_time_transpose_mul<O>(
     x: &O::V,
     t: O::T,
     lambda: &O::V,
-    (u, v, a): (&O::V, &O::V, &O::V),
+    (u, v, a): (&O::V, &O::V, Option<&O::V>),
     y: &mut O::V,
 ) where
     O: NonLinearOpSensHessianAdjoint,
 {
-    let mut time = O::V::zeros(y.len(), y.context().clone());
     op.sens_hess_transpose_mul_inplace(x, t, lambda, u, v, y);
-    op.sens_hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
-    y.batched_axpy(a, &time, O::T::one());
+    if let Some(a) = a {
+        let mut time = O::V::zeros(y.len(), y.context().clone());
+        op.sens_hess_time_transpose_mul_inplace(x, t, lambda, &mut time);
+        y.batched_axpy(a, &time, O::T::one());
+    }
 }
 
 /// Initial condition of the second-order sensitivity equations, `w_kl(0) = y0_pp[v_k, v_l]`.
@@ -923,7 +927,7 @@ mod tests {
             fdx *= crate::scale(0.5 / h);
             fdp *= crate::scale(0.5 / h);
 
-            let dir = (&v(&u), &v(&dp), &v(&a));
+            let dir = (&v(&u), &v(&dp), Some(&v(&a)));
             let mut yx = V::zeros(op.nstates(), ctx);
             let mut yp = V::zeros(op.nparams(), ctx);
             hess_with_time_transpose_mul(&op, &v(&x), t, &v(&lambda), dir, &mut yx);

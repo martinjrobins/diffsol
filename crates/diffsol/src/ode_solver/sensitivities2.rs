@@ -1,22 +1,18 @@
 //! Dense output of the second-order forward sensitivities. See
 //! [`Sensitivities2OdeSolverMethod`].
 
-use num_traits::One;
-
 use crate::{
     error::DiffsolError,
     matrix::MatrixRef,
     ode_equations::{
-        sens2_equations::{add_pair_hessian, hess_with_time_mul, PairTemps, Sens2Lanes},
+        sens2_equations::{add_pair_hessian, PairTemps, Sens2Lanes},
         sens_equations::ParamTerm,
     },
-    ode_solver::method::write_state_out,
-    ode_solver::sensitivities::{dense_loop, write_channels, write_stop_sens_out, StopSens},
-    ode_solver::state::{consistent_sens_rates, Sens2Event},
+    ode_solver::sensitivities::{dense_loop, write_channels},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Bdf, Context,
     DefaultDenseMatrix, DefaultSolver, DenseMatrix, ExplicitRk, LinearSolver, MatrixCommon,
     NonLinearOp, NonLinearOpJacobian, OdeEquationsImplicitHessian, OdeSolverProblem,
-    OdeSolverStopReason, Op, Sdirk, Sens2Equations, SensEquations, StateRef, Vector, VectorRef,
+    OdeSolverStopReason, Op, Sdirk, Sens2Equations, SensEquations, Vector, VectorRef,
     VectorViewMut,
 };
 
@@ -141,21 +137,21 @@ where
 
 /// Writes the solution and its first- and second-order sensitivities, or those of the output
 /// function, into the columns of dense matrices.
-struct Sens2Writer<'p, Eqn>
+pub(crate) struct Sens2Writer<'p, Eqn>
 where
     Eqn: OdeEquationsImplicitHessian,
 {
-    problem: &'p OdeSolverProblem<Eqn>,
+    pub(crate) problem: &'p OdeSolverProblem<Eqn>,
     /// the parameter term `g_p v_k` of the output function
-    out_sens: ParamTerm<'p, Eqn::M>,
+    pub(crate) out_sens: ParamTerm<'p, Eqn::M>,
     /// one output, at the problem's batch count
-    tmp_nout: Eqn::V,
+    pub(crate) tmp_nout: Eqn::V,
     /// one state, at the problem's batch count
     tmp_nstates: Eqn::V,
     /// one output per (batch, first-order direction)
-    tmp_sens_out: Eqn::V,
+    pub(crate) tmp_sens_out: Eqn::V,
     /// one output per (batch, pair)
-    tmp_pair_out: Eqn::V,
+    pub(crate) tmp_pair_out: Eqn::V,
     tmp_pairs: PairTemps<Eqn::V>,
 }
 
@@ -226,88 +222,6 @@ where
         for (src, ret) in [(s, ret_sens), (w, ret_sens2)] {
             write_channels(src, col, ret, tmp);
         }
-    }
-
-    /// Write column `col` for a solve that stopped at root `root_idx` (with no reset) at the time
-    /// `τ` of `state`. The stop time changes with the parameters.
-    ///
-    /// The first-order sensitivities are from [write_stop_sens_out]. For each pair `(k, l)`, with
-    /// `X_kl` and `τ_kl` of [Sens2Event], the directions with time `ξ_k = (s_k + f τ_k, v_k, τ_k)`
-    /// and the second derivative with time `D̃²`, the second-order sensitivity of the output is:
-    ///
-    /// ```text
-    /// u_y X_kl + D̃²u[ξ_k, ξ_l] + (u_y f + u_t) τ_kl
-    /// ```
-    ///
-    /// or `X_kl + f τ_kl` with no output function.
-    ///
-    /// # Errors
-    /// Returns an error if the derivative of the root along the flow is zero, or if a linear solve
-    /// of the consistent derivatives fails.
-    #[allow(clippy::too_many_arguments)]
-    fn write_stop<LS: LinearSolver<Eqn::M>>(
-        &mut self,
-        lanes: &Sens2Lanes<Eqn::V>,
-        state: &StateRef<'_, Eqn::V>,
-        root_idx: usize,
-        col: usize,
-        ret: &mut <Eqn::V as DefaultDenseMatrix>::M,
-        ret_sens: &mut [<Eqn::V as DefaultDenseMatrix>::M],
-        ret_sens2: &mut [<Eqn::V as DefaultDenseMatrix>::M],
-    ) -> Result<(), DiffsolError>
-    where
-        Eqn::V: DefaultDenseMatrix,
-    {
-        let problem = self.problem;
-        write_state_out(problem, state, ret, col, &mut self.tmp_nout);
-        let StopSens { d, tau, udot } = write_stop_sens_out(
-            problem,
-            state,
-            root_idx,
-            ret_sens,
-            col,
-            &mut self.tmp_sens_out,
-            &mut self.out_sens,
-        )?;
-
-        let (t, y) = (state.t, state.y);
-        // write_stop_sens_out has checked that there is a root function
-        let root = problem.eqn.root().expect("a root operator");
-        let mut sens_eqn = SensEquations::new(problem)?;
-        let (sdot, ydd) = consistent_sens_rates::<LS, _>(problem, &mut sens_eqn, state)?;
-        let event = Sens2Event::new(
-            &root,
-            lanes,
-            root_idx,
-            t,
-            (y, state.dy, &ydd),
-            (state.s, &sdot, state.s2),
-            (&tau, &d),
-        );
-
-        // the terms with no τ_kl
-        let mut pair_out = match problem.eqn.out() {
-            Some(out) => {
-                let (v1, v2) = lanes.directions();
-                let mut pair_out = lanes.zeros(out.nout());
-                hess_with_time_mul(
-                    &out,
-                    y,
-                    t,
-                    (&event.y1, v1, &event.tau1),
-                    (&event.y2, v2, &event.tau2),
-                    &mut pair_out,
-                );
-                out.jac_mul_inplace(y, t, &event.x, &mut self.tmp_pair_out);
-                pair_out += &self.tmp_pair_out;
-                pair_out
-            }
-            None => event.x,
-        };
-        pair_out.batched_axpy(&event.tau_kl, &udot, Eqn::T::one());
-        let mut tmp = Eqn::V::zeros(udot.len(), problem.context().clone());
-        write_channels(&pair_out, col, ret_sens2, &mut tmp);
-        Ok(())
     }
 }
 
@@ -592,46 +506,40 @@ mod tests {
         }
         let pairs = problem.sens2_pairs();
         assert_eq!(pairs.len(), s.sens2.len());
-        let fd = fd_sens2(&make, p, directions, t_eval, steps, &pairs);
+        let fd = fd_sens2(|q| bdf_sens(&make(q), t_eval), p, directions, steps, &pairs);
         for ((pair, w), fd) in pairs.iter().zip(&s.sens2).zip(&fd) {
             assert_close(&format!("{name}: pair {pair:?}"), w, fd, rtol);
         }
     }
 
     /// The second-order sensitivities of `pairs` from central differences of the first-order
-    /// sensitivities from BDF: `w_kl = (s_k(p + h dp_l) - s_k(p - h dp_l)) / 2h`, with the step
-    /// `h = steps[l]` along the direction `dp_l = directions[l]`.
-    fn fd_sens2<Eqn>(
-        make: &impl Fn(&[f64]) -> OdeSolverProblem<Eqn>,
+    /// sensitivities `first_order(p)`: `w_kl = (s_k(p + h dp_l) - s_k(p - h dp_l)) / 2h`, with the
+    /// step `h = steps[l]` along the direction `dp_l = directions[l]`.
+    fn fd_sens2(
+        first_order: impl Fn(&[f64]) -> Vec<Cols>,
         p: &[f64],
         directions: &[Vec<f64>],
-        t_eval: &[f64],
         steps: &[f64],
         pairs: &[(usize, usize)],
-    ) -> Vec<Cols>
-    where
-        Eqn: OdeEquationsImplicitHessian<
-            T = f64,
-            M = M,
-            V = <M as crate::MatrixCommon>::V,
-            C = <M as crate::MatrixCommon>::C,
-        >,
-    {
+    ) -> Vec<Cols> {
+        let shifted: Vec<_> = directions
+            .iter()
+            .zip(steps)
+            .map(|(dir, &h)| {
+                let at = |e: f64| {
+                    let p: Vec<f64> = p.iter().zip(dir).map(|(p, d)| p + e * d).collect();
+                    first_order(&p)
+                };
+                (at(h), at(-h))
+            })
+            .collect();
         pairs
             .iter()
             .map(|&(k, l)| {
-                let h = steps[l];
-                let shifted = |e: f64| {
-                    let p: Vec<f64> = p
-                        .iter()
-                        .zip(&directions[l])
-                        .map(|(p, d)| p + e * d)
-                        .collect();
-                    bdf_sens(&make(&p), t_eval).swap_remove(k)
-                };
-                let (sp, sm) = (shifted(h), shifted(-h));
-                sp.iter()
-                    .zip(&sm)
+                let ((sp, sm), h) = (&shifted[l], steps[l]);
+                sp[k]
+                    .iter()
+                    .zip(&sm[k])
                     .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b) / (2.0 * h)).collect())
                     .collect()
             })
@@ -666,10 +574,9 @@ mod tests {
         let pairs = problem.sens2_pairs();
         // the central differences through the resets need tighter tolerances
         let fd = fd_sens2(
-            &|q: &[f64]| make_tol(q, 1e-12),
+            |q| bdf_sens(&make_tol(q, 1e-12), &RESET_T_EVAL),
             &p,
             &relative_directions(&p),
-            &RESET_T_EVAL,
             &[1e-5; 3],
             &pairs,
         );
@@ -831,17 +738,14 @@ mod tests {
         let mut problem = model_problem::<NoReset<D>, M>(&p, 1e-10, 1e-10);
         set_relative_seed(&mut problem, &p);
         let base = first_order(&p);
-        let h = 1e-4;
-        let shifted: Vec<_> = relative_directions(&p)
-            .iter()
-            .map(|dir| {
-                let at = |e: f64| {
-                    let q: Vec<f64> = p.iter().zip(dir).map(|(p, d)| p + e * d).collect();
-                    first_order(&q)
-                };
-                (at(h), at(-h))
-            })
-            .collect();
+        let pairs = problem.sens2_pairs();
+        let fd = fd_sens2(
+            first_order,
+            &p,
+            &relative_directions(&p),
+            &[1e-4; 3],
+            &pairs,
+        );
         for (solver, s) in solve_all(&problem, &STOP_T_EVAL) {
             assert_eq!(s.ys.len(), STOP_T_EVAL.len());
             for (j, sens) in s.sens.iter().enumerate() {
@@ -849,17 +753,9 @@ mod tests {
             }
             // compare each time on its own, with the values of all the pairs: some of them are 0
             // at the stop
-            let pairs = problem.sens2_pairs();
             for i in 0..STOP_T_EVAL.len() {
                 let w: Cols = s.sens2.iter().map(|w| w[i].clone()).collect();
-                let fd: Cols = pairs
-                    .iter()
-                    .map(|&(k, l)| {
-                        let (sp, sm) = &shifted[l];
-                        let diff = |(a, b): (&f64, &f64)| (a - b) / (2.0 * h);
-                        sp[k][i].iter().zip(&sm[k][i]).map(diff).collect()
-                    })
-                    .collect();
+                let fd: Cols = fd.iter().map(|w| w[i].clone()).collect();
                 assert_close(&format!("{name} {solver}: column {i}, pair"), &w, &fd, rtol);
             }
         }

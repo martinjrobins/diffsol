@@ -51,7 +51,8 @@ pub(crate) struct Adjoint2Lanes<V: Vector> {
 
 impl<V: Vector> Adjoint2Lanes<V> {
     /// The lanes for `nchannels` adjoint channels and the sensitivity directions of `problem`.
-    fn new<Eqn>(
+    /// The unit vectors `e` are only there if `with_out`.
+    pub(crate) fn new<Eqn>(
         problem: &OdeSolverProblem<Eqn>,
         nchannels: usize,
         with_out: bool,

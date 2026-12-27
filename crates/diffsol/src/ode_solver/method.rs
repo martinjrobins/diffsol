@@ -10,8 +10,8 @@ use crate::{
     scalar::Scalar,
     AugmentedOdeEquations, Checkpointing, CheckpointingPath, Context, DefaultDenseMatrix,
     DenseMatrix, HermiteInterpolator, MatrixCommon, NonLinearOp, OdeEquations, OdeSolverConfig,
-    OdeSolverProblem, OdeSolverState, Op, SegmentEnd, Solution, StateRef, StateRefMut, Vector,
-    VectorViewMut,
+    OdeSolverProblem, OdeSolverState, Op, SegmentEnd, SegmentStart, Solution, StateRef,
+    StateRefMut, Vector, VectorViewMut,
 };
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum OdeSolverStopReason<T: Scalar> {
@@ -525,61 +525,13 @@ where
         Eqn::V: DefaultDenseMatrix,
         Self: Sized,
     {
-        let nrows = if let Some(out) = self.problem().eqn.out() {
-            out.nout()
-        } else {
-            self.problem().eqn.rhs().nstates()
-        };
-        // the integrated output is the state when there is no output function
-        let nout = self.problem().eqn.nout();
-        let nstates = self.problem().eqn.rhs().nstates();
-        soln.ensure_ode_allocation(self.problem().context(), nrows, nout, nstates)?;
-        let max_steps_between_checkpoints =
-            max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS);
-
-        let mut new_checkpointing = match soln.mode {
-            SolutionMode::Tfinal(t_final) => {
-                let (stop_reason, checkpointers) = solve(
-                    &mut soln.ys,
-                    &mut soln.ts,
-                    &mut soln.tmp_nout,
-                    &mut self,
-                    t_final,
-                    false,
-                    reset_state,
-                    CheckpointMode::States,
-                    max_steps_between_checkpoints,
-                )?;
-                // if we've finished then need to set ys to the right length
-                if let OdeSolverStopReason::TstopReached = stop_reason {
-                    soln.ys.resize_cols(soln.ts.len());
-                }
-                soln.stop_reason = Some(stop_reason);
-                checkpointers.unwrap()
-            }
-            SolutionMode::Tevals(start_col) => {
-                let (stop_reason, col, checkpointers) = solve_dense(
-                    &mut soln.ys,
-                    &soln.ts,
-                    &mut soln.tmp_nout,
-                    &mut soln.tmp_nstates,
-                    &mut self,
-                    start_col,
-                    false,
-                    reset_state,
-                    CheckpointMode::States,
-                    max_steps_between_checkpoints,
-                )?;
-                soln.stop_reason = Some(stop_reason);
-                soln.mode = SolutionMode::Tevals(col);
-                checkpointers.unwrap()
-            }
-        };
-        // the solve continues after the end of the previous segment
-        if let Some(last) = checkpointing.last_mut() {
-            last.continue_after_end();
-        }
-        checkpointing.append(&mut new_checkpointing);
+        solve_soln_checkpointed(
+            &mut self,
+            soln,
+            checkpointing,
+            CheckpointMode::States,
+            max_steps_between_checkpoints,
+        )?;
         Ok(self)
     }
 
@@ -797,6 +749,8 @@ where
     checkpoints: Vec<State>,
     /// the samples of the current segment
     samples: HermiteInterpolator<Eqn::V>,
+    /// how the current segment starts
+    start: SegmentStart,
     phantom: PhantomData<Method>,
 }
 
@@ -817,6 +771,7 @@ where
             checkpointers: Vec::new(),
             checkpoints: vec![solver.state_clone()],
             samples,
+            start: SegmentStart::Initial,
             phantom: PhantomData,
         })
     }
@@ -834,7 +789,9 @@ where
         self.record_sample(solver);
     }
 
-    fn start_segment_from_current(&mut self, solver: &mut Method) {
+    /// Start the segment after a reset, from the current state.
+    fn start_segment_after_reset(&mut self, solver: &mut Method) {
+        self.start = SegmentStart::Reset;
         self.checkpoints.clear();
         // (not `state_clone`: as for the other checkpoints, the replay from a checkpoint starts
         // with a new Jacobian, see [OdeSolverMethod::checkpoint])
@@ -852,7 +809,7 @@ where
         self.checkpoints.push(solver.state_clone());
     }
 
-    fn finish_segment(&mut self, end: SegmentEnd) {
+    fn finish_segment(&mut self, end: SegmentEnd<Eqn::T>) {
         let last_segment = self.samples.take();
         let mut checkpointer = Checkpointing::new::<Method>(
             None,
@@ -861,6 +818,7 @@ where
             Some(last_segment),
         );
         checkpointer.set_end(end);
+        checkpointer.set_start(self.start);
         self.checkpointers.push(checkpointer);
     }
 
@@ -881,6 +839,81 @@ where
     fn state_and_augmented_eqn_mut(
         &mut self,
     ) -> Option<(StateRefMut<'_, Eqn::V>, &mut AugmentedEqn)>;
+}
+
+/// The staged solve of [OdeSolverMethod::solve_soln_with_checkpointing], with the checkpoints of
+/// `mode`.
+pub(crate) fn solve_soln_checkpointed<'a, Eqn, S>(
+    s: &mut S,
+    soln: &mut Solution<Eqn::V>,
+    checkpointing: &mut CheckpointingPath<Eqn, S::State>,
+    mode: CheckpointMode,
+    max_steps_between_checkpoints: Option<usize>,
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquations + 'a,
+    Eqn::V: DefaultDenseMatrix,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    let nrows = if let Some(out) = s.problem().eqn.out() {
+        out.nout()
+    } else {
+        s.problem().eqn.rhs().nstates()
+    };
+    // the integrated output is the state when there is no output function
+    let nout = s.problem().eqn.nout();
+    let nstates = s.problem().eqn.rhs().nstates();
+    soln.ensure_ode_allocation(s.problem().context(), nrows, nout, nstates)?;
+    let max_steps_between_checkpoints =
+        max_steps_between_checkpoints.unwrap_or(DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS);
+
+    let mut new_checkpointing = match soln.mode {
+        SolutionMode::Tfinal(t_final) => {
+            let (stop_reason, checkpointers) = solve(
+                &mut soln.ys,
+                &mut soln.ts,
+                &mut soln.tmp_nout,
+                s,
+                t_final,
+                false,
+                reset_state,
+                mode,
+                max_steps_between_checkpoints,
+            )?;
+            // if we've finished then need to set ys to the right length
+            if let OdeSolverStopReason::TstopReached = stop_reason {
+                soln.ys.resize_cols(soln.ts.len());
+            }
+            soln.stop_reason = Some(stop_reason);
+            checkpointers.unwrap()
+        }
+        SolutionMode::Tevals(start_col) => {
+            let (stop_reason, col, checkpointers) = solve_dense(
+                &mut soln.ys,
+                &soln.ts,
+                &mut soln.tmp_nout,
+                &mut soln.tmp_nstates,
+                s,
+                start_col,
+                false,
+                reset_state,
+                mode,
+                max_steps_between_checkpoints,
+            )?;
+            soln.stop_reason = Some(stop_reason);
+            soln.mode = SolutionMode::Tevals(col);
+            checkpointers.unwrap()
+        }
+    };
+    // the solve continues after the end of the previous segment
+    if let Some(last) = checkpointing.last_mut() {
+        last.continue_after_end();
+        if last.terminal_reset_root_idx().is_some() {
+            new_checkpointing[0].set_start(SegmentStart::Reset);
+        }
+    }
+    checkpointing.append(&mut new_checkpointing);
+    Ok(())
 }
 
 /// The step loop of the dense solves: write the solution at the times `t_eval` into the columns of
@@ -962,11 +995,14 @@ where
                 }
                 if has_reset {
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(SegmentEnd::Reset(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Reset {
+                            root_idx,
+                            tstop: final_time,
+                        });
                     }
                     reset(s, root_idx)?;
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.start_segment_from_current(s);
+                        checkpointing.start_segment_after_reset(s);
                         nsteps = 0;
                     }
                     if s.state().t < final_time {
@@ -977,7 +1013,10 @@ where
                     }
                 } else {
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(SegmentEnd::Stop(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Stop {
+                            root_idx,
+                            tstop: final_time,
+                        });
                     }
                     stop_reason = OdeSolverStopReason::RootFound(t_root, root_idx);
                     break;
@@ -1112,12 +1151,15 @@ where
                 }
                 if has_reset {
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(SegmentEnd::Reset(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Reset {
+                            root_idx,
+                            tstop: final_time,
+                        });
                     }
                     reset(s, root_idx)?;
                     write_out(s, ret_y, ret_t, tmp_nout);
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.start_segment_from_current(s);
+                        checkpointing.start_segment_after_reset(s);
                         nsteps = 0;
                     }
                     if s.state().t < final_time {
@@ -1128,7 +1170,10 @@ where
                 } else {
                     write_out(s, ret_y, ret_t, tmp_nout);
                     if let Some(checkpointing) = checkpointing.as_mut() {
-                        checkpointing.finish_segment(SegmentEnd::Stop(root_idx));
+                        checkpointing.finish_segment(SegmentEnd::Stop {
+                            root_idx,
+                            tstop: final_time,
+                        });
                     }
                     break OdeSolverStopReason::RootFound(t_root, root_idx);
                 }

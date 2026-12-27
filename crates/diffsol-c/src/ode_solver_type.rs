@@ -10,8 +10,8 @@ use diffsol::{
     OdeSolverState, VectorRef, VectorView,
 };
 use diffsol::{
-    ode_solver_error, AdjointOdeSolverMethod, CheckpointingPath, DefaultSolver, OdeSolverMethod,
-    OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StepVjp,
+    ode_solver_error, AdjointOdeSolverMethod, Checkpointing, CheckpointingPath, DefaultSolver,
+    OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StepVjp,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -99,10 +99,12 @@ where
             return Ok(soln);
         }
         let mut state = solver.into_state();
+        // the root and f⁻ are for the model before the reset, and the reset is for the new model
+        let event = state.as_mut().reset_event_sens(problem, root_idx)?;
         problem.eqn.set_model_index(root_idx);
         state
             .as_mut()
-            .apply_reset_with_sens_mass::<M::LS, _>(problem, root_idx)?;
+            .apply_reset_event_with_sens_mass::<M::LS, _>(problem, event)?;
         solver = Tag::solver_sens_with_state::<LS>(problem, state)?;
     }
     Ok(soln)
@@ -308,6 +310,20 @@ where
     }
 }
 
+/// The model index of the segment that comes after the segments `earlier`: the root index of the
+/// reset at the end of the last one, or 0 for the first segment.
+fn next_model_index<Eqn, State>(earlier: &[Checkpointing<Eqn, State>]) -> usize
+where
+    Eqn: diffsol::OdeEquations,
+    State: OdeSolverState<Eqn::V>,
+{
+    earlier.last().map_or(0, |segment| {
+        segment
+            .terminal_reset_root_idx()
+            .expect("Missing reset root index")
+    })
+}
+
 fn solve_adjoint_bkwds_with_fwd_bkwd_tag<'solver, M, Eqn, FwdLS, BwdLS, FwdTag, BwdTag>(
     problem: &'solver mut OdeSolverProblem<Eqn>,
     soln: &Solution<M::V>,
@@ -345,15 +361,9 @@ where
     let current_checkpointing = checkpointing
         .pop()
         .ok_or_else(|| ode_solver_error!(Other, "Adjoint backward pass returned no state"))?;
-    let model_index = checkpointing
-        .last()
-        .map(|segment| {
-            segment
-                .terminal_reset_root_idx()
-                .expect("Missing reset root index")
-        })
-        .unwrap_or(0);
-    problem.eqn_mut().set_model_index(model_index);
+    problem
+        .eqn_mut()
+        .set_model_index(next_model_index(&checkpointing));
     let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
     let mut adjoint = BwdTag::solver_adjoint::<BwdLS, _>(
         &*problem,
@@ -368,14 +378,7 @@ where
             // the gradient has one lane for each (batch lane, output channel) pair
             return Ok(state.into_common().sg);
         };
-        let model_index = checkpointing
-            .last()
-            .map(|segment| {
-                segment
-                    .terminal_reset_root_idx()
-                    .expect("Missing reset root index")
-            })
-            .unwrap_or(0);
+        let model_index = next_model_index(&checkpointing);
         let fwd_state_minus = previous_checkpointing.last_checkpoint();
         let fwd_state_plus = adjoint_checkpointing
             .first()
@@ -383,13 +386,14 @@ where
                 ode_solver_error!(Other, "Adjoint backward pass returned no checkpointing")
             })?
             .first_checkpoint();
-        state.as_mut().apply_reset_with_adjoint(
-            problem.eqn(),
-            previous_checkpointing.terminal_reset_root_idx().unwrap(),
-            fwd_state_minus.as_ref(),
-            fwd_state_plus.as_ref(),
-            problem.integrate_out,
+        let root_idx = previous_checkpointing.terminal_reset_root_idx().unwrap();
+        // the values after the reset, with the model of the later segment
+        let plus = state.as_mut().adjoint_reset_plus(
+            &*problem,
+            &fwd_state_minus.as_ref(),
+            &fwd_state_plus.as_ref(),
         )?;
+        let fwd_state_minus = fwd_state_minus.clone();
         problem.eqn_mut().set_model_index(model_index);
         let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
         // TODO: remove clone here
@@ -398,12 +402,16 @@ where
             Some(fwd_solver),
             nout_override,
         )?;
-        // the reset changes the adjoint state, and the equations of the previous segment can be
-        // different, so make the state consistent with the new adjoint equations
+        // the rest of the jump, with the model of the previous segment. This also makes the adjoint
+        // state consistent with the new adjoint equations
         state.as_mut().set_consistent::<BwdLS, _>(&*problem)?;
-        state
-            .as_mut()
-            .set_consistent_augmented::<BwdLS, _, _>(&*problem, &mut adjoint_eqn)?;
+        state.as_mut().apply_adjoint_reset_mass::<BwdLS, _, _>(
+            &*problem,
+            &mut adjoint_eqn,
+            root_idx,
+            fwd_state_minus.as_ref(),
+            plus,
+        )?;
 
         adjoint = BwdTag::solver_adjoint_from_state::<BwdLS, _>(&*problem, state, adjoint_eqn)?;
     }
