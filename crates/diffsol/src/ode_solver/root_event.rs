@@ -9,12 +9,11 @@ use crate::{
         Sens2Lanes,
     },
     ode_equations::sens_equations::ParamTerm,
-    ode_solver::adjoint::AdjointMassProjection,
-    ode_solver_error, scale, AugmentedOdeEquationsImplicit, Context, LinearSolver, Matrix,
-    NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-    NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicit, OdeEquationsImplicitHessian,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverProblem, Op, Scalar, SensEquations, StateRef,
-    StateRefMut, Vector, VectorView,
+    ode_solver_error, scale, Context, LinearSolver, Matrix, NonLinearOp, NonLinearOpHessian,
+    NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensHessianAdjoint,
+    OdeEquations, OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint,
+    OdeEquationsImplicitSens, OdeSolverProblem, Op, Scalar, SensEquations, StateRef, StateRefMut,
+    Vector, VectorView,
 };
 use num_traits::{FromPrimitive, One, Signed};
 
@@ -76,7 +75,7 @@ where
 /// sensitivity lane: `τ_p = -[r_y s + r_p e]_k / d`, with `s` the sensitivities (one lane per
 /// batch and direction), `e` the directions (`seed`, or the unit vectors if there is no seed) and
 /// `d` from [root_flow_denominator].
-pub(crate) fn root_time_sens<M, R>(
+fn root_time_sens<M, R>(
     root_op: &R,
     root_idx: usize,
     t: M::T,
@@ -103,6 +102,59 @@ where
     tau_p
 }
 
+/// `d` from [root_flow_denominator] and `τ_k` from [root_time_sens] for root `root_idx` of
+/// `problem`, at the state `y` with time derivative `f` and sensitivities `s` in the directions of
+/// `problem`.
+///
+/// # Errors
+/// Returns an error if the problem has no root function, or as [root_flow_denominator].
+pub(crate) fn root_time_shift<Eqn>(
+    problem: &OdeSolverProblem<Eqn>,
+    root_idx: usize,
+    t: Eqn::T,
+    (y, f, s): (&Eqn::V, &Eqn::V, &Eqn::V),
+    what: &str,
+) -> Result<(Eqn::V, Eqn::V), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSens,
+{
+    let root = problem
+        .eqn
+        .root()
+        .ok_or_else(|| ode_solver_error!(Other, "No root operator configured for this problem"))?;
+    let d = root_flow_denominator(&root, root_idx, t, y, f, what)?;
+    let seed = problem.sens_seed.as_ref();
+    let tau = root_time_sens::<Eqn::M, _>(&root, root_idx, t, y, s, seed, &d);
+    Ok((d, tau))
+}
+
+/// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
+/// `f⁺` the time derivatives of the state before and after the reset. The forward and the
+/// adjoint corrections at a reset both use it.
+pub(crate) fn reset_correction<V, G>(
+    reset_op: &G,
+    t: V::T,
+    y_minus: &V,
+    f_minus: &V,
+    f_plus: &V,
+) -> V
+where
+    V: Vector,
+    G: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
+{
+    let mut c = flow_derivative(reset_op, t, y_minus, f_minus);
+    c -= f_plus;
+    c
+}
+
+/// The output `l` of `eqn` that the problem integrates (with no output function, the state).
+pub(crate) fn running_cost<Eqn: OdeEquations>(eqn: &Eqn, t: Eqn::T, y: &Eqn::V) -> Eqn::V {
+    match eqn.out() {
+        Some(out) => out.call(y, t),
+        None => y.clone(),
+    }
+}
+
 /// The value of the integrated output for adjoint channel `i`: entry `i` of the output `u`, or 0
 /// if the output has no entry `i`. There can be more channels than outputs (the losses of the
 /// data), and the adjoint equations then have no integral term for the other channels.
@@ -115,39 +167,20 @@ pub(crate) fn dot<T: Scalar>(a: &[T], b: &[T]) -> T {
     a.iter().zip(b).fold(T::zero(), |acc, (a, b)| acc + *a * *b)
 }
 
-/// The [AdjointMassProjection] at the adjoint state `s` and time `t`, factorised with the
-/// adjoint mass matrix `mass` (from `adjoint_eqn`) and the Jacobian of the adjoint rhs.
-/// `nparams` is the number of parameters of the forward equations.
-pub(crate) fn adjoint_projection<LS, Eqn, AugEqn>(
-    mass: Option<&Eqn::M>,
-    adjoint_eqn: &AugEqn,
-    s: &Eqn::V,
-    t: Eqn::T,
-    nparams: usize,
-) -> Result<AdjointMassProjection<Eqn::M, LS>, DiffsolError>
-where
-    Eqn: OdeEquationsImplicit,
-    AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
-    LS: LinearSolver<Eqn::M>,
-{
-    AdjointMassProjection::new_updated(mass, || Ok(adjoint_eqn.rhs().jacobian(s, t)), nparams)
-}
-
 /// The consistent time derivatives at the forward state `fwd` (with its sensitivities `s`):
 /// `(ṡ, ÿ)`, where `ṡ` is the rhs of the sensitivity equations (with the mass solve, and the
 /// consistent algebraic part for a DAE, see [StateRefMut::set_consistent_augmented]) and `ÿ`
 /// is the second time derivative of the state (see [StateRefMut::second_time_derivative]).
-/// `sens_eqn` are the sensitivity equations of `problem`. `y`, `dy` and `s` of `fwd` must be
-/// consistent; they do not change.
+/// `y`, `dy` and `s` of `fwd` must be consistent; they do not change.
 pub(crate) fn consistent_sens_rates<LS, Eqn>(
     problem: &OdeSolverProblem<Eqn>,
-    sens_eqn: &mut SensEquations<'_, Eqn>,
     fwd: &StateRef<'_, Eqn::V>,
 ) -> Result<(Eqn::V, Eqn::V), DiffsolError>
 where
     Eqn: OdeEquationsImplicitHessian,
     LS: LinearSolver<Eqn::M>,
 {
+    let mut sens_eqn = SensEquations::new(problem)?;
     let s_ctx = fwd.s.context().clone();
     let empty = || Eqn::V::zeros(0, s_ctx.clone());
     let nsg = sens_eqn.out().map(|o| o.nout()).unwrap_or(0);
@@ -174,7 +207,7 @@ where
         t: &mut t,
         h: &mut h,
     };
-    state.set_consistent_augmented::<LS, _, _>(problem, sens_eqn)?;
+    state.set_consistent_augmented::<LS, _, _>(problem, &mut sens_eqn)?;
     let mut ydd = Eqn::V::zeros(fwd.y.len(), fwd.y.context().clone());
     state.second_time_derivative::<LS, _>(problem, &mut ydd)?;
     Ok((ds, ydd))
@@ -257,12 +290,13 @@ impl<V: Vector> Sens2Event<V> {
 
 /// The derivative along the direction with time `dir = (u, v, a)` of the adjoint products
 /// `(-F_y^T b, -F_p^T b)` of an operator `F`, where `b` changes by `db`:
-/// `-(F_y^T db + Ĥ_F[dir]^T b)` and its parameter part. The directions, `b` and `db` have the same
+/// `-(F_y^T db + Ĥ_F[dir]^T b)` and its parameter part (`a` is `None` for a direction with no time
+/// part). The directions, `b` and `db` have the same
 /// lanes.
 pub(crate) fn transpose_derivative<V, O>(
     op: &O,
     (t, y): (V::T, &V),
-    dir: (&V, &V, &V),
+    dir: (&V, &V, Option<&V>),
     (b, db): (&V, &V),
 ) -> (V, V)
 where
@@ -287,15 +321,16 @@ where
 /// `f` (one lane per batch) in the lanes of `ctx`.
 pub(crate) fn broadcast<V: Vector>(f: &V, ctx: &V::C) -> V {
     let mut ret = V::zeros(f.len(), ctx.clone());
-    ret.for_each_batch([f], |dst, [f], _| dst.copy_from_slice(f));
+    ret.copy_from(f);
     ret
 }
 
 /// The derivatives along `v_k` of the time `τ(p)` of a root and of the forward solution at it
 /// (before a reset, or at a stop). All the vectors except `d` are in the lanes of `μ`.
 pub(crate) struct RootEvent2<V: Vector> {
+    root_idx: usize,
     /// `d = r_y f + r_t`, one value per batch
-    pub(crate) d: V,
+    d: V,
     /// `τ_k = -(r_y s_k + r_p v_k) / d`
     pub(crate) tau: V,
     /// the state part `s_k + f τ_k` of the direction with time `ξ_k = (s_k + f τ_k, v_k, τ_k)`
@@ -303,8 +338,8 @@ pub(crate) struct RootEvent2<V: Vector> {
     /// `D_k f = ṡ_k + ÿ τ_k`
     pub(crate) df: V,
     /// the parts `f` and 1 of the direction `φ = (f, 0, 1)`
-    pub(crate) phi_f: V,
-    pub(crate) phi_t: V,
+    phi_f: V,
+    phi_t: V,
 }
 
 impl<V: Vector> RootEvent2<V> {
@@ -312,7 +347,6 @@ impl<V: Vector> RootEvent2<V> {
     /// names the correction for the errors.
     pub(crate) fn new<LS, Eqn>(
         problem: &OdeSolverProblem<Eqn>,
-        sens_eqn: &mut SensEquations<'_, Eqn>,
         lanes: &Adjoint2Lanes<V>,
         root_idx: usize,
         fwd: &StateRef<'_, V>,
@@ -322,16 +356,11 @@ impl<V: Vector> RootEvent2<V> {
         Eqn: OdeEquationsImplicitSecondOrderAdjoint<V = V, T = V::T, C = V::C>,
         LS: LinearSolver<Eqn::M>,
     {
-        let root = problem.eqn.root().ok_or_else(|| {
-            ode_solver_error!(Other, "No root operator configured for this problem")
-        })?;
-        let (t, y, f, s) = (fwd.t, fwd.y, fwd.dy, fwd.s);
+        let (f, s) = (fwd.dy, fwd.s);
         let one = V::T::one();
-        let d = root_flow_denominator(&root, root_idx, t, y, f, what)?;
+        let (d, tau_dir) = root_time_shift(problem, root_idx, fwd.t, (fwd.y, f, s), what)?;
         // the consistent ṡ (f_y s + f_p v with no mass matrix) and ÿ (f_y f + f_t)
-        let (sdot, ydd) = consistent_sens_rates::<LS, _>(problem, sens_eqn, fwd)?;
-        let seed = Some(lanes.sens_directions());
-        let tau_dir = root_time_sens::<Eqn::M, _>(&root, root_idx, t, y, s, seed, &d);
+        let (sdot, ydd) = consistent_sens_rates::<LS, _>(problem, fwd)?;
 
         let tau = lanes.sens_lanes(&tau_dir);
         let mut xi = lanes.sens_lanes(s);
@@ -341,6 +370,7 @@ impl<V: Vector> RootEvent2<V> {
         let phi_f = broadcast(f, lanes.context());
         let phi_t = V::from_element(1, one, lanes.context().clone());
         Ok(Self {
+            root_idx,
             d,
             tau,
             xi,
@@ -367,6 +397,30 @@ impl<V: Vector> RootEvent2<V> {
         ret
     }
 
+    /// `D_k α = (da - α D_k d) / d` in the entry of the root of a root basis vector, for `α` in
+    /// `alpha` and `da = D_k (α d)` without the derivative of `d`.
+    pub(crate) fn alpha_derivative<R>(
+        &self,
+        root: &R,
+        (t, y, v): (V::T, &V, &V),
+        da: &V,
+        alpha: &V,
+    ) -> V
+    where
+        R: NonLinearOpHessian<V = V, T = V::T, C = V::C>,
+    {
+        let i = self.root_idx;
+        let dd = self.flow_derivative(root, (t, y, v));
+        let mut dalpha = V::zeros(alpha.len(), v.context().clone());
+        dalpha.for_each_batch(
+            [da, alpha, &dd, &self.d],
+            |dalpha, [da, alpha, dd, d], _| {
+                dalpha[i] = (da[0] - alpha[i] * dd[i]) / d[0];
+            },
+        );
+        dalpha
+    }
+
     /// Add the terms of the root and of the time shift back to the fixed time `τ` to the jumps
     /// `w` of `Mᵀμ` and `dq` of `sg2`:
     ///
@@ -376,7 +430,7 @@ impl<V: Vector> RootEvent2<V> {
     /// ```
     ///
     /// `alpha` and `dalpha` are root basis vectors, and `ldot = Mᵀλ̇` and `qdot` are from
-    /// [first_order_adjoint_rhs], all in the lanes of `μ`.
+    /// [crate::ode_solver::adjoint2::first_order_adjoint_rhs], all in the lanes of `μ`.
     pub(crate) fn add_root_terms<R>(
         &self,
         root: &R,
@@ -389,7 +443,7 @@ impl<V: Vector> RootEvent2<V> {
             + NonLinearOpSensHessianAdjoint<V = V, T = V::T, C = V::C>,
     {
         let one = V::T::one();
-        let xi_dir = (&self.xi, v, &self.tau);
+        let xi_dir = (&self.xi, v, Some(&self.tau));
         let (root_w, root_dq) = transpose_derivative(root, (t, y), xi_dir, (alpha, dalpha));
         *w += &root_w;
         *dq += &root_dq;

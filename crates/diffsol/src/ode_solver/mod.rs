@@ -22,7 +22,7 @@ pub mod sdirk;
 pub mod sdirk_state;
 pub mod sensitivities;
 pub mod sensitivities2;
-pub mod sensitivities2_reset;
+pub(crate) mod sensitivities2_reset;
 pub(crate) mod sensitivities2_stop;
 pub mod sensitivities_reset;
 pub(crate) mod sensitivities_stop;
@@ -1592,7 +1592,11 @@ pub(crate) mod tests {
 
         // the loss ends at the second root: the path ends there, as at a stop
         let mut adjoint_checkpointers = checkpointers.into_iter().take(2).collect::<Vec<_>>();
-        adjoint_checkpointers[1].set_end(SegmentEnd::Stop(post_reset_root_idx));
+        let tstop = adjoint_checkpointers[1].tstop();
+        adjoint_checkpointers[1].set_end(SegmentEnd::Stop {
+            root_idx: post_reset_root_idx,
+            tstop,
+        });
 
         // make a broken adjoint that is missing the reset root metadata on the first segment, which should cause an error
         let mut missing_metadata_checkpointers = adjoint_checkpointers.clone();
@@ -1774,7 +1778,11 @@ pub(crate) mod tests {
         let adjoint_solver = use_replay_solver.then_some(post_reset_solver);
         // the loss ends at the second root: the path ends there, as at a stop
         let mut adjoint_checkpointers = checkpointers.into_iter().take(2).collect::<Vec<_>>();
-        adjoint_checkpointers[1].set_end(SegmentEnd::Stop(post_reset_root_idx));
+        let tstop = adjoint_checkpointers[1].tstop();
+        adjoint_checkpointers[1].set_end(SegmentEnd::Stop {
+            root_idx: post_reset_root_idx,
+            tstop,
+        });
         let mut adjoint_eqn = problem
             .adjoint_equations(adjoint_checkpointers, adjoint_solver, Some(dgdu.len()))
             .unwrap();
@@ -1855,7 +1863,9 @@ pub(crate) mod tests {
         };
         assert_eq!(checkpointers.len(), 1);
         // a staged solve stops at the root: the end is a stop until the solve continues
-        assert_eq!(checkpointers[0].end(), SegmentEnd::Stop(first_root_idx));
+        assert!(
+            matches!(checkpointers[0].end(), SegmentEnd::Stop { root_idx, .. } if root_idx == first_root_idx)
+        );
 
         let state_after_reset = state_after_manual_reset::<Eqn, MethodF>(&first_forward_solver);
         let terminal_forward_solver = build_forward(Some(state_after_reset))
@@ -1874,7 +1884,9 @@ pub(crate) mod tests {
             checkpointers[0].terminal_reset_root_idx(),
             Some(first_root_idx)
         );
-        assert_eq!(checkpointers[1].end(), SegmentEnd::Stop(terminal_root_idx));
+        assert!(
+            matches!(checkpointers[1].end(), SegmentEnd::Stop { root_idx, .. } if root_idx == terminal_root_idx)
+        );
 
         let problem = terminal_forward_solver.problem();
         let final_forward_state = terminal_forward_solver.state_clone();
@@ -1984,7 +1996,9 @@ pub(crate) mod tests {
         };
         assert_eq!(checkpointers.len(), 1);
         // a staged solve stops at the root: the end is a stop until the solve continues
-        assert_eq!(checkpointers[0].end(), SegmentEnd::Stop(first_root_idx));
+        assert!(
+            matches!(checkpointers[0].end(), SegmentEnd::Stop { root_idx, .. } if root_idx == first_root_idx)
+        );
 
         let state_after_reset = state_after_manual_reset::<Eqn, MethodF>(&first_forward_solver);
         build_forward(Some(state_after_reset.clone()))
@@ -2014,10 +2028,8 @@ pub(crate) mod tests {
             checkpointers[0].terminal_reset_root_idx(),
             Some(first_root_idx)
         );
-        assert_eq!(
-            checkpointers.last().unwrap().end(),
-            SegmentEnd::Stop(terminal_root_idx)
-        );
+        let end = checkpointers.last().unwrap().end();
+        assert!(matches!(end, SegmentEnd::Stop { root_idx, .. } if root_idx == terminal_root_idx));
 
         let dgdu_eval = dsum_squaresdp(&forward_soln.ys, &data);
         let dgdu_eval_refs = dgdu_eval.iter().collect::<Vec<_>>();

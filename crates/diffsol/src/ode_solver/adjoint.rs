@@ -1,11 +1,12 @@
 use crate::{
     error::{DiffsolError, OdeSolverError},
-    ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations, AugmentedOdeSolverMethod,
-    CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp,
-    LinearSolver, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpHessianAdjoint,
-    NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
-    OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar,
-    StateRef, Vector, VectorIndex, VectorView, VectorViewMut,
+    ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations,
+    AugmentedOdeEquationsImplicit, AugmentedOdeSolverMethod, CheckpointingPath, Context,
+    DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp, LinearSolver, Matrix, MatrixCommon,
+    NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSensAdjoint,
+    NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
+    OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar, StateRef, Vector,
+    VectorIndex, VectorView, VectorViewMut,
 };
 
 use crate::ode_equations::sens2_equations::{
@@ -134,9 +135,10 @@ where
     /// sensitivities only through the differential states, so each of these jumps is moved onto
     /// the differential states, and the algebraic part of the adjoint is then solved again.
     ///
-    /// If the path does not start at the `t0` of the problem, it is the later part of a solve, and
-    /// this pass does not use data exactly at its first time: that data belongs to the end of the
-    /// part before it. Thus with one pass for each segment (see
+    /// If the first segment of the path starts after a reset (it is the later part of the path of
+    /// one forward solve, or of the stages of [crate::OdeSolverMethod::solve_soln_with_checkpointing]
+    /// on one path), this pass does not use data exactly at its first time: that data belongs to
+    /// the end of the segment before it. Thus with one pass for each segment (see
     /// [crate::StateRefMut::adjoint_reset_plus]), you can give the same `t_eval` to all the passes,
     /// and data exactly at a reset is used one time.
     ///
@@ -224,16 +226,15 @@ where
         };
 
         for segment_index in (0..checkpointing_len).rev() {
-            let (segment_first_t, segment_end_t) = self
-                .augmented_eqn()
-                .unwrap()
-                .checkpointing_bounds(segment_index);
+            let aug_eqn = self.augmented_eqn().unwrap();
+            let (segment_first_t, segment_end_t) = aug_eqn.checkpointing_bounds(segment_index);
+            let exclude_t0 = aug_eqn.checkpointing_starts_after_reset(segment_index);
 
             solve_adjoint_backwards_segment(
                 &mut self,
                 segment_first_t,
                 segment_end_t,
-                segment_index > 0 || !path_starts_at_problem_t0,
+                exclude_t0,
                 t_eval,
                 |solver, i| match integrate_delta_g.as_mut() {
                     Some(integrate_delta_g) => {
@@ -447,8 +448,7 @@ where
 /// A segment that starts at a reset uses `exclude_t0`: the dense forward solve writes the output
 /// at a reset time before it applies the reset, so the data at that time is applied in the
 /// earlier segment, after the adjoint reset. This is also so if the earlier segment is not in the
-/// path (a separate pass for each segment), thus if the path does not start at the `t0` of the
-/// problem.
+/// path (a separate pass for each segment): the segment records that it starts after a reset.
 pub(crate) fn solve_adjoint_backwards_segment<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
     solve_t0: Eqn::T,
@@ -639,9 +639,37 @@ where
         self.algebraic.is_some()
     }
 
+    /// The algebraic states of the adjoint mass matrix, or `None` if there are none.
+    pub(crate) fn algebraic_indices(&self) -> Option<&<M::V as Vector>::Index> {
+        self.algebraic
+            .as_ref()
+            .map(|alg| &alg.partition.algebraic_indices)
+    }
+
+    /// The projection at the adjoint state `s` and time `t`, factorised with the mass matrix of
+    /// `adjoint_eqn` and the Jacobian of its rhs. `nparams` is the number of parameters of the
+    /// forward equations.
+    pub(crate) fn at<Eqn, AugEqn>(
+        adjoint_eqn: &AugEqn,
+        s: &M::V,
+        t: M::T,
+        nparams: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit<M = M, V = M::V, T = M::T, C = M::C>,
+        AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
+    {
+        let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
+        Self::new_updated(
+            mass.as_ref(),
+            || Ok(adjoint_eqn.rhs().jacobian(s, t)),
+            nparams,
+        )
+    }
+
     /// [Self::new], then [Self::update]: the solvers factorise `mass` and the Jacobian that
     /// `jacobian` gives (called at most once).
-    pub(crate) fn new_updated(
+    fn new_updated(
         mass: Option<&M>,
         jacobian: impl FnOnce() -> Result<M, DiffsolError>,
         nparams: usize,
@@ -769,7 +797,7 @@ where
     LS: LinearSolver<M>,
 {
     /// The second-order jump: the derivative of [Self::project_add] along the direction
-    /// `(u, v)` in `(y, p)`, and `a` in time if the point of the projection moves with `p`
+    /// `dir = (u, v, a)`, with `(u, v)` in `(y, p)`, and `a` in time if the point of the projection moves with `p`
     /// (`None` if it does not, as at a data time).
     ///
     /// `v2` is the jump of `Mᵀμ`, and `nu` is the impulse `ν` of the first-order jump on `λ_a`
@@ -792,7 +820,7 @@ where
         scratch: &mut ProjectionScratch<M::V>,
         v2: &mut M::V,
         nu: Option<&M::V>,
-        (u, v, a): (&M::V, &M::V, Option<&M::V>),
+        dir: (&M::V, &M::V, Option<&M::V>),
         s2: &mut M::V,
         sg2: &mut M::V,
         rhs: &RhsOp,
@@ -807,20 +835,49 @@ where
         if let Some(nu) = nu {
             debug_assert!(self.has_algebraic(), "ν needs algebraic states");
             let (h, hp) = (&mut scratch.tmp_nstates, &mut scratch.tmp_nparams);
-            match a {
-                Some(a) => {
-                    hess_with_time_transpose_mul(rhs, y, t, nu, (u, v, a), h);
-                    sens_hess_with_time_transpose_mul(rhs, y, t, nu, (u, v, a), hp);
-                }
-                None => {
-                    rhs.hess_transpose_mul_inplace(y, t, nu, u, v, h);
-                    rhs.sens_hess_transpose_mul_inplace(y, t, nu, u, v, hp);
-                }
-            }
+            hess_with_time_transpose_mul(rhs, y, t, nu, dir, h);
+            sens_hess_with_time_transpose_mul(rhs, y, t, nu, dir, hp);
             v2.sub_assign(&*h);
             sg2.sub_assign(&*hp);
         }
         self.project_add(scratch, v2, s2, sg2, rhs, y, t)
+    }
+}
+
+/// The first-order adjoint jump at a root (a reset or a stop), for the second-order jump (see
+/// [crate::StateRefMut::finish_adjoint2_jump]).
+pub(crate) struct AdjointJump<M: Matrix, LS: LinearSolver<M>> {
+    /// the projection, factorised at the root
+    pub(crate) projection: AdjointMassProjection<M, LS>,
+    /// the impulse `ν` of the jump on the algebraic part of `λ`, or `None` with no algebraic
+    /// states
+    pub(crate) nu: Option<M::V>,
+    /// the root basis vector: the entry of the root is `α`, and the other entries are 0
+    pub(crate) alpha: M::V,
+}
+
+impl<M: Matrix, LS: LinearSolver<M>> AdjointJump<M, LS> {
+    /// Add the jump `w` of `Mᵀλ` to `s` and `sg` with `projection` (see
+    /// [AdjointMassProjection::project_add]). `eqn` are the forward equations, at the state `y`
+    /// and time `t` of the root.
+    pub(crate) fn new<Eqn>(
+        projection: AdjointMassProjection<M, LS>,
+        eqn: &Eqn,
+        (t, y): (M::T, &M::V),
+        (mut w, alpha): (M::V, M::V),
+        s: &mut M::V,
+        sg: &mut M::V,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
+    {
+        let mut scratch = projection.scratch(s.context().clone());
+        projection.project_add(&mut scratch, &mut w, s, sg, &eqn.rhs(), y, t)?;
+        Ok(Self {
+            nu: projection.has_algebraic().then_some(w),
+            projection,
+            alpha,
+        })
     }
 }
 
@@ -1191,7 +1248,10 @@ mod mass_event_tests {
             .unwrap();
         if stop {
             assert!(matches!(reason, OdeSolverStopReason::RootFound(_, _)));
-            assert!(matches!(path.last().unwrap().end(), SegmentEnd::Stop(_)));
+            assert!(matches!(
+                path.last().unwrap().end(),
+                SegmentEnd::Stop { .. }
+            ));
         } else {
             assert_eq!(reason, OdeSolverStopReason::TstopReached);
             assert!(path.len() > 2, "the forward solve must apply two resets");

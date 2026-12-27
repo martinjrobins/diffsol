@@ -3,10 +3,11 @@
 
 use crate::{
     ode_equations::diffsl::{DiffSl, DiffSlCompileOptions, DiffSlContext},
+    ode_solver::adjoint_stop::terminal_root_tests::assert_close,
     Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, CheckpointingPath, DefaultSolver, DenseMatrix,
     LlvmModule, Matrix, NalgebraMat, OdeBuilder, OdeEquations, OdeSolverMethod, OdeSolverProblem,
-    OdeSolverState, OdeSolverStopReason, SegmentEnd, SensitivitiesOdeSolverMethod, Solution,
-    Vector,
+    OdeSolverState, OdeSolverStopReason, SegmentEnd, SegmentStart, SensitivitiesOdeSolverMethod,
+    Solution, Vector,
 };
 
 type M = NalgebraMat<f64>;
@@ -68,6 +69,9 @@ const STOP_ROOT: usize = 3;
 const P: [f64; 4] = [1.0, 0.9, 0.8, 0.5];
 /// The direction of the Hessian-vector products.
 const DIR: [f64; 4] = [0.6, -0.4, 0.9, 0.3];
+/// The largest number of steps between checkpoints: with a small number the backward pass uses
+/// replay.
+const MAX_STEPS: Option<usize> = Some(20);
 /// In the third segment, before the stop at root 3.
 const T_FIXED: f64 = 1.5;
 const T_LONG: f64 = 3.0;
@@ -105,21 +109,6 @@ fn restart(problem: &mut Problem, p: &[f64]) {
     problem.eqn_mut().set_model_index(0);
 }
 
-/// All the lanes of a vector, one after the other.
-fn values(v: &V) -> Vec<f64> {
-    v.clone_as_vec()
-}
-
-fn assert_close(actual: &[f64], expected: &[f64], tol: f64, what: &str) {
-    assert_eq!(actual.len(), expected.len(), "{what}");
-    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (a - e).abs() <= tol * e.abs().max(1.0),
-            "{what}, entry {i}: {actual:?} != {expected:?}"
-        );
-    }
-}
-
 /// Central differences of `f` along `dir` at [P].
 fn central(mut f: impl FnMut(&[f64]) -> Vec<f64>, dir: &[f64], h: f64) -> Vec<f64> {
     let mut at = |e: f64| {
@@ -153,10 +142,9 @@ struct Staged {
 
 /// The staged solves with one solver method. `$sens`, `$sens2`, `$adjoint2` and
 /// `$adjoint2_from_state` are the constructors of the solvers, and the stages of the jumps are the
-/// ones for a problem with (`mass`) or without (`no_mass`) a mass matrix. `$max_steps` is the
-/// largest number of steps between checkpoints: with a small number the backward pass uses replay.
+/// ones for a problem with (`mass`) or without (`no_mass`) a mass matrix.
 macro_rules! staged_method {
-    ($name:ident, $stages:tt, max_steps: $max_steps:expr,
+    ($name:ident, $stages:tt,
      state: [$($state:tt)+], state2: [$($state2:tt)+],
      sens: [$($sens:tt)+], sens2: [$($sens2:tt)+],
      adjoint2: [$($adjoint2:tt)+], from_state: [$($from_state:tt)+]) => {
@@ -200,7 +188,7 @@ macro_rules! staged_method {
                     nresets += 1;
                 }
                 let state = state.as_ref();
-                [values(state.y), values(state.s), values(state.s2)]
+                [state.y.clone_as_vec(), state.s.clone_as_vec(), state.s2.clone_as_vec()]
             }
 
             /// The staged forward solve with the checkpoints of the sensitivities: the loss, the
@@ -225,7 +213,7 @@ macro_rules! staged_method {
                 loop {
                     let solver = problem.$($sens)+(state).unwrap();
                     let solver = solver
-                        .solve_soln_with_sens_checkpointing(&mut soln, &mut path, $max_steps)
+                        .solve_soln_with_sens_checkpointing(&mut soln, &mut path, MAX_STEPS)
                         .unwrap();
                     let root = match soln.stop_reason {
                         Some(OdeSolverStopReason::RootFound(_, root)) => Some(root),
@@ -244,7 +232,7 @@ macro_rules! staged_method {
                     staged_method!(@apply1 $stages, s, problem, event);
                 }
                 let value = match loss {
-                    Loss::Integral(_) => *values(state.as_ref().g).first().unwrap_or(&0.0),
+                    Loss::Integral(_) => *state.as_ref().g.clone_as_vec().first().unwrap_or(&0.0),
                     Loss::Data(_) => {
                         (0..soln.ts.len()).map(|j| soln.ys.column(j)[0].powi(2)).sum::<f64>() / 2.0
                     }
@@ -262,11 +250,10 @@ macro_rules! staged_method {
                 let n = data.map_or(0, |soln| soln.ts.len());
                 let t_eval = data.map_or(&[][..], |soln| &soln.ts);
                 let mut dgdu = M::zeros(1, n, ctx);
-                let d2gdu2 = M::from_diagonal(&V::from_element(1, 1.0, ctx));
                 let mut d2 = M::zeros(1, n, ctx);
                 for j in 0..n {
                     dgdu.set_index(0, j, data.unwrap().ys.column(j)[0]);
-                    d2.set_index(0, j, d2gdu2.get_index(0, 0));
+                    d2.set_index(0, j, 1.0);
                 }
                 let (dgdu, d2) = (&[&dgdu][..n.min(1)], &[&d2][..n.min(1)]);
 
@@ -283,7 +270,7 @@ macro_rules! staged_method {
                         solver.solve_adjoint2_backwards_pass(t_eval, dgdu, d2).unwrap();
                     let Some(segment) = path.pop() else {
                         let state = state.as_ref();
-                        return [values(state.sg), values(state.sg2)];
+                        return [state.sg.clone_as_vec(), state.sg2.clone_as_vec()];
                     };
                     let root = segment.terminal_reset_root_idx().unwrap();
                     let minus = segment.last_checkpoint().clone();
@@ -335,7 +322,7 @@ macro_rules! staged_method {
                         &unit(k),
                         1e-5,
                     );
-                    assert_close(&s[k * n..(k + 1) * n], &dy, 1e-5, "s");
+                    assert_close("s", &s[k * n..(k + 1) * n], &dy, 1e-5);
                     let ds = central(
                         |p| forward2(&mut problem, p, t_final, usize::MAX)[1].clone(),
                         &unit(k),
@@ -343,12 +330,7 @@ macro_rules! staged_method {
                     );
                     for (i, _) in pairs.iter().enumerate().filter(|(_, pair)| pair.0 == k) {
                         let l = pairs[i].1;
-                        assert_close(
-                            &s2[i * n..(i + 1) * n],
-                            &ds[l * n..(l + 1) * n],
-                            1e-4,
-                            "s2",
-                        );
+                        assert_close("s2", &s2[i * n..(i + 1) * n], &ds[l * n..(l + 1) * n], 1e-4);
                     }
                 }
             }
@@ -360,10 +342,17 @@ macro_rules! staged_method {
                 let (value, path, _) = forward(&mut problem, &P, loss);
                 assert_eq!(path.len(), nsegments);
                 for (i, segment) in path[..nsegments - 1].iter().enumerate() {
-                    assert_eq!(segment.end(), SegmentEnd::Reset(i + 1));
+                    assert_eq!(segment.terminal_reset_root_idx(), Some(i + 1));
                 }
-                let last = end.map_or(SegmentEnd::Time, SegmentEnd::Stop);
-                assert_eq!(path[nsegments - 1].end(), last);
+                let last = match path[nsegments - 1].end() {
+                    SegmentEnd::Time => None,
+                    SegmentEnd::Stop { root_idx, .. } => Some(root_idx),
+                    end => panic!("the last segment ends at {end:?}"),
+                };
+                assert_eq!(last, end);
+                for (i, segment) in path.iter().enumerate() {
+                    assert_eq!(segment.start() == SegmentStart::Reset, i > 0);
+                }
 
                 let staged = adjoint2(&mut problem, &P, loss);
                 assert_eq!(staged.loss, value);
@@ -372,9 +361,9 @@ macro_rules! staged_method {
                         central(|p| vec![forward(&mut problem, p, loss).0], &unit(k), 1e-5)[0]
                     })
                     .collect();
-                assert_close(&staged.grad, &grad, 1e-5, "gradient");
+                assert_close("gradient", &staged.grad, &grad, 1e-5);
                 let hv = central(|p| adjoint2(&mut problem, p, loss).grad, &DIR, 1e-4);
-                assert_close(&staged.hv, &hv, 1e-4, "Hessian-vector product");
+                assert_close("Hessian-vector product", &staged.hv, &hv, 1e-4);
             }
         }
     };
@@ -400,24 +389,24 @@ macro_rules! staged_method {
     };
 }
 
-staged_method!(bdf, mass, max_steps: Some(20),
+staged_method!(bdf, mass, 
     state: [bdf_state_sens::<Ls>()], state2: [bdf_state_sens2::<Ls>()],
     sens: [bdf_solver_sens::<Ls>], sens2: [bdf_solver_sens2::<Ls>],
     adjoint2: [bdf_solver_adjoint2::<Ls, _>],
     from_state: [bdf_solver_adjoint2_from_state::<Ls, _>]);
-staged_method!(tr_bdf2, mass, max_steps: Some(20),
+staged_method!(tr_bdf2, mass, 
     state: [rk_state_sens_and_consistent::<Ls>(&crate::Tableau::tr_bdf2())],
     state2: [rk_state_sens2_and_consistent::<Ls>(&crate::Tableau::tr_bdf2())],
     sens: [tr_bdf2_solver_sens::<Ls>], sens2: [tr_bdf2_solver_sens2::<Ls>],
     adjoint2: [tr_bdf2_solver_adjoint2::<Ls, _>],
     from_state: [tr_bdf2_solver_adjoint2_from_state::<Ls, _>]);
-staged_method!(esdirk34, mass, max_steps: Some(20),
+staged_method!(esdirk34, mass, 
     state: [rk_state_sens_and_consistent::<Ls>(&crate::Tableau::esdirk34())],
     state2: [rk_state_sens2_and_consistent::<Ls>(&crate::Tableau::esdirk34())],
     sens: [esdirk34_solver_sens::<Ls>], sens2: [esdirk34_solver_sens2::<Ls>],
     adjoint2: [esdirk34_solver_adjoint2::<Ls, _>],
     from_state: [esdirk34_solver_adjoint2_from_state::<Ls, _>]);
-staged_method!(tsit45, no_mass, max_steps: Some(20),
+staged_method!(tsit45, no_mass, 
     state: [rk_state_sens(&crate::Tableau::tsit45())],
     state2: [rk_state_sens2(&crate::Tableau::tsit45())],
     sens: [tsit45_solver_sens], sens2: [tsit45_solver_sens2],
@@ -447,9 +436,9 @@ fn growth_after_reset_matches_exact() {
     ] {
         let mut problem = problem(CODE, &p, false, None);
         let [y, ds, ds2] = forward2(&mut problem, &p, 2.0, 1);
-        assert_close(&y, &[1.0], 1e-6, "y");
-        assert_close(&ds, &s, 1e-6, "s");
-        assert_close(&ds2, &s2, 1e-5, "s2");
+        assert_close("y", &y, &[1.0], 1e-6);
+        assert_close("s", &ds, &s, 1e-6);
+        assert_close("s2", &ds2, &s2, 1e-5);
     }
 }
 
@@ -470,15 +459,15 @@ fn root_with_model_index_uses_old_model() {
     let y = 1.0_f64.exp() / 2.0;
     let mut forward = problem(CODE, &p, false, None);
     let [_, s, s2] = tsit45::forward2(&mut forward, &p, 1.0, usize::MAX);
-    assert_close(&s, &[-y / 2.0, 0.0], 1e-6, "s");
-    assert_close(&s2, &[y / 2.0, 0.0, 0.0], 1e-6, "s2");
+    assert_close("s", &s, &[-y / 2.0, 0.0], 1e-6);
+    assert_close("s2", &s2, &[y / 2.0, 0.0, 0.0], 1e-6);
 
     // the integral is (c0 - 1) + (y - 1)
     let mut adjoint = problem(CODE, &p, true, Some(&[1.0, 0.0]));
     let staged = tsit45::adjoint2(&mut adjoint, &p, Loss::Integral(1.0));
-    assert_close(&[staged.loss], &[y], 1e-6, "loss");
-    assert_close(&staged.grad, &[1.0 - y / 2.0, 0.0], 1e-6, "gradient");
-    assert_close(&staged.hv, &[y / 2.0, 0.0], 1e-6, "Hessian-vector product");
+    assert_close("loss", &[staged.loss], &[y], 1e-6);
+    assert_close("gradient", &staged.grad, &[1.0 - y / 2.0, 0.0], 1e-6);
+    assert_close("Hessian-vector product", &staged.hv, &[y / 2.0, 0.0], 1e-6);
 }
 
 #[test]
@@ -529,8 +518,8 @@ fn adjoint_dae_stop() {
         let mut problem = problem(DAE, &P, integrate_out, Some(&DIR));
         let expected = esdirk34::adjoint2(&mut problem, &P, loss);
         let staged = bdf::adjoint2(&mut problem, &P, loss);
-        assert_close(&staged.grad, &expected.grad, 1e-5, "BDF gradient");
-        assert_close(&staged.hv, &expected.hv, 1e-5, "BDF Hessian-vector product");
+        assert_close("BDF gradient", &staged.grad, &expected.grad, 1e-5);
+        assert_close("BDF Hessian-vector product", &staged.hv, &expected.hv, 1e-5);
     }
 }
 
@@ -559,7 +548,7 @@ fn last_segment_at_a_reset_has_no_stop_correction() {
     let mut problem = problem(ODE, &P, true, Some(&DIR));
     let (_, mut path, _) = tsit45::forward(&mut problem, &P, Loss::Integral(T_FIXED));
     path.truncate(1);
-    assert_eq!(path[0].end(), SegmentEnd::Reset(1));
+    assert_eq!(path[0].terminal_reset_root_idx(), Some(1));
     let t_reset = path[0].last_checkpoint().as_ref().t;
     let [grad, hv] = tsit45::backward(&mut problem, path, None);
 
@@ -568,8 +557,8 @@ fn last_segment_at_a_reset_has_no_stop_correction() {
     let (_, path, _) = tsit45::forward(&mut problem, &P, loss);
     assert_eq!((path.len(), path[0].end()), (1, SegmentEnd::Time));
     let [expected, expected_hv] = tsit45::backward(&mut problem, path, None);
-    assert_close(&grad, &expected, 1e-6, "gradient");
-    assert_close(&hv, &expected_hv, 1e-6, "Hessian-vector product");
+    assert_close("gradient", &grad, &expected, 1e-6);
+    assert_close("Hessian-vector product", &hv, &expected_hv, 1e-6);
 }
 
 /// Data exactly at a reset belongs to the segment before the reset: with a constant model, the
@@ -621,10 +610,13 @@ fn data_at_a_reset_is_used_one_time() {
         .unwrap()
         .solve_adjoint2_backwards_pass(&t_eval, &[&dgdu], &[&d2])
         .unwrap();
-    let full = [values(full.as_ref().sg), values(full.as_ref().sg2)];
+    let full = [
+        full.as_ref().sg.clone_as_vec(),
+        full.as_ref().sg2.clone_as_vec(),
+    ];
     let [grad, hv] = tsit45::backward(&mut problem, path.clone(), Some(&soln));
-    assert_close(&grad, &full[0], 1e-6, "gradient");
-    assert_close(&hv, &full[1], 1e-6, "Hessian-vector product");
+    assert_close("gradient", &grad, &full[0], 1e-6);
+    assert_close("Hessian-vector product", &hv, &full[1], 1e-6);
 
     // the first-order pass, with its stages for a problem with no mass matrix
     let first = path.remove(0);
@@ -657,10 +649,10 @@ fn data_at_a_reset_is_used_one_time() {
         .solve_adjoint_backwards_pass(&t_eval, &[&dgdu])
         .unwrap();
     assert_close(
-        &values(state.as_ref().sg),
+        "first-order gradient",
+        &state.as_ref().sg.clone_as_vec(),
         &full[0],
         1e-6,
-        "first-order gradient",
     );
 }
 

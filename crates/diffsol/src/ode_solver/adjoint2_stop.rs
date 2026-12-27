@@ -2,16 +2,11 @@
 
 use crate::{
     error::DiffsolError,
-    ode_solver::adjoint2::{
-        algebraic_states, first_order_adjoint_rhs, output_derivative, JumpLs, Jumps2,
-    },
-    ode_solver::adjoint_stop::AdjointStopJump,
+    ode_solver::adjoint2::{output_derivative, JumpLs, Jumps2},
     ode_solver::root_event::{channel_output, dot, flow_derivative, RootEvent2},
-    Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp,
-    OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op,
-    SensEquations, Vector,
+    Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Vector,
 };
-use std::ops::AddAssign;
 
 /// Apply the first- and the second-order corrections for a forward solve that stopped at root
 /// `root_idx` (with no reset), at the time `τ` of the solver, together with the jumps of the data
@@ -36,7 +31,7 @@ use std::ops::AddAssign;
 ///
 /// `λ̇` and `q̇` are for the `λ` after both first-order changes, so the data and the stop-time
 /// correction are one step. The projection onto the differential states is as for the reset (see
-/// [StateRefMut::apply_adjoint2_reset]).
+/// [crate::StateRefMut::apply_adjoint2_reset]).
 pub(crate) fn apply_stop2_with_adjoint<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
     root_idx: usize,
@@ -74,12 +69,7 @@ where
             dgdu_at_root,
         )?
     };
-    let Some(AdjointStopJump {
-        projection,
-        mut nu,
-        alpha,
-    }) = jump
-    else {
+    let Some(mut jump) = jump else {
         // all the data is before the stop time: the loss does not change with it
         return Ok(());
     };
@@ -87,7 +77,7 @@ where
         let col = *col;
         let dgdus = dgdu_eval.iter().map(|dgdu| dgdu.column(col));
         jumps.first.integrate_delta_g(solver, dgdus)?;
-        if let (Some(nu), Some(nu_data)) = (nu.as_mut(), jumps.first.algebraic_multiplier()) {
+        if let (Some(nu), Some(nu_data)) = (jump.nu.as_mut(), jumps.first.algebraic_multiplier()) {
             *nu += nu_data;
         }
     }
@@ -95,36 +85,23 @@ where
         let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
         state.set_consistent_augmented::<JumpLs<Eqn>, _, _>(problem, adjoint_eqn)?;
     }
-    let mass_t = solver.augmented_eqn().unwrap().mass().map(|m| m.matrix(t));
-    let algebraic = algebraic_states(mass_t.as_ref());
-    let lambda = solver.state().s;
-    let (ldot, qdot) =
-        first_order_adjoint_rhs(eqn, algebraic.as_ref(), t, y, lambda, integrate_out);
 
     // all the values in the lanes of μ
     let lanes = solver.adjoint2_eqn().lanes();
-    let mu_ctx = lanes.context().clone();
-    let v = lanes.directions().clone();
+    let v = lanes.directions();
     let event = RootEvent2::new::<JumpLs<Eqn>, _>(
         problem,
-        &mut SensEquations::new(problem)?,
         lanes,
         root_idx,
         &fwd,
         "second-order stop-time adjoint correction",
     )?;
-    let (ldot, qdot, alpha) = (
-        lanes.lambda_lanes(&ldot),
-        lanes.lambda_lanes(&qdot),
-        lanes.lambda_lanes(&alpha),
-    );
-    let nu = nu.map(|nu| lanes.lambda_lanes(&nu));
     let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
     let mut w = lanes.zeros(nstates);
     let mut ddq = lanes.zeros(nparams);
-    // D_k C
+    // D_k C, that is D_k (α d) without the derivative of d
     let mut dc = lanes.zeros(1);
-    let dg = output_derivative(eqn, lanes, t, y, &event.xi, &event.tau);
+    let dg = output_derivative(eqn, lanes, t, y, &event.xi, Some(&event.tau));
     if integrate_out {
         let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
         dc.for_each_batch([&dg], |dc, [dg], lane| {
@@ -144,7 +121,7 @@ where
         let (gdot, dgdot) = match eqn.out() {
             Some(out) => (
                 flow_derivative(&out, t, y, f),
-                event.flow_derivative(&out, (t, y, &v)),
+                event.flow_derivative(&out, (t, y, v)),
             ),
             // with no output function the output is the state
             None => (f.clone(), event.df.clone()),
@@ -154,34 +131,6 @@ where
             |dc, [d2_dg, gdot, dgdu, dgdot], _| dc[0] += dot(d2_dg, gdot) + dot(dgdu, dgdot),
         );
     }
-    let root = eqn.root().expect("a root operator");
-    let dd = event.flow_derivative(&root, (t, y, &v));
-    let mut dalpha = lanes.zeros(alpha.len());
-    dalpha.for_each_batch([&dc, &alpha, &dd, &event.d], |da, [dc, alpha, dd, d], _| {
-        da[root_idx] = (dc[0] - alpha[root_idx] * dd[root_idx]) / d[0];
-    });
-    event.add_root_terms(
-        &root,
-        (t, y, &v),
-        (&alpha, &dalpha),
-        (&ldot, &qdot),
-        (&mut w, &mut ddq),
-    );
-
-    // move the jump of Mᵀμ onto μ, with the derivative of the projection along ξ
-    let mut scratch = projection.scratch(mu_ctx);
     let (mut state, _, adjoint2_eqn) = solver.state_and_adjoint_eqns_mut();
-    state.sg2.add_assign(&ddq);
-    projection.project_add2(
-        &mut scratch,
-        &mut w,
-        nu.as_ref(),
-        (&event.xi, &v, Some(&event.tau)),
-        state.s2,
-        state.sg2,
-        &eqn.rhs(),
-        y,
-        t,
-    )?;
-    state.set_consistent_augmented2::<JumpLs<Eqn>, _, _>(problem, adjoint2_eqn)
+    state.finish_adjoint2_jump(problem, adjoint2_eqn, &event, (t, y), jump, (dc, w, ddq))
 }

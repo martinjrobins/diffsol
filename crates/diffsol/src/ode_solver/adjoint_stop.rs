@@ -2,13 +2,13 @@
 
 use crate::{
     error::DiffsolError,
-    ode_solver::adjoint::{scatter_channels, AdjointMassProjection},
-    ode_solver::root_event::{adjoint_projection, channel_output, dot, root_flow_denominator},
+    ode_solver::adjoint::{scatter_channels, AdjointJump, AdjointMassProjection},
+    ode_solver::root_event::{channel_output, dot, root_flow_denominator, running_cost},
     ode_solver_error, AdjointOdeSolverMethod, AugmentedOdeEquationsImplicit, Context,
-    DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp, LinearSolver, Matrix, NonLinearOp,
-    NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsAdjoint,
-    OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, Scalar,
-    SegmentEnd, StateRef, StateRefMut, Vector,
+    DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver, NonLinearOp, NonLinearOpAdjoint,
+    NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsAdjoint, OdeEquationsImplicitAdjoint,
+    OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, Scalar, SegmentEnd, StateRef,
+    StateRefMut, Vector,
 };
 
 /// The root and the stop column (see [stop_column]) of the adjoint solver's path, if its last
@@ -26,7 +26,7 @@ where
 {
     let aug_eqn = solver.augmented_eqn().unwrap();
     let last = aug_eqn.checkpointing_len() - 1;
-    let SegmentEnd::Stop(root_idx) = aug_eqn.checkpointing_end(last) else {
+    let SegmentEnd::Stop { root_idx, .. } = aug_eqn.checkpointing_end(last) else {
         return (None, None);
     };
     let (_, t_stop) = aug_eqn.checkpointing_bounds(last);
@@ -90,18 +90,6 @@ fn stop_column<T: Scalar>(t_eval: &[T], t_stop: T, tol: T) -> Option<usize> {
             .filter(|&&t| t_stop - t <= tol)
             .map(|_| col - 1)
     }
-}
-
-/// The first-order stop-time correction of the adjoint, for the second-order adjoint (see
-/// [StateRefMut::state_mut_adjoint_terminal_root_mass_nu]).
-pub(crate) struct AdjointStopJump<M: Matrix, LS: LinearSolver<M>> {
-    /// the projection, factorised at the stop
-    pub(crate) projection: AdjointMassProjection<M, LS>,
-    /// the impulse `ν` of the correction on the algebraic part of `λ`, or `None` with no
-    /// algebraic states
-    pub(crate) nu: Option<M::V>,
-    /// the root basis vector: entry `root_idx` is `α = C / d`, and the other entries are 0
-    pub(crate) alpha: M::V,
 }
 
 /// The stop-time correction of the adjoint before the projection (see
@@ -228,7 +216,6 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// [Self::state_mut_adjoint_terminal_root_mass] for the second-order adjoint: it returns the
     /// values of the correction, or `None` if there is no correction, and it does not make the
     /// state consistent (the caller also adds the data jump at the stop first).
-    #[allow(clippy::type_complexity)]
     pub(crate) fn state_mut_adjoint_terminal_root_mass_nu<'b, LS, Eqn, AugEqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,
@@ -236,7 +223,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         root_idx: usize,
         forward: StateRef<'_, V>,
         dgdu_at_root: Option<impl Iterator<Item = V::View<'b>>>,
-    ) -> Result<Option<AdjointStopJump<Eqn::M, LS>>, DiffsolError>
+    ) -> Result<Option<AdjointJump<Eqn::M, LS>>, DiffsolError>
     where
         V: 'b,
         Eqn: OdeEquationsImplicitAdjoint<
@@ -263,31 +250,12 @@ impl<V: Vector> StateRefMut<'_, V> {
         else {
             return Ok(None);
         };
-        let mut lambda_corr = corr.lambda;
         *self.sg += &corr.q;
-        let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
-        let projection = adjoint_projection::<LS, _, _>(
-            mass.as_ref(),
-            adjoint_eqn,
-            self.s,
-            t,
-            eqn.rhs().nparams(),
-        )?;
-        let mut scratch = projection.scratch(self.s.context().clone());
-        projection.project_add(
-            &mut scratch,
-            &mut lambda_corr,
-            self.s,
-            self.sg,
-            &eqn.rhs(),
-            y,
-            t,
-        )?;
-        Ok(Some(AdjointStopJump {
-            nu: projection.has_algebraic().then_some(lambda_corr),
-            projection,
-            alpha: corr.alpha,
-        }))
+        let nparams = eqn.rhs().nparams();
+        let projection =
+            AdjointMassProjection::<_, LS>::at::<Eqn, _>(adjoint_eqn, self.s, t, nparams)?;
+        let jump = (corr.lambda, corr.alpha);
+        AdjointJump::new(projection, eqn, (t, y), jump, self.s, self.sg).map(Some)
     }
 
     /// The shared part of [Self::state_mut_adjoint_terminal_root] and
@@ -375,10 +343,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         }
         if integrate_out {
             // with no output function the integrated output is the identity on the state
-            let out = match eqn.out() {
-                Some(out_op) => out_op.call(forward.y, forward.t),
-                None => forward.y.clone(),
-            };
+            let out = running_cost(eqn, forward.t, forward.y);
             // output `i` for channel `i`, as in the adjoint equations
             root_basis.for_each_batch([&out, &d], |basis, [out, d], lane| {
                 basis[root_idx] += channel_output(out, lane % nchannels) / d[0];
@@ -515,7 +480,7 @@ pub(crate) mod terminal_root_tests {
                 panic!("the solve must stop at the root, got {stop:?}");
             };
             let segment = path.last().unwrap();
-            assert_eq!(segment.end(), SegmentEnd::Stop(root_idx));
+            assert!(matches!(segment.end(), SegmentEnd::Stop { root_idx: i, .. } if i == root_idx));
             let tau = segment.last_checkpoint().as_ref().t;
             let dgdu = dgdu($w);
             let t_eval: Vec<f64> = ($t_eval)(tau);

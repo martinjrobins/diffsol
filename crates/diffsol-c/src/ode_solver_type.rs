@@ -10,8 +10,8 @@ use diffsol::{
     OdeSolverState, VectorRef, VectorView,
 };
 use diffsol::{
-    ode_solver_error, AdjointOdeSolverMethod, CheckpointingPath, DefaultSolver, OdeSolverMethod,
-    OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StepVjp,
+    ode_solver_error, AdjointOdeSolverMethod, Checkpointing, CheckpointingPath, DefaultSolver,
+    OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StepVjp,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -310,6 +310,20 @@ where
     }
 }
 
+/// The model index of the segment that comes after the segments `earlier`: the root index of the
+/// reset at the end of the last one, or 0 for the first segment.
+fn next_model_index<Eqn, State>(earlier: &[Checkpointing<Eqn, State>]) -> usize
+where
+    Eqn: diffsol::OdeEquations,
+    State: OdeSolverState<Eqn::V>,
+{
+    earlier.last().map_or(0, |segment| {
+        segment
+            .terminal_reset_root_idx()
+            .expect("Missing reset root index")
+    })
+}
+
 fn solve_adjoint_bkwds_with_fwd_bkwd_tag<'solver, M, Eqn, FwdLS, BwdLS, FwdTag, BwdTag>(
     problem: &'solver mut OdeSolverProblem<Eqn>,
     soln: &Solution<M::V>,
@@ -347,15 +361,9 @@ where
     let current_checkpointing = checkpointing
         .pop()
         .ok_or_else(|| ode_solver_error!(Other, "Adjoint backward pass returned no state"))?;
-    let model_index = checkpointing
-        .last()
-        .map(|segment| {
-            segment
-                .terminal_reset_root_idx()
-                .expect("Missing reset root index")
-        })
-        .unwrap_or(0);
-    problem.eqn_mut().set_model_index(model_index);
+    problem
+        .eqn_mut()
+        .set_model_index(next_model_index(&checkpointing));
     let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
     let mut adjoint = BwdTag::solver_adjoint::<BwdLS, _>(
         &*problem,
@@ -370,14 +378,7 @@ where
             // the gradient has one lane for each (batch lane, output channel) pair
             return Ok(state.into_common().sg);
         };
-        let model_index = checkpointing
-            .last()
-            .map(|segment| {
-                segment
-                    .terminal_reset_root_idx()
-                    .expect("Missing reset root index")
-            })
-            .unwrap_or(0);
+        let model_index = next_model_index(&checkpointing);
         let fwd_state_minus = previous_checkpointing.last_checkpoint();
         let fwd_state_plus = adjoint_checkpointing
             .first()

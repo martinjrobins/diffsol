@@ -147,12 +147,12 @@ where
     /// one output, at the problem's batch count
     pub(crate) tmp_nout: Eqn::V,
     /// one state, at the problem's batch count
-    pub(crate) tmp_nstates: Eqn::V,
+    tmp_nstates: Eqn::V,
     /// one output per (batch, first-order direction)
     pub(crate) tmp_sens_out: Eqn::V,
     /// one output per (batch, pair)
     pub(crate) tmp_pair_out: Eqn::V,
-    pub(crate) tmp_pairs: PairTemps<Eqn::V>,
+    tmp_pairs: PairTemps<Eqn::V>,
 }
 
 impl<'p, Eqn> Sens2Writer<'p, Eqn>
@@ -506,46 +506,40 @@ mod tests {
         }
         let pairs = problem.sens2_pairs();
         assert_eq!(pairs.len(), s.sens2.len());
-        let fd = fd_sens2(&make, p, directions, t_eval, steps, &pairs);
+        let fd = fd_sens2(|q| bdf_sens(&make(q), t_eval), p, directions, steps, &pairs);
         for ((pair, w), fd) in pairs.iter().zip(&s.sens2).zip(&fd) {
             assert_close(&format!("{name}: pair {pair:?}"), w, fd, rtol);
         }
     }
 
     /// The second-order sensitivities of `pairs` from central differences of the first-order
-    /// sensitivities from BDF: `w_kl = (s_k(p + h dp_l) - s_k(p - h dp_l)) / 2h`, with the step
-    /// `h = steps[l]` along the direction `dp_l = directions[l]`.
-    fn fd_sens2<Eqn>(
-        make: &impl Fn(&[f64]) -> OdeSolverProblem<Eqn>,
+    /// sensitivities `first_order(p)`: `w_kl = (s_k(p + h dp_l) - s_k(p - h dp_l)) / 2h`, with the
+    /// step `h = steps[l]` along the direction `dp_l = directions[l]`.
+    fn fd_sens2(
+        first_order: impl Fn(&[f64]) -> Vec<Cols>,
         p: &[f64],
         directions: &[Vec<f64>],
-        t_eval: &[f64],
         steps: &[f64],
         pairs: &[(usize, usize)],
-    ) -> Vec<Cols>
-    where
-        Eqn: OdeEquationsImplicitHessian<
-            T = f64,
-            M = M,
-            V = <M as crate::MatrixCommon>::V,
-            C = <M as crate::MatrixCommon>::C,
-        >,
-    {
+    ) -> Vec<Cols> {
+        let shifted: Vec<_> = directions
+            .iter()
+            .zip(steps)
+            .map(|(dir, &h)| {
+                let at = |e: f64| {
+                    let p: Vec<f64> = p.iter().zip(dir).map(|(p, d)| p + e * d).collect();
+                    first_order(&p)
+                };
+                (at(h), at(-h))
+            })
+            .collect();
         pairs
             .iter()
             .map(|&(k, l)| {
-                let h = steps[l];
-                let shifted = |e: f64| {
-                    let p: Vec<f64> = p
-                        .iter()
-                        .zip(&directions[l])
-                        .map(|(p, d)| p + e * d)
-                        .collect();
-                    bdf_sens(&make(&p), t_eval).swap_remove(k)
-                };
-                let (sp, sm) = (shifted(h), shifted(-h));
-                sp.iter()
-                    .zip(&sm)
+                let ((sp, sm), h) = (&shifted[l], steps[l]);
+                sp[k]
+                    .iter()
+                    .zip(&sm[k])
                     .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b) / (2.0 * h)).collect())
                     .collect()
             })
@@ -580,10 +574,9 @@ mod tests {
         let pairs = problem.sens2_pairs();
         // the central differences through the resets need tighter tolerances
         let fd = fd_sens2(
-            &|q: &[f64]| make_tol(q, 1e-12),
+            |q| bdf_sens(&make_tol(q, 1e-12), &RESET_T_EVAL),
             &p,
             &relative_directions(&p),
-            &RESET_T_EVAL,
             &[1e-5; 3],
             &pairs,
         );
@@ -745,17 +738,14 @@ mod tests {
         let mut problem = model_problem::<NoReset<D>, M>(&p, 1e-10, 1e-10);
         set_relative_seed(&mut problem, &p);
         let base = first_order(&p);
-        let h = 1e-4;
-        let shifted: Vec<_> = relative_directions(&p)
-            .iter()
-            .map(|dir| {
-                let at = |e: f64| {
-                    let q: Vec<f64> = p.iter().zip(dir).map(|(p, d)| p + e * d).collect();
-                    first_order(&q)
-                };
-                (at(h), at(-h))
-            })
-            .collect();
+        let pairs = problem.sens2_pairs();
+        let fd = fd_sens2(
+            first_order,
+            &p,
+            &relative_directions(&p),
+            &[1e-4; 3],
+            &pairs,
+        );
         for (solver, s) in solve_all(&problem, &STOP_T_EVAL) {
             assert_eq!(s.ys.len(), STOP_T_EVAL.len());
             for (j, sens) in s.sens.iter().enumerate() {
@@ -763,17 +753,9 @@ mod tests {
             }
             // compare each time on its own, with the values of all the pairs: some of them are 0
             // at the stop
-            let pairs = problem.sens2_pairs();
             for i in 0..STOP_T_EVAL.len() {
                 let w: Cols = s.sens2.iter().map(|w| w[i].clone()).collect();
-                let fd: Cols = pairs
-                    .iter()
-                    .map(|&(k, l)| {
-                        let (sp, sm) = &shifted[l];
-                        let diff = |(a, b): (&f64, &f64)| (a - b) / (2.0 * h);
-                        sp[k][i].iter().zip(&sm[k][i]).map(diff).collect()
-                    })
-                    .collect();
+                let fd: Cols = fd.iter().map(|w| w[i].clone()).collect();
                 assert_close(&format!("{name} {solver}: column {i}, pair"), &w, &fd, rtol);
             }
         }

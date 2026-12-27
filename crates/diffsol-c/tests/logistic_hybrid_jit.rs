@@ -4,7 +4,7 @@ mod common;
 use common::lane_matrix;
 
 #[cfg(feature = "diffsl-llvm")]
-use common::matrix_tensor;
+use common::{all_ode_solvers, matrix_tensor};
 use common::{
     assert_close, available_jit_backends, lane_f64, logistic_state, vector_tensor, ASSERT_TOL,
     LOGISTIC_X0,
@@ -114,15 +114,21 @@ fn make_hybrid_ode(
         ScalarType::F64 => 1e-8,
         ScalarType::F32 => 1e-6,
     };
+    set_tolerances(&ode, tol, 1e-6, 1e-6);
+    ode
+}
+
+/// Set the relative and absolute tolerances of the state, of the sensitivities and the parameter
+/// gradient, and of the output.
+fn set_tolerances(ode: &OdeWrapper, tol: f64, sens_tol: f64, out_tol: f64) {
     ode.set_rtol(tol).unwrap();
     ode.set_atol(tol).unwrap();
-    ode.set_sens_rtol(Some(1e-6)).unwrap();
-    ode.set_sens_atol(Some(1e-6)).unwrap();
-    ode.set_param_rtol(Some(1e-6)).unwrap();
-    ode.set_param_atol(Some(1e-6)).unwrap();
-    ode.set_out_rtol(Some(1e-6)).unwrap();
-    ode.set_out_atol(Some(1e-6)).unwrap();
-    ode
+    ode.set_sens_rtol(Some(sens_tol)).unwrap();
+    ode.set_sens_atol(Some(sens_tol)).unwrap();
+    ode.set_param_rtol(Some(sens_tol)).unwrap();
+    ode.set_param_atol(Some(sens_tol)).unwrap();
+    ode.set_out_rtol(Some(out_tol)).unwrap();
+    ode.set_out_atol(Some(out_tol)).unwrap();
 }
 
 fn hybrid_segment(t: f64) -> (usize, f64, f64) {
@@ -517,26 +523,10 @@ fn model_index_sensitivities_match_finite_differences() {
     let check = |actual: f64, expected: f64, label: &str| {
         assert_close(actual, expected, 1e-3 * expected.abs().max(1.0), label);
     };
-    for (code, solvers) in [
-        (
-            MODEL_INDEX_ODE,
-            &[
-                OdeSolverType::Bdf,
-                OdeSolverType::Esdirk34,
-                OdeSolverType::TrBdf2,
-                OdeSolverType::Tsit45,
-            ][..],
-        ),
-        (
-            MODEL_INDEX_DAE,
-            &[
-                OdeSolverType::Bdf,
-                OdeSolverType::Esdirk34,
-                OdeSolverType::TrBdf2,
-            ],
-        ),
-    ] {
-        for &ode_solver in solvers {
+    for (code, has_mass) in [(MODEL_INDEX_ODE, false), (MODEL_INDEX_DAE, true)] {
+        // the explicit solver has no support for a mass matrix
+        let solvers = all_ode_solvers().into_iter();
+        for ode_solver in solvers.filter(|s| !(has_mass && matches!(s, OdeSolverType::Tsit45))) {
             let ode = OdeWrapper::new_jit(
                 code,
                 JitBackendType::Llvm,
@@ -546,14 +536,7 @@ fn model_index_sensitivities_match_finite_differences() {
                 ode_solver,
             )
             .unwrap();
-            ode.set_rtol(1e-8).unwrap();
-            ode.set_atol(1e-8).unwrap();
-            ode.set_sens_rtol(Some(1e-7)).unwrap();
-            ode.set_sens_atol(Some(1e-7)).unwrap();
-            ode.set_param_rtol(Some(1e-7)).unwrap();
-            ode.set_param_atol(Some(1e-7)).unwrap();
-            ode.set_out_rtol(Some(1e-8)).unwrap();
-            ode.set_out_atol(Some(1e-8)).unwrap();
+            set_tolerances(&ode, 1e-8, 1e-7, 1e-8);
 
             let dense = |p: &[f64]| {
                 let soln = ode

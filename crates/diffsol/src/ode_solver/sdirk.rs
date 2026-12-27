@@ -398,7 +398,8 @@ where
     }
 
     /// Update the Newton matrix as the Jacobian update schedule says for `state`, with `h` the
-    /// step size it is for. A refreshed Jacobian is evaluated at `at` (a state and time), or at
+    /// step size it is for: the operators get this step size, also if the matrix is not updated.
+    /// A refreshed Jacobian is evaluated at `at` (a state and time), or at
     /// the solver's state if `None`. Returns whether the matrix was updated.
     /// If the factorisation fails, the error is returned and the Jacobian is left unset, so
     /// that the next stage solve tries it again.
@@ -408,6 +409,7 @@ where
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
     ) -> Result<bool, DiffsolError> {
+        self.update_op_step_size(h);
         if self.jacobian_update.check_rhs_jacobian_update(h, &state) {
             return self.refresh_jacobian_at(h, state, at);
         }
@@ -449,6 +451,7 @@ where
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
     ) -> Result<bool, DiffsolError> {
+        self.update_op_step_size(h);
         // a state, not a stage increment: the rhs Jacobian is evaluated there directly, and the
         // Newton matrix combined from it, whatever stage the op is set up for
         let (y, t) = at.unwrap_or((&self.rk.state().y, self.rk.state().t));
@@ -654,8 +657,6 @@ where
         let h = state.h;
         self.rk.set_state(state);
 
-        self.update_op_step_size(h);
-
         // reinitialise jacobian updates as if a checkpoint was taken; a failure resurfaces in
         // the next step
         let _ = self.jacobian_updates_at(h, SolverState::Checkpoint, None);
@@ -668,7 +669,6 @@ where
     fn checkpoint(&mut self) -> Self::State {
         // a stop time can change `h` after the step, so use the current one, as `set_state` does
         let h = self.rk.state().h;
-        self.update_op_step_size(h);
         // a failure resurfaces in the next step
         let _ = self.jacobian_updates_at(h, SolverState::Checkpoint, None);
         self.rk.state().clone()
@@ -763,7 +763,6 @@ where
                             h.to_f64().unwrap()
                         );
                         self.reset_etas_timestep_change();
-                        self.update_op_step_size(h);
                         self.jacobian_updates_at(h, SolverState::SecondConvergenceFail, None)?;
                     }
                     self.rk.reset_prev_error();
@@ -828,7 +827,6 @@ where
             );
 
             self.reset_etas_timestep_change();
-            self.update_op_step_size(h);
             self.jacobian_updates_at(h, SolverState::ErrorTestFail, None)?;
             nattempts += 1;
             self.rk.reset_prev_error();
@@ -850,7 +848,6 @@ where
             self.reset_etas_timestep_change();
         }
 
-        self.update_op_step_size(new_h);
         self.rk.set_prev_error(error_norm);
         let result = self.rk.step_accepted(h, new_h, true);
         // update the Jacobian for the next step if due, at the new state, then advance the

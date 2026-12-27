@@ -3,7 +3,7 @@
 use crate::{
     error::DiffsolError,
     ode_equations::sens_equations::{check_sens_seed_and_atol, ParamTerm},
-    ode_solver::root_event::{flow_derivative, root_flow_denominator, root_time_sens, Sens2Event},
+    ode_solver::root_event::{reset_correction, root_time_shift, Sens2Event},
     ode_solver_error, Context, LinearSolver, NonLinearOpJacobian, OdeEquationsImplicitSens,
     OdeSolverProblem, SensEquations, StateRefMut, Vector,
 };
@@ -31,25 +31,6 @@ pub struct ResetEvent<V: Vector> {
     pub(crate) tau: V,
     /// the values of the second-order jump, if the event has them
     pub(crate) sens2: Option<Sens2Event<V>>,
-}
-
-/// The change of the flow at a reset `y⁺ = G(y⁻, t)`: `c = G_y f⁻ + G_t - f⁺`, with `f⁻` and
-/// `f⁺` the time derivatives of the state before and after the reset. The forward and the
-/// adjoint corrections at a reset both use it.
-pub(crate) fn reset_correction<V, G>(
-    reset_op: &G,
-    t: V::T,
-    y_minus: &V,
-    f_minus: &V,
-    f_plus: &V,
-) -> V
-where
-    V: Vector,
-    G: NonLinearOpJacobian<V = V, T = V::T, C = V::C>,
-{
-    let mut c = flow_derivative(reset_op, t, y_minus, f_minus);
-    c -= f_plus;
-    c
 }
 
 impl<V: Vector> StateRefMut<'_, V> {
@@ -188,18 +169,13 @@ impl<V: Vector> StateRefMut<'_, V> {
         Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
     {
         check_sens_seed_and_atol(problem)?;
-        let root_op = problem.eqn.root().ok_or_else(|| {
-            ode_solver_error!(Other, "No root operator configured for this problem")
-        })?;
         let nbatch = problem.context().nbatch();
         if self.s.context().nbatch() != nbatch * problem.nsens_directions() {
             return Err(ode_solver_error!(StateProblemMismatch));
         }
         let (t, y, f, s) = (*self.t, &*self.y, &*self.dy, &*self.s);
         let what = "reset sensitivity correction";
-        let d = root_flow_denominator(&root_op, root_idx, t, y, f, what)?;
-        let seed = problem.sens_seed.as_ref();
-        let tau = root_time_sens(&root_op, root_idx, t, y, s, seed, &d);
+        let (d, tau) = root_time_shift(problem, root_idx, t, (y, f, s), what)?;
         let event = ResetEvent {
             y_minus: y.clone(),
             f_minus: f.clone(),

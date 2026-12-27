@@ -92,18 +92,9 @@ impl<V: Vector> StateRefMut<'_, V> {
                 "reset_event_sens2 cannot be used with a mass matrix; use reset_event_sens2_mass instead"
             ));
         }
-        self.sens2_event(
-            problem,
-            root_idx,
-            |state, sens| {
-                state.set_consistent_augmented_without_mass(sens);
-                Ok(())
-            },
-            |state, ydd| {
-                state.second_time_derivative_without_mass(problem, ydd);
-                Ok(())
-            },
-        )
+        self.sens2_event(problem, root_idx, |state, sens| {
+            Ok(state.sens_rates_without_mass(problem, sens))
+        })
     }
 
     /// The first stage of a reset with first- and second-order forward sensitivities: the values
@@ -126,12 +117,9 @@ impl<V: Vector> StateRefMut<'_, V> {
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
         LS: LinearSolver<Eqn::M>,
     {
-        self.sens2_event(
-            problem,
-            root_idx,
-            |state, sens| state.set_consistent_augmented::<LS, _, _>(problem, sens),
-            |state, ydd| state.second_time_derivative::<LS, _>(problem, ydd),
-        )
+        self.sens2_event(problem, root_idx, |state, sens| {
+            state.sens_rates::<LS, _>(problem, sens)
+        })
     }
 
     /// The second stage of a reset with first- and second-order forward sensitivities, for
@@ -147,14 +135,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         self.apply_sens2_event(
             problem,
             event,
-            |state, sens| {
-                state.set_consistent_augmented_without_mass(sens);
-                Ok(())
-            },
-            |state, ydd| {
-                state.second_time_derivative_without_mass(problem, ydd);
-                Ok(())
-            },
+            |state, sens| Ok(state.sens_rates_without_mass(problem, sens)),
             |state| state.apply_reset::<Eqn>(problem),
             |state, sens2| {
                 state.set_consistent_augmented2_without_mass(sens2);
@@ -183,21 +164,50 @@ impl<V: Vector> StateRefMut<'_, V> {
         self.apply_sens2_event(
             problem,
             event,
-            |state, sens| state.set_consistent_augmented::<LS, _, _>(problem, sens),
-            |state, ydd| state.second_time_derivative::<LS, _>(problem, ydd),
+            |state, sens| state.sens_rates::<LS, _>(problem, sens),
             |state| state.apply_reset_with_mass::<LS, Eqn>(problem),
             |state, sens2| state.set_consistent_augmented2::<LS, _, _>(problem, sens2),
         )
     }
 
-    /// The shared part of [Self::reset_event_sens2] and [Self::reset_event_sens2_mass]. The
-    /// closures make the first-order sensitivities consistent and calculate `ÿ`.
+    /// Make the first-order sensitivities consistent, and return `ÿ`.
+    fn sens_rates<LS, Eqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        sens_eqn: &mut SensEquations<'_, Eqn>,
+    ) -> Result<V, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        self.set_consistent_augmented::<LS, _, _>(problem, sens_eqn)?;
+        let mut ydd = V::zeros(self.y.len(), problem.context().clone());
+        self.second_time_derivative::<LS, _>(problem, &mut ydd)?;
+        Ok(ydd)
+    }
+
+    /// [Self::sens_rates] for equations with no mass matrix.
+    fn sens_rates_without_mass<Eqn>(
+        &mut self,
+        problem: &OdeSolverProblem<Eqn>,
+        sens_eqn: &mut SensEquations<'_, Eqn>,
+    ) -> V
+    where
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
+    {
+        self.set_consistent_augmented_without_mass(sens_eqn);
+        let mut ydd = V::zeros(self.y.len(), problem.context().clone());
+        self.second_time_derivative_without_mass(problem, &mut ydd);
+        ydd
+    }
+
+    /// The shared part of [Self::reset_event_sens2] and [Self::reset_event_sens2_mass]. `sens_rates`
+    /// is [Self::sens_rates] or [Self::sens_rates_without_mass].
     fn sens2_event<'p, Eqn>(
         &mut self,
         problem: &'p OdeSolverProblem<Eqn>,
         root_idx: usize,
-        consistent_sens: impl FnOnce(&mut Self, &mut SensEquations<'p, Eqn>) -> Result<(), DiffsolError>,
-        second_time_derivative: impl FnOnce(&Self, &mut V) -> Result<(), DiffsolError>,
+        sens_rates: impl FnOnce(&mut Self, &mut SensEquations<'p, Eqn>) -> Result<V, DiffsolError>,
     ) -> Result<ResetEvent<V>, DiffsolError>
     where
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C>,
@@ -214,11 +224,9 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         // ṡ⁻ from the equations at (y⁻, s⁻), not the interpolated ds, and ÿ⁻. `X_kl` uses all of
         // ṡ⁻ and ÿ⁻, with their algebraic parts
-        consistent_sens(self, &mut sens_eqn)?;
-        let mut ydd = V::zeros(self.y.len(), problem.context().clone());
-        second_time_derivative(self, &mut ydd)?;
+        let ydd = sens_rates(self, &mut sens_eqn)?;
 
-        // (after `consistent_sens`, which can change the algebraic part of s⁻)
+        // (after `sens_rates`, which can change the algebraic part of s⁻)
         let (mut event, d) = self.sens_event(problem, root_idx)?;
         let root_op = problem.eqn.root().expect("a root operator");
         event.sens2 = Some(Sens2Event::new(
@@ -234,15 +242,14 @@ impl<V: Vector> StateRefMut<'_, V> {
     }
 
     /// The shared part of [Self::apply_reset_event_with_sens2] and
-    /// [Self::apply_reset_event_with_sens2_mass]. The closures make the first-order
-    /// sensitivities consistent, calculate `ÿ`, reset `y` and `dy`, and make the second-order
-    /// sensitivities consistent.
+    /// [Self::apply_reset_event_with_sens2_mass]. `sens_rates` is
+    /// [Self::sens_rates] or [Self::sens_rates_without_mass], and the other closures reset `y` and
+    /// `dy`, and make the second-order sensitivities consistent.
     fn apply_sens2_event<'p, Eqn>(
         &mut self,
         problem: &'p OdeSolverProblem<Eqn>,
         mut event: ResetEvent<V>,
-        consistent_sens: impl FnOnce(&mut Self, &mut SensEquations<'p, Eqn>) -> Result<(), DiffsolError>,
-        second_time_derivative: impl FnOnce(&Self, &mut V) -> Result<(), DiffsolError>,
+        sens_rates: impl FnOnce(&mut Self, &mut SensEquations<'p, Eqn>) -> Result<V, DiffsolError>,
         reset_state: impl FnOnce(&mut Self) -> Result<(), DiffsolError>,
         consistent_sens2: impl FnOnce(
             &mut Self,
@@ -263,9 +270,7 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         let c = self.apply_sens_event(problem, &event, reset_state)?;
         // s⁺ and ṡ⁺, and ÿ⁺
-        consistent_sens(self, &mut sens_eqn)?;
-        let mut ydd_plus = V::zeros(self.y.len(), problem.context().clone());
-        second_time_derivative(self, &mut ydd_plus)?;
+        let ydd_plus = sens_rates(self, &mut sens_eqn)?;
 
         self.sens2_jump(
             problem,

@@ -2,13 +2,13 @@
 
 use crate::{
     error::DiffsolError,
-    ode_solver::adjoint::AdjointMassProjection,
-    ode_solver::root_event::{adjoint_projection, channel_output, dot, root_flow_denominator},
-    ode_solver::sensitivities_reset::reset_correction,
+    ode_solver::adjoint::{AdjointJump, AdjointMassProjection},
+    ode_solver::root_event::{
+        channel_output, dot, reset_correction, root_flow_denominator, running_cost,
+    },
     ode_solver_error, scale, AugmentedOdeEquations, AugmentedOdeEquationsImplicit, Context,
-    LinearOp, LinearOpTranspose, LinearSolver, Matrix, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpSensAdjoint, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverProblem, Op,
-    StateRef, StateRefMut, Vector,
+    LinearOpTranspose, LinearSolver, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
+    OdeEquationsImplicitAdjoint, OdeSolverProblem, Op, StateRef, StateRefMut, Vector,
 };
 use num_traits::{One, Zero};
 
@@ -76,14 +76,6 @@ impl<V: Vector> AdjointResetPlus<V> {
     }
 }
 
-/// The output `l` of `eqn` that the problem integrates (with no output function, the state).
-fn running_cost<Eqn: OdeEquations>(eqn: &Eqn, t: Eqn::T, y: &Eqn::V) -> Eqn::V {
-    match eqn.out() {
-        Some(out) => out.call(y, t),
-        None => y.clone(),
-    }
-}
-
 /// `Mᵀ x` with the mass matrix `M` of `eqn` at time `t`, or `x` with no mass matrix.
 pub(crate) fn mass_transpose_mul<Eqn>(eqn: &Eqn, t: Eqn::T, x: &Eqn::V) -> Eqn::V
 where
@@ -97,17 +89,6 @@ where
         }
         None => x.clone(),
     }
-}
-
-/// The first-order adjoint jump at a reset, for the second-order jump (see
-/// [StateRefMut::apply_adjoint_reset_mass_nu]).
-pub(crate) struct AdjointResetJump<M: Matrix, LS: LinearSolver<M>> {
-    /// the projection, factorised at the reset
-    pub(crate) projection: AdjointMassProjection<M, LS>,
-    /// the impulse `ν` on the algebraic part of `λ⁻`, or `None` with no algebraic states
-    pub(crate) nu: Option<M::V>,
-    /// the root basis vector: entry `root_idx` is `α`, and the other entries are 0
-    pub(crate) alpha: M::V,
 }
 
 impl<V: Vector> StateRefMut<'_, V> {
@@ -345,7 +326,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         root_idx: usize,
         fwd_state_minus: StateRef<'_, V>,
         plus: AdjointResetPlus<V>,
-    ) -> Result<AdjointResetJump<Eqn::M, LS>, DiffsolError>
+    ) -> Result<AdjointJump<Eqn::M, LS>, DiffsolError>
     where
         Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
         AugEqn: AugmentedOdeEquationsImplicit<Eqn>,
@@ -353,15 +334,10 @@ impl<V: Vector> StateRefMut<'_, V> {
     {
         let eqn = &problem.eqn;
         let (t, y_minus) = (fwd_state_minus.t, fwd_state_minus.y);
-        let mass = adjoint_eqn.mass().map(|m| m.matrix(t));
-        let projection = adjoint_projection::<LS, _, _>(
-            mass.as_ref(),
-            adjoint_eqn,
-            self.s,
-            t,
-            eqn.rhs().nparams(),
-        )?;
-        let (mut w, alpha) = Self::adjoint_reset_minus(
+        let nparams = eqn.rhs().nparams();
+        let projection =
+            AdjointMassProjection::<_, LS>::at::<Eqn, _>(adjoint_eqn, self.s, t, nparams)?;
+        let jump = Self::adjoint_reset_minus(
             eqn,
             root_idx,
             fwd_state_minus,
@@ -370,23 +346,9 @@ impl<V: Vector> StateRefMut<'_, V> {
             self.sg,
         )?;
         self.s.fill(V::T::zero());
-        let mut scratch = projection.scratch(self.s.context().clone());
-        projection.project_add(
-            &mut scratch,
-            &mut w,
-            self.s,
-            self.sg,
-            &eqn.rhs(),
-            y_minus,
-            t,
-        )?;
+        let jump = AdjointJump::new(projection, eqn, (t, y_minus), jump, self.s, self.sg)?;
         self.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)?;
-        let nu = projection.has_algebraic().then_some(w);
-        Ok(AdjointResetJump {
-            projection,
-            nu,
-            alpha,
-        })
+        Ok(jump)
     }
 
     /// The part of the adjoint jump that uses the equations `eqn` before the reset, with `plus`

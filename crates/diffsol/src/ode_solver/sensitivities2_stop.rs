@@ -9,7 +9,7 @@ use crate::{
     ode_solver::sensitivities2::Sens2Writer,
     ode_solver::sensitivities_stop::{write_stop_sens_out, StopSens},
     DefaultDenseMatrix, LinearSolver, NonLinearOpJacobian, OdeEquationsImplicitHessian, Op,
-    SensEquations, StateRef, Vector,
+    StateRef, Vector,
 };
 use num_traits::One;
 
@@ -62,8 +62,7 @@ where
         let (t, y) = (state.t, state.y);
         // write_stop_sens_out has checked that there is a root function
         let root = problem.eqn.root().expect("a root operator");
-        let mut sens_eqn = SensEquations::new(problem)?;
-        let (sdot, ydd) = consistent_sens_rates::<LS, _>(problem, &mut sens_eqn, state)?;
+        let (sdot, ydd) = consistent_sens_rates::<LS, _>(problem, state)?;
         let event = Sens2Event::new(
             &root,
             lanes,

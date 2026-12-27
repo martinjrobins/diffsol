@@ -724,8 +724,15 @@ where
         (checkpointer.first_t(), checkpointer.end_t())
     }
 
+    /// `true` if segment `index` starts after a reset. An earlier segment on the path always ends
+    /// at a root with a reset.
+    pub(crate) fn checkpointing_starts_after_reset(&self, index: usize) -> bool {
+        index > 0
+            || self.context.borrow().checkpointers[index].start() == crate::SegmentStart::Reset
+    }
+
     /// How segment `index` ends.
-    pub(crate) fn checkpointing_end(&self, index: usize) -> crate::SegmentEnd {
+    pub(crate) fn checkpointing_end(&self, index: usize) -> crate::SegmentEnd<Eqn::T> {
         self.context.borrow().checkpointers[index].end()
     }
 
@@ -733,9 +740,8 @@ where
     pub(crate) fn checkpointing_root_idx(&self, index: usize) -> Option<usize> {
         match self.checkpointing_end(index) {
             crate::SegmentEnd::Time => None,
-            crate::SegmentEnd::Reset(root_idx) | crate::SegmentEnd::Stop(root_idx) => {
-                Some(root_idx)
-            }
+            crate::SegmentEnd::Reset { root_idx, .. }
+            | crate::SegmentEnd::Stop { root_idx, .. } => Some(root_idx),
         }
     }
 
