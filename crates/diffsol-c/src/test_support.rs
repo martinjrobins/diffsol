@@ -459,6 +459,14 @@ pub(crate) unsafe fn assert_last_error_set() {
     );
 }
 
+/// Part of the error for a second-order solve of equations with no second derivatives; on
+/// Windows the solve is refused before that, as sensitivities are not supported there.
+pub(crate) const NO_SECOND_ORDER_ERROR: &str = if cfg!(target_os = "windows") {
+    "not supported on Windows"
+} else {
+    "second_order"
+};
+
 pub(crate) unsafe fn assert_last_error_contains(expected_substring: &str) {
     unsafe { assert_last_error_set() };
     let message_ptr = unsafe { diffsol_last_error_message() };

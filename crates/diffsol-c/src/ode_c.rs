@@ -2127,7 +2127,7 @@ mod external_dynamic_tests {
     use crate::test_support::{
         assert_last_error_contains, assert_last_error_set, clear_last_error,
         external_dynamic_fixture_path, ffi_read_tensor_vector, mass_state_deps, rhs_input_deps,
-        rhs_state_deps, LOGISTIC_X0,
+        rhs_state_deps, LOGISTIC_X0, NO_SECOND_ORDER_ERROR,
     };
 
     use super::*;
@@ -2220,11 +2220,7 @@ mod external_dynamic_tests {
                 DIFFSOL_ERR
             );
             assert!(solution.is_null());
-            assert_last_error_contains(if cfg!(target_os = "windows") {
-                "not supported on Windows"
-            } else {
-                "Second-order"
-            });
+            assert_last_error_contains(NO_SECOND_ORDER_ERROR);
             diffsol_ode_free(ode);
         }
     }
@@ -2323,7 +2319,7 @@ mod jit_tests {
         assert_close, available_jit_backends, clear_last_error, ffi_free_solution,
         ffi_read_tensor_1d, ffi_read_tensor_matrix, ffi_read_tensor_vector, find_time_window,
         hybrid_logistic_diffsl_code, hybrid_logistic_state, logistic_diffsl_code_cstring,
-        logistic_state, ASSERT_TOL, LOGISTIC_X0,
+        logistic_state, ASSERT_TOL, LOGISTIC_X0, NO_SECOND_ORDER_ERROR,
     };
     #[cfg(feature = "diffsl-llvm")]
     use crate::test_support::{hybrid_logistic_state_dr, logistic_state_dr};
@@ -2904,7 +2900,7 @@ mod jit_tests {
                 ),
                 DIFFSOL_ERR
             );
-            assert!(last_error_message().contains("second_order"));
+            assert!(last_error_message().contains(NO_SECOND_ORDER_ERROR));
             assert!(solution.is_null() && checkpoint.is_null());
 
             clear_last_error();
