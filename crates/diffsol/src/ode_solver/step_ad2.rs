@@ -124,12 +124,12 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
             });
         }
 
-        let adj = init.residual_adjoint(lambda.as_ref().y, lambda.as_ref().dy)?;
+        let adj = init.residual_adjoint(lambda)?;
         init.pull_residual(&adj, lambda.as_mut().y, p_bar);
         work.update(&rhs, y0, t0, &adj);
         mu.as_mut().y.sub_assign(work.y_term());
         p_bar2.sub_assign(work.p_term());
-        let adj_mu = init.residual_adjoint(mu.as_ref().y, mu.as_ref().dy)?;
+        let adj_mu = init.residual_adjoint(mu)?;
         init.pull_residual(&adj_mu, mu.as_mut().y, p_bar2);
 
         init.pull_init(lambda, p_bar);
@@ -510,7 +510,7 @@ pub(crate) fn check_step_vjp2_inputs<Eqn: OdeEquations>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The reference is the second-order forward sensitivities, which differentiate the same steps.
 
     use crate::{
@@ -541,8 +541,8 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_close(actual: &[f64], expected: &[f64], rtol: f64, what: &str) {
-        assert_eq!(actual.len(), expected.len());
+    pub(crate) fn assert_close(actual: &[f64], expected: &[f64], rtol: f64, what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}");
         let scale = expected.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         assert!(scale > 0.0, "{what}: the reference is zero");
         for (a, e) in actual.iter().zip(expected) {
@@ -559,7 +559,7 @@ mod tests {
     }
 
     /// Zeros like `end`, with `y` and `dy` set.
-    fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
+    pub(crate) fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
         let mut c = end
             .zeros_like_with_directions(y.context().nbatch())
             .unwrap();

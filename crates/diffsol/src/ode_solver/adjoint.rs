@@ -1094,7 +1094,7 @@ mod time_dependent_mass_tests {
 /// algebraic state ([LogisticDaeReset], [LogisticDaeRoot]). The adjoint gradients are compared
 /// with the forward sensitivities and with central finite differences.
 #[cfg(test)]
-mod mass_event_tests {
+pub(crate) mod mass_event_tests {
     use crate::{
         ode_equations::test_models::hessian_models::{
             model_problem, HessModel, LogisticDaeReset, LogisticDaeRoot, LogisticResetMass,
@@ -1133,13 +1133,13 @@ mod mass_event_tests {
             .collect()
     }
 
-    fn dgdu(nout: usize, ncols: usize) -> Dense {
+    pub(crate) fn dgdu(nout: usize, ncols: usize) -> Dense {
         Dense::from_vec(nout, ncols, weights(nout, ncols), Default::default())
     }
 
     /// Central finite differences of each entry of `f` with respect to each parameter at [P]:
     /// `[entry][param]`.
-    fn fd(f: impl Fn(&[f64]) -> Vec<f64>) -> Vec<Vec<f64>> {
+    pub(crate) fn fd(f: impl Fn(&[f64]) -> Vec<f64>) -> Vec<Vec<f64>> {
         let cols: Vec<Vec<f64>> = (0..P.len())
             .map(|j| {
                 let h = 1e-5;
@@ -1163,7 +1163,7 @@ mod mass_event_tests {
     // changes with the parameters, so the BDF loss is not smooth enough for them.
 
     /// The data loss `L(p)` from a dense solve.
-    fn data_loss<D: HessModel>(p: &[f64], t_eval: &[f64]) -> f64 {
+    pub(crate) fn data_loss<D: HessModel>(p: &[f64], t_eval: &[f64]) -> f64 {
         let problem = problem::<D>(p);
         let mut solver = problem.esdirk34::<Ls>().unwrap();
         let (ys, _) = solver.solve_dense(t_eval).unwrap();
