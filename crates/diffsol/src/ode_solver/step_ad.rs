@@ -52,6 +52,7 @@ use crate::linear_solver::solve_with_matrix;
 use crate::ode_equations::one_sided_time_derivative;
 use crate::ode_solver::adjoint_reset::AdjointResetPlus;
 use crate::ode_solver::adjoint_stop::terminal_root_correction;
+use crate::ode_solver::method::within_step;
 use crate::ode_solver::sensitivities::dense_loop;
 use crate::ode_solver::state::consistent_derivative_matrix;
 use crate::{
@@ -417,7 +418,8 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
             while let Some((i, (record, t))) = records.next_if(|(_, (r, _))| r.nsteps == k + 1) {
                 dgdu_i.copy_from_view(&dgdu_eval.column(i));
                 dgdy(*t, &record.y, &dgdu_i, &mut y_bar);
-                self.interpolate_vjp(checkpoint, *t, &y_bar, &mut cot)?;
+                let t = within_step(*t, checkpoint.as_ref().t);
+                self.interpolate_vjp(checkpoint, t, &y_bar, &mut cot)?;
             }
             self.step_vjp(checkpoint, &mut cot, &mut p_bar_steps)?;
         }
@@ -2851,6 +2853,80 @@ mod tests {
                 LogisticReset, LogisticRoot, bdf::<LS>, bdf_sens;
                 LogisticReset, LogisticRoot, tsit45, tsit45_sens;
                 LogisticDaeReset, LogisticDaeRoot, tr_bdf2::<LS>, tr_bdf2_sens;
+            }
+        }
+
+        /// A reset before the last time by no more than the roundoff is at the last time, whose
+        /// column is the state before the reset.
+        #[test]
+        fn reset_within_roundoff_of_last_time() {
+            use crate::{AdjointOdeSolverMethod, OdeSolverMethod};
+            macro_rules! within_roundoff {
+                ($($d:ty, $solver:ident, $sens:ident, $adjoint:ident;)+) => {$({
+                    let what = concat!(stringify!($d), " ", stringify!($solver));
+                    let problem = problem::<$d>(&P);
+                    // the last time changes the steps and so the root: move it until it is just
+                    // after the root
+                    let mut last = 2.1;
+                    let mut tested = 0;
+                    for i in 0..400 {
+                        let mut solver = problem.$solver::<LS>().unwrap();
+                        solver.set_stop_time(last).unwrap();
+                        let root = loop {
+                            match solver.step().unwrap() {
+                                OdeSolverStopReason::RootFound(t, _) => break t,
+                                OdeSolverStopReason::TstopReached => break last,
+                                OdeSolverStopReason::InternalTimestep => {}
+                            }
+                        };
+                        if root < last && last - root < 1e-14 {
+                            tested += 1;
+                            let t_eval = [0.3, last];
+                            let tape = check!($d, problem, $solver::<LS>, $sens, &t_eval, weight);
+                            assert!(tape.events.is_empty(), "{what}");
+                            assert_eq!(tape.t_eval(), t_eval, "{what}");
+
+                            // the column is before the reset, as for a time a little earlier
+                            let dense = |last: f64| {
+                                let mut solver = problem.$solver::<LS>().unwrap();
+                                let (ys, reason) = solver.solve_dense(&[0.3, last]).unwrap();
+                                assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
+                                assert_eq!(solver.state().t, last, "{what}");
+                                ys.column(1).into_owned().clone_as_vec()
+                            };
+                            let before = dense(last - 1e-5);
+                            assert_close(&dense(last), &before, 1e-4, what);
+
+                            // the continuous adjoint, whose last segment has no length
+                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let (path, ys, _) =
+                                solver.solve_dense_with_checkpointing(&t_eval, None).unwrap();
+                            let dgdu = weights(ys.nrows(), ys.ncols(), weight);
+                            let adjoint =
+                                problem.$adjoint::<LS, _>(path, Some(solver), Some(1)).unwrap();
+                            let (state, _) =
+                                adjoint.solve_adjoint_backwards_pass(&t_eval, &[&dgdu]).unwrap();
+                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let grad = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
+                            let adjoint_grad = state.as_ref().sg.clone_as_vec();
+                            assert_close(&adjoint_grad, &grad.clone_as_vec(), 1e-4, what);
+
+                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let (_, _, reason) = solver.solve(last).unwrap();
+                            assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
+                            if tested == 3 {
+                                break;
+                            }
+                        }
+                        last = root * (1.0 + (1 + i % 12) as f64 * f64::EPSILON);
+                    }
+                    assert_eq!(tested, 3, "{what}: no last time just after the root");
+                })+};
+            }
+            within_roundoff! {
+                LogisticReset, bdf, bdf_sens, bdf_solver_adjoint;
+                LogisticReset, esdirk34, esdirk34_sens, esdirk34_solver_adjoint;
+                LogisticDaeReset, bdf, bdf_sens, bdf_solver_adjoint;
             }
         }
 

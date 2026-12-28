@@ -27,6 +27,49 @@ pub(crate) fn tstop_roundoff<T: Scalar>(tstop: T, h: T) -> T {
     T::from_f64(100.0).unwrap() * T::EPSILON * (abs(tstop) + abs(h))
 }
 
+/// The time at which a solve to `tstop` handles a reset at `t_root`, a root of the last step: `tstop`
+/// if the root is before it by no more than the roundoff, as [OdeSolverMethod::set_stop_time] does
+/// not accept a stop time so near. A root that is not at a reset does not change.
+pub(crate) fn reset_time<'a, Eqn, S>(s: &S, t_root: Eqn::T, tstop: Eqn::T) -> Eqn::T
+where
+    Eqn: OdeEquations + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    let at_tstop = t_root < tstop && tstop - t_root <= tstop_roundoff(tstop, s.state().h);
+    if at_tstop && s.problem().eqn.reset().is_some() {
+        tstop
+    } else {
+        t_root
+    }
+}
+
+/// Move the solver back to the root `t_root` of its last step, with the time `t` of [reset_time].
+pub(crate) fn move_back_to_root<'a, Eqn, S>(
+    s: &mut S,
+    t_root: Eqn::T,
+    t: Eqn::T,
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquations + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    s.state_mut_back(t_root)?;
+    if t != t_root {
+        *s.state_mut().t = t;
+    }
+    Ok(())
+}
+
+/// `t`, or the time of the last step if that is before it: a time of [reset_time] can be after the
+/// step by the roundoff, where the solver does not interpolate.
+pub(crate) fn within_step<T: Scalar>(t: T, step_end: T) -> T {
+    if t > step_end {
+        step_end
+    } else {
+        t
+    }
+}
+
 /// Check that a vector handed to one of the `interpolate_*_inplace` methods has the same shape
 /// (batch count and length) as the state vector it is interpolating.
 /// Default for `max_steps_between_checkpoints` when the caller gives `None`.
@@ -979,17 +1022,19 @@ where
                 assert!(col == t_eval.len(), "Solver reached stop time before consuming all t_eval points, this should not happen");
                 break;
             }
-            OdeSolverStopReason::RootFound(t_root, root_idx) => {
+            OdeSolverStopReason::RootFound(t_step_root, root_idx) => {
+                let t_root = reset_time(s, t_step_root, final_time);
                 // at a stop (a root of a problem with no reset) a time at the root is the stop
                 // column, which is written after the loop (or by the caller of a staged solve)
                 let stop = s.problem().eqn.reset().is_none();
                 while col < t_eval.len()
                     && (t_eval[col] < t_root || (!stop && t_eval[col] == t_root))
                 {
-                    dense_write_out(s, ret, t_eval[col], col, tmp_nout, tmp_nstates)?;
+                    let t = within_step(t_eval[col], s.state().t);
+                    dense_write_out(s, ret, t, col, tmp_nout, tmp_nstates)?;
                     col += 1;
                 }
-                s.state_mut_back(t_root)?;
+                move_back_to_root(s, t_step_root, t_root)?;
                 if let Some(checkpointing) = checkpointing.as_mut() {
                     checkpointing.record_terminal_state(&*s);
                 }
@@ -1144,8 +1189,9 @@ where
                 write_out(s, ret_y, ret_t, tmp_nout);
                 break OdeSolverStopReason::TstopReached;
             }
-            OdeSolverStopReason::RootFound(t_root, root_idx) => {
-                s.state_mut_back(t_root)?;
+            OdeSolverStopReason::RootFound(t_step_root, root_idx) => {
+                let t_root = reset_time(s, t_step_root, final_time);
+                move_back_to_root(s, t_step_root, t_root)?;
                 if let Some(checkpointing) = checkpointing.as_mut() {
                     checkpointing.record_terminal_state(&*s);
                 }

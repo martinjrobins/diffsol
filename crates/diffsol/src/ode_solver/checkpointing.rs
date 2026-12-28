@@ -102,10 +102,11 @@ where
     /// The difference between the last two time points, or `None` if there are
     /// fewer than two time points.
     pub fn last_h(&self) -> Option<V::T> {
-        if self.ts.len() < 2 {
+        let [.., t0, t1] = self.ts[..] else {
             return None;
-        }
-        Some(self.ts[self.ts.len() - 1] - self.ts[self.ts.len() - 2])
+        };
+        // a segment after a reset at the last time has no length, and so no step
+        (t0 != t1).then(|| t1 - t0)
     }
 
     /// Replace the samples with those of a new solve from `state0` to `state1`.
