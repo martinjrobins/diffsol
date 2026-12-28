@@ -24,7 +24,7 @@ pub(crate) struct BdfStepRecord<T> {
     /// Whether the step started from a first-order initialisation of `diff` from `(y, dy)`.
     pub(crate) from_init: bool,
     /// Whether the step also solved the augmented state `s`.
-    pub(crate) with_sens: bool,
+    pub(crate) with_aug: bool,
 }
 
 /// State container for the BDF integrator. For the common state API use `as_ref` and `as_mut` methods.

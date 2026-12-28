@@ -16,9 +16,9 @@ use crate::RkState;
 use crate::SensEquations;
 use crate::Tableau;
 use crate::{
-    ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, Context, DefaultDenseMatrix,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, DefaultDenseMatrix,
     DenseMatrix, ExplicitRkConfig, OdeEquations, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
-    Op, StateRef, StateRefMut, Vector,
+    Op, StateRef, StateRefMut,
 };
 use log::debug;
 use num_traits::{One, ToPrimitive};
@@ -430,14 +430,13 @@ where
     ) -> Result<(), DiffsolError> {
         self.check_step_differentiable()?;
         let step = self.rk.vjp_check_inputs(end, cotangent, p_bar)?;
-        self.rk.vjp_start(step, end, cotangent, p_bar);
+        self.rk.vjp_start(step, cotangent, p_bar);
         // the stages of step(), in reverse: each is explicit, so its transposed solve is
         // w = k_bar, as vjp_stage_rhs gives it
         for i in (1..self.rk.tableau().s()).rev() {
             self.rk.vjp_stage_rhs(i, cotangent);
-            self.rk
-                .vjp_stage_value(i, end, cotangent.y.context().nbatch());
-            self.rk.vjp_stage_inputs(i, step, cotangent, p_bar, None);
+            self.rk.vjp_stage_value(i, end);
+            self.rk.vjp_stage_inputs(i, step, cotangent, p_bar);
         }
         self.rk.vjp_finish(step, cotangent);
         Ok(())
@@ -475,18 +474,16 @@ where
         let (step, mut work) = self
             .rk
             .vjp2_check_inputs(end, (lambda, p_bar), (mu, p_bar2))?;
-        self.rk.vjp_start(step, end, lambda, p_bar);
-        self.rk.vjp_start(step, end, mu, p_bar2);
-        let (lanes, lanes2) = (lambda.y.context().nbatch(), mu.y.context().nbatch());
+        self.rk.vjp_start(step, lambda, p_bar);
+        self.rk.vjp_start(step, mu, p_bar2);
         for i in (1..self.rk.tableau().s()).rev() {
+            self.rk.vjp_stage_value(i, end);
             self.rk.vjp_stage_rhs(i, lambda);
-            self.rk.vjp_stage_value(i, end, lanes);
-            self.rk.vjp_stage_inputs(i, step, lambda, p_bar, None);
+            self.rk.vjp_stage_inputs(i, step, lambda, p_bar);
             self.rk
-                .vjp2_stage_forcing(i, step, end, lambda, mu, &mut work);
+                .vjp2_stage_forcing(i, step, end, lambda, (&mut *mu, &mut *p_bar2), &mut work);
             self.rk.vjp_stage_rhs(i, mu);
-            self.rk.vjp_stage_value(i, end, lanes2);
-            self.rk.vjp_stage_inputs(i, step, mu, p_bar2, Some(&work));
+            self.rk.vjp_stage_inputs(i, step, mu, p_bar2);
         }
         self.rk.vjp_finish(step, lambda);
         self.rk.vjp_finish(step, mu);

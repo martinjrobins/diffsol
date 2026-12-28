@@ -1922,7 +1922,7 @@ where
             h: self.state.h,
             order: self.state.order,
             from_init: self.state.h_init.is_some(),
-            with_sens: self.s_op.is_some(),
+            with_aug: self.s_op.is_some(),
             h_end: self.state.h,
         });
         self.state.h_init = None;
@@ -2169,7 +2169,7 @@ where
     ) -> Result<(), DiffsolError> {
         self.vjp_fold_in(step, end, c);
         let mut rhs_jacobian_at_end = self.vjp_start_jacobian(step, end)?;
-        self.vjp_corrector_solve(end, None, c, &mut rhs_jacobian_at_end)?;
+        self.vjp_corrector_solve(end, &c.y, &mut c.dy, &mut rhs_jacobian_at_end)?;
         self.vjp_inputs(step, end, c, p_bar);
         Ok(())
     }
@@ -2226,18 +2226,15 @@ where
         Ok(rhs_jacobian_at_end)
     }
 
-    /// Solve the corrector's transposed equation `(M - c J)^T w = b` for `w`, in `c.dy`, with `b`
-    /// the right-hand side `rhs`, or `c.y` if `None`.
+    /// Solve the corrector's transposed equation `(M - c J)^T w = rhs` for `w`.
     fn vjp_corrector_solve(
         &mut self,
         end: &BdfState<Eqn::V, M>,
-        rhs: Option<&Eqn::V>,
-        c: &mut BdfState<Eqn::V, M>,
+        rhs: &Eqn::V,
+        w: &mut Eqn::V,
         rhs_jacobian_at_end: &mut bool,
     ) -> Result<(), DiffsolError> {
         let step_c = self.op.as_ref().unwrap().c;
-        let rhs = rhs.unwrap_or(&c.y);
-        let w = &mut c.dy;
         solve_with_jacobian_updates(
             self,
             &[
@@ -2345,7 +2342,7 @@ where
     ) -> Result<(), DiffsolError> {
         let step = self.vjp_check_inputs(end, lambda, p_bar)?;
         self.vjp_check_inputs(end, mu, p_bar2)?;
-        check_step_vjp2_inputs(self.ode_problem, &end.s, step.with_sens, &lambda.y, &mu.y)?;
+        check_step_vjp2_inputs(self.ode_problem, &end.s, step.with_aug, &lambda.y, &mu.y)?;
         let mut work = Vjp2Work::take(&mut self.vjp2_work, self.ode_problem, &lambda.y)?;
         work.sens_mut().copy_from(&end.s);
 
@@ -2354,7 +2351,7 @@ where
             self.vjp_fold_in(step, end, lambda);
             self.vjp_fold_in(step, end, mu);
             let mut at_end = self.vjp_start_jacobian(step, end)?;
-            self.vjp_corrector_solve(end, None, lambda, &mut at_end)?;
+            self.vjp_corrector_solve(end, &lambda.y, &mut lambda.dy, &mut at_end)?;
 
             // The sensitivities' corrector depends on y through its Jacobian and f_p, which adds
             // to the cotangent of y. This is not a cotangent of the correction d, so it goes
@@ -2362,10 +2359,10 @@ where
             work.update(&self.ode_problem.eqn.rhs(), &end.y, end.t, &lambda.dy);
             let step_c = self.op.as_ref().unwrap().c;
             let one = Eqn::T::one();
-            let mut rhs = mu.y.clone();
-            rhs.axpy(-step_c, work.y_term(), one);
             p_bar2.axpy(-step_c, work.p_term(), one);
-            self.vjp_corrector_solve(end, Some(&rhs), mu, &mut at_end)?;
+            let rhs = work.y_term_mut();
+            rhs.axpy(one, &mu.y, -step_c);
+            self.vjp_corrector_solve(end, rhs, &mut mu.dy, &mut at_end)?;
 
             self.vjp_inputs(step, end, lambda, p_bar);
             self.vjp_inputs(step, end, mu, p_bar2);

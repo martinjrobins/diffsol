@@ -17,7 +17,7 @@ pub(crate) struct RkStepRecord<T> {
     /// starts with, a later `set_stop_time` does not change it.
     pub(crate) h: T,
     /// Whether the step also solved the augmented state `s`, whose increments are in `sdiff`.
-    pub(crate) with_sens: bool,
+    pub(crate) with_aug: bool,
 }
 
 /// State container for the Runge-Kutta solvers. For the common state API use `as_ref` and `as_mut` methods.
@@ -31,7 +31,7 @@ where
     M: DenseMatrix<T = V::T, V = V>,
 {
     pub(crate) diff: M,
-    /// The stage increments of `s`, if the solver solves for it.
+    /// The stage increments of `s`, up to date only if the last step solved it.
     pub(crate) sdiff: M,
     pub(crate) y: V,
     pub(crate) dy: V,

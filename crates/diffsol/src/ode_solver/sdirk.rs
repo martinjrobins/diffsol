@@ -12,8 +12,8 @@ use crate::RkState;
 use crate::Tableau;
 use crate::{
     nonlinear_solver::NonLinearSolver, op::sdirk::SdirkCallable, AugmentedOdeEquations,
-    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, Context, Convergence,
-    DefaultDenseMatrix, DenseMatrix, JacobianUpdate, Matrix, NoLineSearch, OdeEquationsImplicit,
+    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, Convergence, DefaultDenseMatrix,
+    DenseMatrix, JacobianUpdate, Matrix, NoLineSearch, OdeEquationsImplicit,
     OdeEquationsImplicitAdjoint, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
     OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, SensEquations, StateRef, StateRefMut,
     Vector,
@@ -948,13 +948,14 @@ where
 
         // a closure, so we can use `?` within and h is still put back afterwards
         let result = (|| -> Result<(), DiffsolError> {
-            self.rk.vjp_start(step, end, cotangent, p_bar);
+            self.rk.vjp_start(step, cotangent, p_bar);
             let mut rhs_jacobian_at_end = self.vjp_start_jacobian(step.h, end)?;
             // the stages of step(), in reverse
             let start = if self.rk.skip_first_stage() { 1 } else { 0 };
             for i in (start..self.rk.tableau().s()).rev() {
+                self.vjp_stage_setup(i, end);
                 self.vjp_stage_solve(i, step, end, cotangent, &mut rhs_jacobian_at_end)?;
-                self.rk.vjp_stage_inputs(i, step, cotangent, p_bar, None);
+                self.rk.vjp_stage_inputs(i, step, cotangent, p_bar);
             }
             self.rk.vjp_finish(step, cotangent);
             Ok(())
@@ -1011,6 +1012,13 @@ where
         Ok(rhs_jacobian_at_end)
     }
 
+    /// Set stage `i` up for [Self::vjp_stage_solve] as the forward solve did, at its value
+    /// `Y_i = phi + gamma K_i`, taken as `phi` with a zero increment.
+    fn vjp_stage_setup(&mut self, i: usize, end: &RkState<Eqn::V, M>) {
+        let y_i = self.rk.vjp_stage_value(i, end);
+        self.op.as_ref().unwrap().set_phi_direct(y_i);
+    }
+
     /// Solve stage `i`'s transposed equation `(M - gamma h J_i)^T w = k_bar` for the cotangent `c`,
     /// with the current Newton matrix as a preconditioner.
     fn vjp_stage_solve(
@@ -1022,13 +1030,7 @@ where
         rhs_jacobian_at_end: &mut bool,
     ) -> Result<(), DiffsolError> {
         let h = step.h;
-        let lanes = c.y.context().nbatch();
         let t_i = self.rk.vjp_stage_time(i, step);
-        // set the stage up as the forward solve did, at its value Y_i = phi + gamma K_i,
-        // taken as phi with a zero increment
-        let y_i = self.rk.vjp_stage_value(i, end, lanes);
-        self.op.as_ref().unwrap().set_phi_direct(y_i);
-
         solve_with_jacobian_updates(
             self,
             &[
@@ -1051,7 +1053,7 @@ where
             |s, state| match state {
                 SolverState::SecondConvergenceFail => {
                     *rhs_jacobian_at_end = false;
-                    let y_i = s.rk.vjp_stage_value(i, end, lanes).clone();
+                    let y_i = s.rk.vjp_y_i.clone();
                     s.refresh_jacobian_at(h, state, Some((&y_i, t_i)))
                 }
                 _ if *rhs_jacobian_at_end => Ok(false),
@@ -1090,17 +1092,24 @@ where
         self.op.as_ref().unwrap().set_h(step.h);
         // as for step_vjp, h is put back also after an error
         let result = (|| -> Result<(), DiffsolError> {
-            self.rk.vjp_start(step, end, lambda, p_bar);
-            self.rk.vjp_start(step, end, mu, p_bar2);
+            self.rk.vjp_start(step, lambda, p_bar);
+            self.rk.vjp_start(step, mu, p_bar2);
             let mut at_end = self.vjp_start_jacobian(step.h, end)?;
             let start = if self.rk.skip_first_stage() { 1 } else { 0 };
             for i in (start..self.rk.tableau().s()).rev() {
+                self.vjp_stage_setup(i, end);
                 self.vjp_stage_solve(i, step, end, lambda, &mut at_end)?;
-                self.rk.vjp_stage_inputs(i, step, lambda, p_bar, None);
-                self.rk
-                    .vjp2_stage_forcing(i, step, end, lambda, mu, &mut work);
+                self.rk.vjp_stage_inputs(i, step, lambda, p_bar);
+                self.rk.vjp2_stage_forcing(
+                    i,
+                    step,
+                    end,
+                    lambda,
+                    (&mut *mu, &mut *p_bar2),
+                    &mut work,
+                );
                 self.vjp_stage_solve(i, step, end, mu, &mut at_end)?;
-                self.rk.vjp_stage_inputs(i, step, mu, p_bar2, Some(&work));
+                self.rk.vjp_stage_inputs(i, step, mu, p_bar2);
             }
             self.rk.vjp_finish(step, lambda);
             self.rk.vjp_finish(step, mu);

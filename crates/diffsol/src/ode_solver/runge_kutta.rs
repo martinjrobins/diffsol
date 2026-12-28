@@ -37,8 +37,6 @@ use std::ops::{MulAssign, SubAssign};
 /// back, and serves as a third: a scratch vector for the stage solve, then `-J^T w`.
 #[derive(Clone)]
 struct RkVjpWork<V> {
-    /// The value of the current stage, with the lanes of the state.
-    y_i: V,
     /// The solution `w` of the current stage's transposed solve.
     w: V,
     /// `-f_p^T w` at the current stage.
@@ -88,6 +86,8 @@ where
     /// Work vectors for pulling a cotangent back through a step, keyed by the lane count of the
     /// cotangents.
     vjp_work: HashMap<usize, RkVjpWork<Eqn::V>>,
+    /// The value of the stage being pulled back, set by [Self::vjp_stage_value].
+    pub(crate) vjp_y_i: Eqn::V,
     /// The second-order terms of the stages for [crate::StepVjp2], for the last number of losses.
     pub(crate) vjp2_work: Option<Vjp2Work<Eqn::V>>,
     /// Column `i` holds the coefficients of stage `i`'s value relative to the end of the step,
@@ -131,6 +131,7 @@ where
             out_error: self.out_error.clone(),
             sens_error: self.sens_error.clone(),
             sens_out_error: self.sens_out_error.clone(),
+            vjp_y_i: self.vjp_y_i.clone(),
             vjp_work: HashMap::new(),
             vjp2_work: None,
             vjp_stage_value_coeffs: self.vjp_stage_value_coeffs,
@@ -220,6 +221,7 @@ where
             out_error,
             sens_error: None,
             sens_out_error: None,
+            vjp_y_i: Eqn::V::zeros(problem.eqn.rhs().nstates(), ctx.clone()),
             vjp_work: HashMap::new(),
             vjp2_work: None,
             vjp_stage_value_coeffs: Self::stage_coeffs_from_end(&tableau),
@@ -1138,7 +1140,7 @@ where
         self.old_state.last_step = Some(RkStepRecord {
             t0: self.state.t,
             h,
-            with_sens: self.has_aug,
+            with_aug: self.has_aug,
         });
         self.old_state.t = self.state.t + h;
         self.old_state.h = new_h;
@@ -1600,14 +1602,13 @@ where
         Ok(())
     }
 
-    /// Start pulling the cotangent `c` at `end` back through the step `step` that ended there:
+    /// Start pulling the cotangent `c` back through the step `step`, from the end of the step:
     /// fold the cotangents of the step's outputs into those of the stage increments, `c.diff`
     /// (added to what it holds, the cotangent of the increments themselves, as from
     /// [Self::interpolate_vjp]), with `c.y` left as the cotangent of the start of the step.
     pub(crate) fn vjp_start(
         &mut self,
         step: RkStepRecord<Eqn::T>,
-        end: &RkState<Eqn::V, M>,
         c: &mut RkState<Eqn::V, M>,
         p_bar: &Eqn::V,
     ) {
@@ -1620,7 +1621,6 @@ where
             .or_insert_with(|| {
                 let state = |v: &Eqn::V| Eqn::V::zeros(v.len(), v.context().clone());
                 RkVjpWork {
-                    y_i: state(&end.y),
                     w: state(&c.y),
                     fpt_w: state(p_bar),
                 }
@@ -1653,37 +1653,31 @@ where
 
     /// The value `Y_i` of stage `i` of the step that ended at `end`, which the forward step
     /// evaluated f at, for [Self::vjp_stage_inputs]. It is taken relative to the end of the step
-    /// so that y0 is never formed. `lanes` is the lane count of the cotangent.
-    pub(crate) fn vjp_stage_value(
-        &mut self,
-        i: usize,
-        end: &RkState<Eqn::V, M>,
-        lanes: usize,
-    ) -> &Eqn::V {
-        let work = self.vjp_work.get_mut(&lanes).unwrap();
-        work.y_i.copy_from(&end.y);
+    /// so that y0 is never formed.
+    pub(crate) fn vjp_stage_value(&mut self, i: usize, end: &RkState<Eqn::V, M>) -> &Eqn::V {
+        let y_i = &mut self.vjp_y_i;
+        y_i.copy_from(&end.y);
         end.diff.gemv_cols(
             0,
             self.tableau.s(),
             Eqn::T::one(),
             self.vjp_stage_value_coeffs.as_col_slice(i),
             Eqn::T::one(),
-            &mut work.y_i,
+            y_i,
         );
-        &work.y_i
+        y_i
     }
 
     /// Pull the solution `w` of stage `i`'s transposed solve back through `h f(Y_i, t_i; p)`,
     /// with `Y_i` as [Self::vjp_stage_value] last computed it: to the earlier stages'
     /// increments and the start of the step through `Y_i`, and to the parameters, added to
-    /// `p_bar`. With `second`, the terms of [Self::vjp2_stage_forcing] are added.
+    /// `p_bar`.
     pub(crate) fn vjp_stage_inputs(
         &mut self,
         i: usize,
         step: RkStepRecord<Eqn::T>,
         c: &mut RkState<Eqn::V, M>,
         p_bar: &mut Eqn::V,
-        second: Option<&Vjp2Work<Eqn::V>>,
     ) {
         let one = Eqn::T::one();
         let h = step.h;
@@ -1693,15 +1687,11 @@ where
 
         // Y_i depends on y0 and the earlier increments with cotangent h J_i^T w, and p with
         // cotangent h f_p^T w. The ops give the negated transposes; c.dy holds -J_i^T w
-        rhs.jac_transpose_mul_inplace(&work.y_i, t_i, &work.w, &mut c.dy);
-        if let Some(second) = second {
-            c.dy.axpy(one, second.y_term(), one);
-            p_bar.axpy(-h, second.p_term(), one);
-        }
+        rhs.jac_transpose_mul_inplace(&self.vjp_y_i, t_i, &work.w, &mut c.dy);
         c.y.axpy(-h, &c.dy, one);
         c.diff
             .ger_cols(0, i, -h, self.tableau.stage_coeffs(i), &c.dy);
-        rhs.sens_transpose_mul_inplace(&work.y_i, t_i, &work.w, &mut work.fpt_w);
+        rhs.sens_transpose_mul_inplace(&self.vjp_y_i, t_i, &work.w, &mut work.fpt_w);
         p_bar.axpy(-h, &work.fpt_w, one);
     }
 
@@ -1744,26 +1734,27 @@ where
     ) -> Result<(RkStepRecord<Eqn::T>, Vjp2Work<Eqn::V>), DiffsolError> {
         let step = self.vjp_check_inputs(end, lambda, p_bar)?;
         self.vjp_check_inputs(end, mu, p_bar2)?;
-        check_step_vjp2_inputs(self.problem, &end.s, step.with_sens, &lambda.y, &mu.y)?;
+        check_step_vjp2_inputs(self.problem, &end.s, step.with_aug, &lambda.y, &mu.y)?;
         let work = Vjp2Work::take(&mut self.vjp2_work, self.problem, &lambda.y)?;
         Ok((step, work))
     }
 
-    /// The second-order terms of stage `i`, after the stage's transposed solve for `lambda`:
-    /// calculate `-(D f_y^T) w` and `-(D f_p^T) w` in `work`, with `D` the derivative along the
-    /// stage's sensitivities `(S_i, v)`, and add the first (through `Y_i`, by `a_ii h`) to the
-    /// right-hand side of the stage's solve for `mu`.
+    /// Add the second-order terms of stage `i` to `mu` and `p_bar2`, between the stage's pull back
+    /// of `lambda` and its transposed solve for `mu`. The terms are `h (D f_y^T) w` and
+    /// `h (D f_p^T) w`, with `w` the stage's solution for `lambda` and `D` the derivative along the
+    /// stage's sensitivities `(S_i, v)`. The first is a cotangent of `Y_i`, which depends on y0
+    /// and on the increments up to that of the stage itself.
     pub(crate) fn vjp2_stage_forcing(
         &self,
         i: usize,
         step: RkStepRecord<Eqn::T>,
         end: &RkState<Eqn::V, M>,
         lambda: &RkState<Eqn::V, M>,
-        mu: &mut RkState<Eqn::V, M>,
+        (mu, p_bar2): (&mut RkState<Eqn::V, M>, &mut Eqn::V),
         work: &mut Vjp2Work<Eqn::V>,
     ) {
         let one = Eqn::T::one();
-        let first = &self.vjp_work[&lambda.y.context().nbatch()];
+        let w = &self.vjp_work[&lambda.y.context().nbatch()];
         let s_i = work.sens_mut();
         s_i.copy_from(&end.s);
         end.sdiff.gemv_cols(
@@ -1775,12 +1766,15 @@ where
             s_i,
         );
         let t_i = self.vjp_stage_time(i, step);
-        work.update(&self.problem.eqn.rhs(), &first.y_i, t_i, &first.w);
+        work.update(&self.problem.eqn.rhs(), &self.vjp_y_i, t_i, &w.w);
+        let h = step.h;
+        p_bar2.axpy(-h, work.p_term(), one);
+        mu.y.axpy(-h, work.y_term(), one);
+        mu.diff
+            .ger_cols(0, i, -h, self.tableau.stage_coeffs(i), work.y_term());
         let a_ii = self.tableau.a(i, i);
         if a_ii != Eqn::T::zero() {
-            mu.diff
-                .column_mut(i)
-                .axpy(-a_ii * step.h, work.y_term(), one);
+            mu.diff.column_mut(i).axpy(-a_ii * h, work.y_term(), one);
         }
     }
 }
