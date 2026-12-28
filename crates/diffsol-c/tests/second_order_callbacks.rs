@@ -134,10 +134,10 @@ fn single_precision_matches_analytical_second_derivatives() {
         .unwrap();
     let expected = exact(1.0);
     for (sens2, (k, l)) in solution.get_sens2().unwrap().iter().zip(upper_pairs(2)) {
-        for i in 0..2 {
+        for (i, second) in expected.second.iter().enumerate() {
             let actual = f64::from(*sens2.index::<f32>([i, 0, 0]).unwrap());
             let label = format!("f32 out {i} pair ({k}, {l})");
-            check(actual, expected.second[i][k][l], 5e-3, &label);
+            check(actual, second[k][l], 5e-3, &label);
         }
     }
 }
