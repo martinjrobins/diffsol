@@ -170,6 +170,10 @@ The functions are in these modules of the crate documentation:
   [ode_solver_type_c](https://docs.rs/diffsol-c/latest/diffsol_c/ode_solver_type_c/index.html)
   and [jit_c](https://docs.rs/diffsol-c/latest/diffsol_c/jit_c/index.html): the enum values,
   their names, and their checks.
+- [adjoint_checkpoint_c](https://docs.rs/diffsol-c/latest/diffsol_c/adjoint_checkpoint_c/index.html):
+  free the checkpoint of an adjoint solve.
+- [adjoint2_checkpoint_c](https://docs.rs/diffsol-c/latest/diffsol_c/adjoint2_checkpoint_c/index.html):
+  free the checkpoint of a second-order adjoint solve.
 - [tensor_c](https://docs.rs/diffsol-c/latest/diffsol_c/tensor_c/index.html): read and
   free `Tensor` data.
 - [error_c](https://docs.rs/diffsol-c/latest/diffsol_c/error_c/index.html): get and clear the
@@ -281,6 +285,52 @@ The DiffSL constructors (`diffsol_ode_new_jit`, `diffsol_ode_new_external` and `
 
 The solve is the same as in the callbacks example.
 
+## Example: second derivatives
+
+The example
+[logistic_second_order.c](https://github.com/martinjrobins/diffsol/blob/main/examples/diffsol-c-logistic/c/logistic_second_order.c)
+calculates the gradient and the Hessian of a loss with respect to the parameters. The library
+must have an LLVM backend (`diffsl-llvm*`), because the other backends do not compile second
+derivatives. Set the last argument of `diffsol_ode_new_jit` (`second_order`) to 1:
+
+```c
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_second_order.c:create}}
+```
+
+Then solve forward, and solve backward with the derivatives of the loss with respect to the
+outputs:
+
+```c
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_second_order.c:solve}}
+```
+
+`diffsol_ode_solve_continuous_adjoint2` gives the same for the integral of each output, and
+`diffsol_ode_solve_fwd_sens2` gives the second-order sensitivities of the outputs (read them with
+`diffsol_solution_wrapper_get_sens2`).
+
+### Second derivatives of C callbacks
+
+Equations from C callbacks can also give second derivatives. This does not need LLVM. The example
+[logistic_callbacks_second_order.c](https://github.com/martinjrobins/diffsol/blob/main/examples/diffsol-c-logistic/c/logistic_callbacks_second_order.c)
+calculates the same gradient and Hessian. For the right-hand side \\(F(x, p, t)\\), the adjoint needs
+the two callbacks below. It also needs `init_sens_hess_adjoint` for the initial state, and the
+equivalent callbacks of the `out`, `root` and `reset` functions, if the model has them.
+
+```c
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_second_order.c:callbacks}}
+```
+
+Put them in the descriptor, together with the first derivatives:
+
+```c
+{{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_second_order.c:create}}
+```
+
+The solve is the same as with DiffSL. The second-order forward sensitivities
+(`diffsol_ode_solve_fwd_sens2`) need the `*_hess` callbacks. If a solve needs a callback that is
+not given, the error gives its name. If a function is linear, its Hessian callbacks must write
+zeros.
+
 ## Run the examples
 
 Build the library, then compile and run an example. On Linux and macOS:
@@ -294,7 +344,8 @@ cc examples/diffsol-c-logistic/c/logistic_diffsl_jit.c -I target/debug/include \
 
 The script `examples/diffsol-c-logistic/c/run_examples.sh` compiles and runs the examples
 against a Cargo build. It runs the JIT example only if the library has a JIT backend, and also
-runs it with LLVM if the library has LLVM. It compiles and runs the CUDA example with `nvcc` if
+runs it with LLVM if the library has LLVM. It runs the DiffSL second-order example only if the
+library has LLVM. It compiles and runs the CUDA example with `nvcc` if
 the library has the `cuda` feature (not on Windows). The CI runs it on Linux, macOS and Windows
 (in Git Bash, with MSVC), and on a GPU runner with the `cuda` feature.
 

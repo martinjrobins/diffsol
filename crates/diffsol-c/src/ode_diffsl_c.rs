@@ -290,6 +290,11 @@ pub unsafe extern "C" fn diffsol_ode_new_external_dynamic(
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
 /// Construct a JIT-backed ODE wrapper from DiffSL source code.
 ///
+/// If `second_order` is 1, the second derivatives are also compiled, for
+/// `diffsol_ode_solve_fwd_sens2`, `diffsol_ode_solve_adjoint2_fwd` and
+/// `diffsol_ode_solve_continuous_adjoint2`. Only the LLVM backend supports it. If it is 0, these
+/// functions return an error.
+///
 /// # Safety
 /// `code` must be null or a valid, null-terminated string during this call. The function rejects a
 /// null `code`, code that is not UTF-8, and enum values that are not valid.
@@ -300,6 +305,7 @@ pub unsafe extern "C" fn diffsol_ode_new_jit(
     matrix_type: i32,
     linear_solver: i32,
     ode_solver: i32,
+    second_order: i32,
 ) -> *mut OdeWrapper {
     // SAFETY: the caller guarantees that `code` is a valid, null-terminated string
     let args = unsafe { parse_ode_new_jit_args(code, matrix_type, linear_solver, ode_solver) };
@@ -313,6 +319,14 @@ pub unsafe extern "C" fn diffsol_ode_new_jit(
             return ptr::null_mut();
         }
     };
+    let second_order = match second_order {
+        0 => false,
+        1 => true,
+        _ => {
+            c_invalid_arg!("second_order must be 0 or 1");
+            return ptr::null_mut();
+        }
+    };
     let scalar_type = ScalarType::F64;
     match OdeWrapper::new_jit(
         &code,
@@ -321,6 +335,7 @@ pub unsafe extern "C" fn diffsol_ode_new_jit(
         matrix_type,
         linear_solver,
         ode_solver,
+        second_order,
     ) {
         Ok(ode) => Box::into_raw(Box::new(ode)),
         Err(err) => {

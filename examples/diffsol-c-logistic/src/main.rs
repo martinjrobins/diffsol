@@ -22,6 +22,7 @@ fn main() {
         MatrixType::NalgebraDense,
         LinearSolverType::Default,
         OdeSolverType::Bdf,
+        false,
     )
     .unwrap();
     // ANCHOR_END: create_wrapper

@@ -1184,6 +1184,34 @@ impl Tensor {
         self.layout = self.layout.truncate_axis(axis, len);
         self
     }
+    /// Split a `[n, ninner * ngroups * nbatch]` array into `ngroups` arrays
+    /// `[n, ninner, nbatch]`. Lane `b * ngroups * ninner + i * ninner + k` is `[:, k, b]` of
+    /// array `i`. There is no copy: the arrays share the data.
+    ///
+    /// # Panics
+    /// If the number of lanes is not a multiple of `ninner * ngroups`.
+    pub(crate) fn split_lanes(self, ninner: usize, ngroups: usize) -> Vec<Self> {
+        let (&[n, nlanes], &[row, lane]) = (self.shape(), self.strides()) else {
+            panic!("split_lanes needs a [n, nlanes] array");
+        };
+        let stride = ninner * ngroups;
+        assert_eq!(nlanes % stride, 0, "{nlanes} lanes, in groups of {stride}");
+        let (shape, strides) = ([n, ninner, nlanes / stride], [row, lane, stride * lane]);
+        let owner = Arc::new(self._owner);
+        (0..ngroups)
+            .map(|i| {
+                // the lanes of group `i` are in the old layout: the last one is
+                // `(nbatch - 1) * stride + i * ninner + ninner - 1 < nlanes`
+                let ptr = self.layout.ptr.wrapping_add(i * ninner * lane);
+                let layout = RawLayout::valid(ptr, &shape, &strides, self.layout.dtype)
+                    .on_device(self.layout.device);
+                Self {
+                    layout,
+                    _owner: Box::new(owner.clone()),
+                }
+            })
+            .collect()
+    }
     /// A reference to the value at `index`, with one value for each axis, for example
     /// `tensor.index::<f64>([0, i, 0])`. The scalar type must be `T`.
     ///
@@ -1905,6 +1933,29 @@ mod tests {
             all_values(&tensor),
             vec![0.0, 1.0, 2.0, 3.0, 6.0, 7.0, 8.0, 9.0]
         );
+    }
+
+    #[test]
+    fn split_lanes_gives_one_array_for_each_group() {
+        // the value is `100 * lane + row`, for 2 batch lanes, 3 groups and 4 inner lanes
+        let (n, ninner, ngroups, nbatch) = (2, 4, 3, 2);
+        let nlanes = ninner * ngroups * nbatch;
+        let values: Vec<f64> = (0..nlanes)
+            .flat_map(|lane| (0..n).map(move |row| (100 * lane + row) as f64))
+            .collect();
+        let arrays = Tensor::from_vec(values, &[n, nlanes]).split_lanes(ninner, ngroups);
+        assert_eq!(arrays.len(), ngroups);
+        for (i, array) in arrays.into_iter().enumerate() {
+            // (each array keeps the data alive after the others are dropped)
+            assert_eq!(array.shape(), &[n, ninner, nbatch]);
+            for b in 0..nbatch {
+                for k in 0..ninner {
+                    let lane = b * ngroups * ninner + i * ninner + k;
+                    let expected = [(100 * lane) as f64, (100 * lane + 1) as f64];
+                    assert_eq!(array.column::<f64>(&[k, b]).unwrap(), expected);
+                }
+            }
+        }
     }
 
     #[test]

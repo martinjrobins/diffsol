@@ -434,6 +434,16 @@ where
         }
     }
 
+    /// True if [Self::interpolate] and [Self::interpolate_sens] can need a solver, to rebuild the
+    /// solution between two checkpoints.
+    ///
+    /// The solution between one pair of checkpoints is always in memory. Thus a solver is not
+    /// necessary if there are only two checkpoints, for example for a solve with no more steps
+    /// than `max_steps_between_checkpoints`.
+    pub fn needs_solver(&self) -> bool {
+        self.checkpoints.len() > 2
+    }
+
     pub fn first_checkpoint(&self) -> &State {
         &self.checkpoints[0]
     }
@@ -785,6 +795,7 @@ mod tests {
             checkpoints,
             Some(segment),
         );
+        assert!(checkpointer.needs_solver());
         let mut y = soln.solution_points.last().unwrap().state.clone();
         checkpointer
             .interpolate::<NoCheckpointingSolver<_, _>>(None, checkpointer.last_t(), &mut y)
@@ -800,6 +811,27 @@ mod tests {
                 .interpolate(Some(&mut solver), point.t, &mut y)
                 .unwrap();
             y.assert_eq_norm(&point.state, &problem.atol, problem.rtol, 10.0);
+        }
+    }
+
+    /// With only two checkpoints, all the solution is in memory.
+    #[test]
+    fn two_checkpoints_do_not_need_a_solver() {
+        type M = NalgebraMat<f64>;
+        type LS = NalgebraLU<f64>;
+        let (problem, soln) = robertson::<M>(false);
+        let (path, _, ts, _) = problem
+            .bdf::<LS>()
+            .unwrap()
+            .solve_with_checkpointing(1.0, None)
+            .unwrap();
+        assert_eq!(path.len(), 1);
+        assert!(!path[0].needs_solver());
+        let mut y = soln.solution_points[0].state.clone();
+        for t in ts {
+            path[0]
+                .interpolate::<NoCheckpointingSolver<_, _>>(None, t, &mut y)
+                .unwrap();
         }
     }
 

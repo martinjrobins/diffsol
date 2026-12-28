@@ -9,6 +9,7 @@ use crate::{
         sens_equations::ParamTerm,
     },
     ode_solver::sensitivities::{dense_loop, write_channels},
+    ode_solver::solution::{Solution, SolutionMode},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Bdf, Context,
     DefaultDenseMatrix, DefaultSolver, DenseMatrix, ExplicitRk, LinearSolver, MatrixCommon,
     NonLinearOp, NonLinearOpJacobian, OdeEquationsImplicitHessian, OdeSolverProblem,
@@ -85,32 +86,23 @@ where
         let mut ret_sens2 =
             vec![ctx.dense_mat_zeros::<Eqn::V>(nrows, t_eval.len()); lanes.npairs()];
         let mut out = Sens2Writer::new(problem, sens_eqn, lanes);
-        let nstates = problem.eqn.rhs().nstates();
-        let mut y = Eqn::V::zeros(nstates, ctx.clone());
-        let mut s = Eqn::V::zeros(nstates, sens_eqn.aug_context().clone());
-        let mut w = lanes.zeros(nstates);
-
-        let write = |solver: &Self, t, col| {
-            solver.interpolate_inplace(t, &mut y)?;
-            solver.interpolate_sens_inplace(t, &mut s)?;
-            solver.interpolate_sens2_inplace(t, &mut w)?;
-            out.write(
-                solver.sens2_eqn().lanes(),
-                (&y, &s, &w),
-                t,
-                col,
-                &mut ret,
-                &mut ret_sens,
-                &mut ret_sens2,
-            );
-            Ok(())
-        };
         let reset = problem
             .eqn
             .reset()
             .is_some()
             .then_some(|solver: &mut Self, root_idx| solver.apply_reset_with_sens2(root_idx));
-        let (stop_reason, col) = dense_loop(self, t_eval, 0, write, reset)?;
+        let nstates = problem.eqn.rhs().nstates();
+        let mut y = Eqn::V::zeros(nstates, ctx);
+        let mut s = Eqn::V::zeros(nstates, sens_eqn.aug_context().clone());
+        let (stop_reason, col) = dense_write_loop(
+            self,
+            t_eval,
+            0,
+            &mut out,
+            (&mut y, &mut s),
+            (&mut ret, &mut ret_sens, &mut ret_sens2),
+            reset,
+        )?;
 
         if let OdeSolverStopReason::RootFound(_, root_idx) = stop_reason {
             if col < t_eval.len() {
@@ -133,6 +125,90 @@ where
         }
         Ok((ret, ret_sens, ret_sens2, stop_reason))
     }
+
+    /// Continue solving the ODE and the first- and second-order forward sensitivities into an
+    /// existing dense [`Solution`] (made with [`Solution::new_dense`]). The second-order
+    /// sensitivities go to [`Solution::y_sens2`].
+    ///
+    /// This is the staged form of [Self::solve_dense_second_order_sensitivities]: it stops at
+    /// each root and does not apply the reset. Use it if the equations change at a reset: apply
+    /// the reset with [`crate::StateRefMut::reset_event_sens2_mass`] and
+    /// [`crate::StateRefMut::apply_reset_event_with_sens2_mass`], then continue with a new solver.
+    /// If the problem has no reset operator, the root is the end of the solve: call
+    /// [`Solution::truncate_sens2`] to write the stop column.
+    fn solve_soln_second_order_sensitivities(
+        mut self,
+        soln: &mut Solution<Eqn::V>,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let SolutionMode::Tevals(start_col) = soln.mode else {
+            return Err(ode_solver_error!(
+                Other,
+                "solve_soln_second_order_sensitivities requires Solution::new_dense"
+            ));
+        };
+        let problem = self.problem();
+        let sens_eqn = self.augmented_eqn().unwrap();
+        let lanes = self.sens2_eqn().lanes();
+        let ctx = problem.context().clone();
+        let nstates = problem.eqn.rhs().nstates();
+        let nout = problem.eqn.out().map(|out| out.nout()).unwrap_or(0);
+        let nrows = problem.eqn.out().map_or(nstates, |out| out.nout());
+        soln.ensure_sens_allocation(&ctx, sens_eqn.aug_context(), nrows, nout, nstates)?;
+        soln.ensure_sens2_allocation(&ctx, lanes.npairs(), nrows)?;
+        let mut out = Sens2Writer::new(problem, sens_eqn, lanes);
+
+        let (stop_reason, col) = dense_write_loop(
+            &mut self,
+            &soln.ts,
+            start_col,
+            &mut out,
+            (&mut soln.tmp_nstates, &mut soln.tmp_nsens),
+            (&mut soln.ys, &mut soln.y_sens, &mut soln.y_sens2),
+            None::<fn(&mut Self, usize) -> Result<(), DiffsolError>>,
+        )?;
+        soln.stop_reason = Some(stop_reason);
+        soln.mode = SolutionMode::Tevals(col);
+        Ok(self)
+    }
+}
+
+/// The dense matrices of the solution, the first-order and the second-order sensitivities.
+type DenseOutputs<'m, V> = (
+    &'m mut <V as DefaultDenseMatrix>::M,
+    &'m mut [<V as DefaultDenseMatrix>::M],
+    &'m mut [<V as DefaultDenseMatrix>::M],
+);
+
+/// Run [dense_loop] from column `start_col`, and write each column with `out`. `y` and `s` are
+/// temporaries for the state and the first-order sensitivities.
+fn dense_write_loop<'a, Eqn, S>(
+    solver: &mut S,
+    t_eval: &[Eqn::T],
+    start_col: usize,
+    out: &mut Sens2Writer<'_, Eqn>,
+    (y, s): (&mut Eqn::V, &mut Eqn::V),
+    (ret, ret_sens, ret_sens2): DenseOutputs<'_, Eqn::V>,
+    reset: Option<impl FnMut(&mut S, usize) -> Result<(), DiffsolError>>,
+) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitHessian + 'a,
+    Eqn::V: DefaultDenseMatrix,
+    S: Sensitivities2OdeSolverMethod<'a, Eqn>,
+{
+    let mut w = solver.sens2_eqn().lanes().zeros(y.len());
+    let write = |solver: &S, t, col| {
+        solver.interpolate_inplace(t, y)?;
+        solver.interpolate_sens_inplace(t, s)?;
+        solver.interpolate_sens2_inplace(t, &mut w)?;
+        let lanes = solver.sens2_eqn().lanes();
+        out.write(lanes, (&*y, &*s, &w), t, col, ret, ret_sens, ret_sens2);
+        Ok(())
+    };
+    dense_loop(solver, t_eval, start_col, write, reset)
 }
 
 /// Writes the solution and its first- and second-order sensitivities, or those of the output
@@ -159,7 +235,7 @@ impl<'p, Eqn> Sens2Writer<'p, Eqn>
 where
     Eqn: OdeEquationsImplicitHessian,
 {
-    fn new(
+    pub(crate) fn new(
         problem: &'p OdeSolverProblem<Eqn>,
         sens_eqn: &SensEquations<'_, Eqn>,
         lanes: &Sens2Lanes<Eqn::V>,
@@ -283,10 +359,10 @@ mod tests {
                 Robertson,
             },
         },
-        Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, FaerMat, Matrix, NalgebraMat,
-        OdeBuilder, OdeEquationsImplicitHessian, OdeSolverMethod, OdeSolverProblem,
-        Sensitivities2OdeSolverMethod, SensitivitiesOdeSolverMethod, Tableau, Vector, VectorRef,
-        VectorView,
+        Context, DefaultDenseMatrix, DefaultSolver, DenseMatrix, FaerMat, Matrix, MatrixCommon,
+        NalgebraMat, OdeBuilder, OdeEquations, OdeEquationsImplicitHessian, OdeSolverMethod,
+        OdeSolverProblem, OdeSolverState, Sensitivities2OdeSolverMethod,
+        SensitivitiesOdeSolverMethod, Tableau, Vector, VectorRef, VectorView,
     };
 
     type M = NalgebraMat<f64>;
@@ -1035,6 +1111,78 @@ mod tests {
             err.to_string().contains("first augmented equations"),
             "{err}"
         );
+    }
+
+    /// Check that the staged solve into a [crate::Solution] agrees with the dense solve, and
+    /// return the number of segments.
+    fn check_soln<D: HessModel>(p: &[f64], t_eval: &[f64]) -> usize {
+        type Ls = <M as DefaultSolver>::LS;
+        let problem = model_problem::<D, M>(p, 1e-8, 1e-8);
+        let (ys, sens, sens2, stop) = problem
+            .bdf_sens2::<Ls>()
+            .unwrap()
+            .solve_dense_second_order_sensitivities(t_eval)
+            .unwrap();
+
+        let mut soln = crate::Solution::new_dense(t_eval.to_vec()).unwrap();
+        let mut solver = problem.bdf_sens2::<Ls>().unwrap();
+        let mut nsegments = 0;
+        while !soln.is_complete() {
+            solver = solver
+                .solve_soln_second_order_sensitivities(&mut soln)
+                .unwrap();
+            nsegments += 1;
+            let Some(crate::OdeSolverStopReason::RootFound(t_root, root_idx)) = soln.stop_reason
+            else {
+                continue;
+            };
+            if problem.eqn.reset().is_none() {
+                assert!(matches!(stop, crate::OdeSolverStopReason::RootFound(..)));
+                soln.truncate_sens2::<Ls, _, _>(&solver).unwrap();
+                assert_eq!(soln.ts.last(), Some(&t_root));
+                assert!(soln.is_complete());
+                break;
+            }
+            let mut state = solver.into_state();
+            let event = state
+                .as_mut()
+                .reset_event_sens2_mass::<Ls, _>(&problem, root_idx)
+                .unwrap();
+            state
+                .as_mut()
+                .apply_reset_event_with_sens2_mass::<Ls, _>(&problem, event)
+                .unwrap();
+            solver = problem.bdf_solver_sens2::<Ls>(state).unwrap();
+        }
+        assert_eq!(soln.ts.len(), ys.ncols());
+        assert_close("y", &cols(&soln.ys), &cols(&ys), 1e-5);
+        assert_eq!(soln.y_sens.len(), sens.len());
+        assert_eq!(soln.y_sens2.len(), sens2.len());
+        for (a, e) in soln.y_sens.iter().zip(&sens) {
+            assert_close("s", &cols(a), &cols(e), 1e-5);
+        }
+        for (a, e) in soln.y_sens2.iter().zip(&sens2) {
+            assert_close("s2", &cols(a), &cols(e), 1e-4);
+        }
+        nsegments
+    }
+
+    #[test]
+    fn staged_solution_matches_dense_solve() {
+        assert_eq!(check_soln::<Logistic>(&RESET_P, &RESET_T_EVAL), 1);
+        assert!(check_soln::<LogisticReset>(&RESET_P, &RESET_T_EVAL) > 1);
+        assert_eq!(check_soln::<LogisticRoot>(&RESET_P, &RESET_T_EVAL), 1);
+    }
+
+    #[test]
+    fn staged_solution_needs_evaluation_times() {
+        let problem = model_problem::<Logistic, M>(&[1.0, 2.0, 0.3], 1e-6, 1e-6);
+        let solver = problem.tsit45_sens2().unwrap();
+        let err = solver
+            .solve_soln_second_order_sensitivities(&mut crate::Solution::new(1.0))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("new_dense"), "{err}");
     }
 
     #[test]

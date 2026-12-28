@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
-use diffsol_c::{tensor::Tensor, JitBackendType, OdeSolverType, SolutionWrapper};
+pub mod second_order;
+
+use diffsol_c::{tensor::Tensor, JitBackendType, OdeSolverType, OdeWrapper, SolutionWrapper};
 
 pub const ASSERT_TOL: f64 = 1e-5;
 pub const LOGISTIC_X0: f64 = 0.1;
@@ -193,3 +195,47 @@ pub fn assert_solution_tail(
         );
     }
 }
+
+/// The message of the error in `result`.
+pub fn err_string<T>(result: Result<T, diffsol_c::DiffsolRtError>) -> String {
+    match result {
+        Ok(_) => panic!("expected an error"),
+        Err(err) => err.to_string(),
+    }
+}
+
+/// Set the relative and absolute tolerances of the state, of the sensitivities and the parameter
+/// gradient, and of the output.
+pub fn set_tolerances(ode: &OdeWrapper, tol: f64, sens_tol: f64, out_tol: f64) {
+    ode.set_rtol(tol).unwrap();
+    ode.set_atol(tol).unwrap();
+    ode.set_sens_rtol(Some(sens_tol)).unwrap();
+    ode.set_sens_atol(Some(sens_tol)).unwrap();
+    ode.set_param_rtol(Some(sens_tol)).unwrap();
+    ode.set_param_atol(Some(sens_tol)).unwrap();
+    ode.set_out_rtol(Some(out_tol)).unwrap();
+    ode.set_out_atol(Some(out_tol)).unwrap();
+}
+
+/// A hybrid model where the rhs, the stop, the reset and the output use `N`, with roots that
+/// depend on the state: root 1 is active for `N = 0`, and root 2 for `N = 1`.
+pub const MODEL_INDEX_ODE: &str = "
+    in_i { p0 = 1.0, p1 = 0.9, p2 = 0.8, q = 0.5 }
+    u_i { y = 1 }
+    F_i { in_i[N] * y * (1 - 0.05 * y) }
+    stop_i { 1, y - 2 * in_i[N], y - 3.5 * in_i[N] }
+    reset_i { y * (1 + 0.1 * in_i[N]) + 0.05 * q * t }
+    out_i { in_i[N] * y + 0.1 * q * y * y }
+";
+
+/// As [MODEL_INDEX_ODE], with a mass matrix and an algebraic state.
+pub const MODEL_INDEX_DAE: &str = "
+    in_i { p0 = 1.0, p1 = 0.9, p2 = 0.8, q = 0.5 }
+    u_i { y = 1, z = 1.05 }
+    dudt_i { dydt = 0, dzdt = 0 }
+    M_i { 2 * dydt, 0 }
+    F_i { 2 * in_i[N] * y * (1 - 0.05 * z), z - y - 0.1 * q * in_i[N] * y * y }
+    stop_i { 1, z - 2 * in_i[N], z - 3.5 * in_i[N] }
+    reset_i { y * (1 + 0.1 * in_i[N]) + 0.05 * q * t + 0.01 * z, z }
+    out_i { in_i[N] * z + 0.1 * q * y * y }
+";

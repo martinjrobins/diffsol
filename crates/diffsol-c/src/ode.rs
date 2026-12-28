@@ -4,6 +4,7 @@ use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializ
 
 use crate::jit::JitBackendType;
 use crate::{
+    adjoint2_checkpoint::Adjoint2CheckpointWrapper,
     adjoint_checkpoint::AdjointCheckpointWrapper,
     error::DiffsolRtError,
     initial_condition_options::{
@@ -629,6 +630,121 @@ impl OdeWrapper {
     ) -> Result<Tensor, DiffsolRtError> {
         let mut self_guard = self.guard()?;
         self_guard.solve.solve_vjp_bkwd(checkpoint, dgdu_eval)
+    }
+
+    /// Solve as [Self::solve_fwd_sens], and also calculate the second-order sensitivities
+    /// `d²(out)/dp² [v_k, v_l]` for pairs `(k, l)` of the sensitivity directions `v_k`. Read them
+    /// with [SolutionWrapper::get_sens2]: one `[nout, nt, nbatch]` array for each pair.
+    ///
+    /// The directions are those of `seed` (see [Self::solve_fwd_sens]), or the parameters if there
+    /// is no seed. `pairs` gives the indices of the directions of each pair. If it is `None`, the
+    /// solve uses all the pairs with `k <= l`, in the order `(0, 0), (0, 1), .., (1, 1), ..`.
+    ///
+    /// The equations must have second derivatives: DiffSL code that `OdeWrapper::new_jit`
+    /// compiled with `second_order` and the LLVM backend, or C callbacks with the `*_hess*`
+    /// callbacks (see [crate::ode_callbacks]). This is also necessary for
+    /// [Self::solve_adjoint2_fwd] and [Self::solve_continuous_adjoint2].
+    ///
+    /// If the solve stops at a root (and the model has no reset), the last column is at the stop
+    /// time, and its sensitivities include the change of the stop time with the parameters.
+    ///
+    /// :param params: `[nparams, nlanes]` array of solver parameters
+    /// :type params: numpy.ndarray
+    /// :param t_eval: `[nt]` or `[nt, 1]` array of solver times
+    /// :type params: numpy.ndarray
+    /// :param seed: optional `[nparams, nlanes]` array of directions
+    /// :type seed: Optional[numpy.ndarray]
+    /// :param pairs: optional list of pairs of directions
+    /// :type pairs: Optional[List[Tuple[int, int]]]
+    pub fn solve_fwd_sens2(
+        &self,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+        pairs: Option<&[(usize, usize)]>,
+    ) -> Result<SolutionWrapper, DiffsolRtError> {
+        let mut self_guard = self.guard()?;
+        let linear_solver = self_guard.linear_solver;
+        let method = self_guard.ode_solver;
+        let solution =
+            self_guard
+                .solve
+                .solve_fwd_sens2(method, linear_solver, params, t_eval, seed, pairs)?;
+        Ok(SolutionWrapper::new(solution))
+    }
+
+    /// Solve the forward problem at `t_eval` with its sensitivities, and keep checkpoint data for
+    /// a later backward pass with [Self::solve_adjoint2_bkwd], for the gradient and the
+    /// Hessian-vector products of a scalar objective.
+    ///
+    /// `seed` gives the directions of the Hessian-vector products, as for
+    /// [Self::solve_fwd_sens]. If there is no seed, the directions are the parameters, so the
+    /// products are the full Hessian. The solution does not hold the sensitivities.
+    ///
+    /// If the solve stops at a root (and the model has no reset), the last time of the solution is
+    /// the stop time.
+    pub fn solve_adjoint2_fwd(
+        &self,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(SolutionWrapper, Adjoint2CheckpointWrapper), DiffsolRtError> {
+        let mut self_guard = self.guard()?;
+        let linear_solver = self_guard.linear_solver;
+        let method = self_guard.ode_solver;
+        let (solution, checkpoint) =
+            self_guard
+                .solve
+                .solve_adjoint2_fwd(method, linear_solver, params, t_eval, seed)?;
+        Ok((SolutionWrapper::new(solution), checkpoint))
+    }
+
+    /// The backward pass for a forward pass of [Self::solve_adjoint2_fwd]: the gradient of a
+    /// scalar objective with respect to the parameters, and the products of its Hessian with the
+    /// directions of the forward pass.
+    ///
+    /// The objective is a sum over the times of the solution of the forward pass (`nt` times).
+    /// `dgdu_eval` is a `[nout, nt, nlanes]` array, with column `j` the gradient of the objective
+    /// with respect to the output at time `j`. `d2gdu2_eval` is a `[nout, nout * nt, nlanes]`
+    /// array: columns `j * nout` to `(j + 1) * nout` are the `[nout, nout]` Hessian of the
+    /// objective with respect to the output at time `j`. `nlanes` is `nbatch` or 1.
+    ///
+    /// Returns `(gradient, products)`: a `[nparams, 1, nbatch]` array, and a
+    /// `[nparams, ndirections, nbatch]` array.
+    ///
+    /// The backward pass uses the method and the linear solver of the forward pass, not the
+    /// current ones of this object. The checkpoint does not change, so it can be used again.
+    pub fn solve_adjoint2_bkwd(
+        &self,
+        checkpoint: &Adjoint2CheckpointWrapper,
+        dgdu_eval: TensorView<'_>,
+        d2gdu2_eval: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError> {
+        let mut self_guard = self.guard()?;
+        self_guard
+            .solve
+            .solve_adjoint2_bkwd(checkpoint, dgdu_eval, d2gdu2_eval)
+    }
+
+    /// Solve as [Self::solve_continuous_adjoint], and also calculate the products of the Hessian
+    /// of the integral of each output with the directions of `seed` (or with the parameters if
+    /// there is no seed, which gives the full Hessian).
+    ///
+    /// Returns `(integral, gradient, products)`: a `[nout, nbatch]` array, a
+    /// `[nparams, nout, nbatch]` array, and one `[nparams, ndirections, nbatch]` array for each
+    /// output.
+    pub fn solve_continuous_adjoint2(
+        &self,
+        params: TensorView<'_>,
+        final_time: f64,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Tensor, Tensor, Vec<Tensor>), DiffsolRtError> {
+        let mut self_guard = self.guard()?;
+        let linear_solver = self_guard.linear_solver;
+        let method = self_guard.ode_solver;
+        self_guard
+            .solve
+            .solve_continuous_adjoint2(method, linear_solver, params, final_time, seed)
     }
 }
 

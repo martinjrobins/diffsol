@@ -20,6 +20,16 @@ pub(crate) enum EqnRequirement {
     /// A forward pass followed by a reverse-mode pass back through its steps, with the given
     /// method (see [`diffsol::StepVjp`]).
     Vjp(OdeSolverType),
+    /// A solve of the first- and second-order forward sensitivities.
+    FwdSens2,
+    /// A forward pass with the first-order sensitivities, followed by a second-order adjoint
+    /// backward pass, both with the given method.
+    Adjoint2 {
+        method: OdeSolverType,
+        /// The outputs are the integrals of `out` (the continuous adjoint), and not the values of
+        /// `out` at some times.
+        integrate_out: bool,
+    },
 }
 
 /// The hooks for one equation type.

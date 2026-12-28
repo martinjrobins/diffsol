@@ -8,7 +8,9 @@ use diffsol::{
     error::DiffsolError, matrix::Matrix, DefaultDenseMatrix, DiffSl, ObjectModule, Vector,
 };
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
-use diffsol::{CodegenModule, CodegenModuleCompile, CodegenModuleJit, OdeBuilder};
+use diffsol::{
+    CodegenModule, CodegenModuleCompile, CodegenModuleJit, DiffSlCompileOptions, OdeBuilder,
+};
 
 use crate::error::{unsupported, DiffsolRtError};
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
@@ -87,6 +89,10 @@ impl OdeWrapper {
     }
 
     /// Construct an ODE solver by JIT-compiling DiffSL code immediately.
+    ///
+    /// With `second_order`, the second derivatives are also compiled, for
+    /// [Self::solve_fwd_sens2], [Self::solve_adjoint2_fwd] and [Self::solve_continuous_adjoint2].
+    /// This makes the compilation slower, and only the LLVM backend supports it.
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     pub fn new_jit(
         code: &str,
@@ -95,8 +101,9 @@ impl OdeWrapper {
         matrix_type: MatrixType,
         linear_solver: LinearSolverType,
         ode_solver: OdeSolverType,
+        second_order: bool,
     ) -> Result<Self, DiffsolRtError> {
-        let solve = solve_factory_jit(code, jit_backend, matrix_type, scalar_type)?;
+        let solve = solve_factory_jit(code, jit_backend, matrix_type, scalar_type, second_order)?;
         Self::build(
             code.to_owned(),
             scalar_type,
@@ -106,6 +113,32 @@ impl OdeWrapper {
             ode_solver,
         )
     }
+}
+
+/// Evaluate `$solve` with the type `$m` set to the matrix type for the runtime values
+/// `$matrix_type` and `$scalar_type`, and box the result as a [Solve].
+macro_rules! solve_for_matrix_type {
+    ($matrix_type:expr, $scalar_type:expr, |$m:ident| $solve:expr) => {
+        solve_for_matrix_type!(@arms $matrix_type, $scalar_type, $m, $solve, {
+            NalgebraDense, F32 => diffsol::NalgebraMat<f32>;
+            NalgebraDense, F64 => diffsol::NalgebraMat<f64>;
+            FaerDense, F32 => diffsol::FaerMat<f32>;
+            FaerDense, F64 => diffsol::FaerMat<f64>;
+            FaerSparse, F32 => diffsol::FaerSparseMat<f32>;
+            FaerSparse, F64 => diffsol::FaerSparseMat<f64>;
+        })
+    };
+    (@arms $matrix_type:expr, $scalar_type:expr, $m:ident, $solve:expr, {
+        $($matrix:ident, $scalar:ident => $ty:ty;)*
+    }) => {
+        match ($matrix_type, $scalar_type) {
+            $((MatrixType::$matrix, ScalarType::$scalar) => {
+                type $m = $ty;
+                Ok(Box::new($solve) as Box<dyn Solve>)
+            })*
+            (MatrixType::CudaDense { .. }, _) => unsupported(CUDA_UNSUPPORTED),
+        }
+    };
 }
 
 // Public factory method for generating an instance based on matrix type
@@ -186,40 +219,10 @@ pub(crate) fn solve_factory_external_dynamic(
         mass_state: mass_state_deps,
         ..Default::default()
     };
-    let solve: Box<dyn Solve> = match matrix_type {
-        MatrixType::NalgebraDense => match scalar_type {
-            ScalarType::F32 => Box::new(DiffSlSolve::<
-                diffsol::NalgebraMat<f32>,
-                diffsl::ExternalDynModule<f32>,
-            >::from_external_dynamic(path, deps, false)?),
-            ScalarType::F64 => Box::new(DiffSlSolve::<
-                diffsol::NalgebraMat<f64>,
-                diffsl::ExternalDynModule<f64>,
-            >::from_external_dynamic(path, deps, false)?),
-        },
-        MatrixType::FaerDense => match scalar_type {
-            ScalarType::F32 => Box::new(DiffSlSolve::<
-                diffsol::FaerMat<f32>,
-                diffsl::ExternalDynModule<f32>,
-            >::from_external_dynamic(path, deps, false)?),
-            ScalarType::F64 => Box::new(DiffSlSolve::<
-                diffsol::FaerMat<f64>,
-                diffsl::ExternalDynModule<f64>,
-            >::from_external_dynamic(path, deps, false)?),
-        },
-        MatrixType::FaerSparse => match scalar_type {
-            ScalarType::F32 => Box::new(DiffSlSolve::<
-                diffsol::FaerSparseMat<f32>,
-                diffsl::ExternalDynModule<f32>,
-            >::from_external_dynamic(path, deps, false)?),
-            ScalarType::F64 => Box::new(DiffSlSolve::<
-                diffsol::FaerSparseMat<f64>,
-                diffsl::ExternalDynModule<f64>,
-            >::from_external_dynamic(path, deps, false)?),
-        },
-        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
-    };
-    Ok(solve)
+    solve_for_matrix_type!(matrix_type, scalar_type, |M| {
+        type Module = diffsl::ExternalDynModule<<M as diffsol::MatrixCommon>::T>;
+        DiffSlSolve::<M, Module>::from_external_dynamic(path, deps, false)?
+    })
 }
 
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
@@ -228,76 +231,42 @@ pub(crate) fn solve_factory_jit(
     jit_backend: JitBackendType,
     matrix_type: MatrixType,
     scalar_type: ScalarType,
+    second_order: bool,
 ) -> Result<Box<dyn Solve>, DiffsolRtError> {
     match jit_backend {
         #[cfg(feature = "diffsl-cranelift")]
-        JitBackendType::Cranelift => solve_factory_with_jit_backend::<diffsol::CraneliftJitModule>(
-            code,
-            matrix_type,
-            scalar_type,
+        JitBackendType::Cranelift if second_order => unsupported(
+            "`second_order` is not supported by the Cranelift backend, please use the LLVM backend",
         ),
+        #[cfg(feature = "diffsl-cranelift")]
+        JitBackendType::Cranelift => solve_for_matrix_type!(matrix_type, scalar_type, |M| {
+            DiffSlSolve::<M, diffsol::CraneliftJitModule>::compile(code, second_order)?
+        }),
         #[cfg(feature = "diffsl-llvm")]
-        JitBackendType::Llvm => {
-            solve_factory_with_jit_backend::<diffsol::LlvmModule>(code, matrix_type, scalar_type)
-        }
+        JitBackendType::Llvm => solve_for_matrix_type!(matrix_type, scalar_type, |M| {
+            DiffSlSolve::<M, diffsol::LlvmModule>::compile(code, second_order)?
+        }),
     }
 }
 
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
-fn solve_factory_with_jit_backend<CG>(
-    code: &str,
-    matrix_type: MatrixType,
-    scalar_type: ScalarType,
-) -> Result<Box<dyn Solve>, DiffsolRtError>
+impl<M, CG> DiffSlSolve<M, CG>
 where
+    M: Matrix<T: Scalar>,
+    M::V: Vector + DefaultDenseMatrix,
     CG: CodegenModule + CodegenModuleJit + CodegenModuleCompile,
-    DiffSl<diffsol::NalgebraMat<f32>, CG>: SolveEqn,
-    DiffSl<diffsol::NalgebraMat<f64>, CG>: SolveEqn,
-    DiffSl<diffsol::FaerMat<f32>, CG>: SolveEqn,
-    DiffSl<diffsol::FaerMat<f64>, CG>: SolveEqn,
-    DiffSl<diffsol::FaerSparseMat<f32>, CG>: SolveEqn,
-    DiffSl<diffsol::FaerSparseMat<f64>, CG>: SolveEqn,
+    DiffSl<M, CG>: SolveEqn,
 {
-    let solve: Box<dyn Solve> = match matrix_type {
-        MatrixType::NalgebraDense => match scalar_type {
-            ScalarType::F32 => {
-                let problem =
-                    OdeBuilder::<diffsol::NalgebraMat<f32>>::new().build_from_diffsl::<CG>(code)?;
-                Box::new(GenericSolve { problem })
-            }
-            ScalarType::F64 => {
-                let problem =
-                    OdeBuilder::<diffsol::NalgebraMat<f64>>::new().build_from_diffsl::<CG>(code)?;
-                Box::new(GenericSolve { problem })
-            }
-        },
-        MatrixType::FaerDense => match scalar_type {
-            ScalarType::F32 => {
-                let problem =
-                    OdeBuilder::<diffsol::FaerMat<f32>>::new().build_from_diffsl::<CG>(code)?;
-                Box::new(GenericSolve { problem })
-            }
-            ScalarType::F64 => {
-                let problem =
-                    OdeBuilder::<diffsol::FaerMat<f64>>::new().build_from_diffsl::<CG>(code)?;
-                Box::new(GenericSolve { problem })
-            }
-        },
-        MatrixType::FaerSparse => match scalar_type {
-            ScalarType::F32 => {
-                let problem = OdeBuilder::<diffsol::FaerSparseMat<f32>>::new()
-                    .build_from_diffsl::<CG>(code)?;
-                Box::new(GenericSolve { problem })
-            }
-            ScalarType::F64 => {
-                let problem = OdeBuilder::<diffsol::FaerSparseMat<f64>>::new()
-                    .build_from_diffsl::<CG>(code)?;
-                Box::new(GenericSolve { problem })
-            }
-        },
-        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
-    };
-    Ok(solve)
+    fn compile(code: &str, second_order: bool) -> Result<Self, DiffsolRtError> {
+        let options = DiffSlCompileOptions {
+            second_order,
+            ..Default::default()
+        };
+        let problem = OdeBuilder::<M>::new()
+            .diffsl_options(options)
+            .build_from_diffsl::<CG>(code)?;
+        Ok(GenericSolve { problem })
+    }
 }
 
 pub(crate) fn solve_factory_from_serialized_diffsl(
@@ -305,46 +274,9 @@ pub(crate) fn solve_factory_from_serialized_diffsl(
     matrix_type: MatrixType,
     scalar_type: ScalarType,
 ) -> Result<Box<dyn Solve>, DiffsolRtError> {
-    let solve: Box<dyn Solve> = match matrix_type {
-        MatrixType::NalgebraDense => match scalar_type {
-            ScalarType::F32 => Box::new(
-                DiffSlSolve::<diffsol::NalgebraMat<f32>, ObjectModule>::from_serialized_diffsl(
-                    serialized_diffsl,
-                )?,
-            ),
-            ScalarType::F64 => Box::new(
-                DiffSlSolve::<diffsol::NalgebraMat<f64>, ObjectModule>::from_serialized_diffsl(
-                    serialized_diffsl,
-                )?,
-            ),
-        },
-        MatrixType::FaerDense => match scalar_type {
-            ScalarType::F32 => Box::new(
-                DiffSlSolve::<diffsol::FaerMat<f32>, ObjectModule>::from_serialized_diffsl(
-                    serialized_diffsl,
-                )?,
-            ),
-            ScalarType::F64 => Box::new(
-                DiffSlSolve::<diffsol::FaerMat<f64>, ObjectModule>::from_serialized_diffsl(
-                    serialized_diffsl,
-                )?,
-            ),
-        },
-        MatrixType::FaerSparse => match scalar_type {
-            ScalarType::F32 => Box::new(
-                DiffSlSolve::<diffsol::FaerSparseMat<f32>, ObjectModule>::from_serialized_diffsl(
-                    serialized_diffsl,
-                )?,
-            ),
-            ScalarType::F64 => Box::new(
-                DiffSlSolve::<diffsol::FaerSparseMat<f64>, ObjectModule>::from_serialized_diffsl(
-                    serialized_diffsl,
-                )?,
-            ),
-        },
-        MatrixType::CudaDense { .. } => return unsupported(CUDA_UNSUPPORTED),
-    };
-    Ok(solve)
+    solve_for_matrix_type!(matrix_type, scalar_type, |M| {
+        DiffSlSolve::<M, ObjectModule>::from_serialized_diffsl(serialized_diffsl)?
+    })
 }
 
 #[cfg(feature = "external")]
@@ -403,19 +335,31 @@ fn serialize_json<T: serde::Serialize>(eqn: &T) -> Result<Vec<u8>, DiffsolRtErro
     serde_json::to_vec(eqn).map_err(|e| DiffsolRtError::from(DiffsolError::Other(e.to_string())))
 }
 
+/// The message for DiffSL equations with no second derivatives.
+const NO_SECOND_ORDER: &str =
+    "Second-order sensitivities and adjoints are only supported for DiffSL equations that the LLVM backend compiled with `second_order`";
+
 /// The requirement check of DiffSL equations, which is the same for each backend.
-fn check_diffsl_requirement(requirement: EqnRequirement) -> Result<(), DiffsolRtError> {
+/// `second_order` is whether the equations have the second derivatives.
+fn check_diffsl_requirement(
+    requirement: EqnRequirement,
+    second_order: bool,
+) -> Result<(), DiffsolRtError> {
     // sensitivity analysis of DiffSL equations is not supported on Windows
-    let needs_sens = matches!(
-        requirement,
-        EqnRequirement::FwdSens | EqnRequirement::Adjoint(_) | EqnRequirement::Vjp(_)
-    );
+    let needs_sens = !matches!(requirement, EqnRequirement::Solve(_));
     if needs_sens && cfg!(target_os = "windows") {
         return Err(DiffsolError::Other(
             "Sensitivity analysis is not supported on Windows, please use a linux or macOS system."
                 .to_string(),
         )
         .into());
+    }
+    let needs_second_order = matches!(
+        requirement,
+        EqnRequirement::FwdSens2 | EqnRequirement::Adjoint2 { .. }
+    );
+    if needs_second_order && !second_order {
+        return unsupported(NO_SECOND_ORDER);
     }
     Ok(())
 }
@@ -436,7 +380,7 @@ macro_rules! impl_solve_eqn_for_diffsl {
             }
 
             fn check_requirement(&self, requirement: EqnRequirement) -> Result<(), DiffsolRtError> {
-                check_diffsl_requirement(requirement)
+                check_diffsl_requirement(requirement, self.supports_second_order())
             }
         }
     };
@@ -483,7 +427,8 @@ mod tests {
         },
     };
 
-    use super::{solve_factory_with_jit_backend, DiffSlSolve};
+    use super::{solve_factory_jit, DiffSlSolve};
+    use crate::jit::JitBackendType;
 
     use crate::solve::{GenericSolve, Solve};
     use crate::solve_eqn::SolveEqn;
@@ -503,26 +448,22 @@ mod tests {
         GenericSolve { problem }
     }
 
-    fn assert_factory_supports_all_matrix_and_scalar_types<CG>()
-    where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
-        diffsol::DiffSl<diffsol::NalgebraMat<f32>, CG>: SolveEqn,
-        diffsol::DiffSl<diffsol::NalgebraMat<f64>, CG>: SolveEqn,
-        diffsol::DiffSl<diffsol::FaerMat<f32>, CG>: SolveEqn,
-        diffsol::DiffSl<diffsol::FaerMat<f64>, CG>: SolveEqn,
-        diffsol::DiffSl<diffsol::FaerSparseMat<f32>, CG>: SolveEqn,
-        diffsol::DiffSl<diffsol::FaerSparseMat<f64>, CG>: SolveEqn,
-    {
+    fn assert_factory_supports_all_matrix_and_scalar_types(
+        jit_backend: JitBackendType,
+        second_order: bool,
+    ) {
         for matrix_type in [
             MatrixType::NalgebraDense,
             MatrixType::FaerDense,
             MatrixType::FaerSparse,
         ] {
             for scalar_type in [ScalarType::F32, ScalarType::F64] {
-                assert!(solve_factory_with_jit_backend::<CG>(
+                assert!(solve_factory_jit(
                     logistic_diffsl_code(),
+                    jit_backend,
                     matrix_type,
                     scalar_type,
+                    second_order,
                 )
                 .is_ok());
             }
@@ -802,10 +743,16 @@ mod tests {
         assert_close(solve.sens_atol().unwrap(), 1e-4, 1e-12, "sens atol");
     }
 
+    #[cfg(feature = "diffsl-llvm")]
+    #[test]
+    fn solve_factory_supports_all_jit_matrix_and_scalar_types_for_llvm() {
+        assert_factory_supports_all_matrix_and_scalar_types(JitBackendType::Llvm, true);
+    }
+
     #[cfg(feature = "diffsl-cranelift")]
     #[test]
     fn solve_factory_supports_all_jit_matrix_and_scalar_types_for_cranelift() {
-        assert_factory_supports_all_matrix_and_scalar_types::<diffsol::CraneliftJitModule>();
+        assert_factory_supports_all_matrix_and_scalar_types(JitBackendType::Cranelift, false);
     }
 
     #[cfg(feature = "diffsl-cranelift")]
@@ -877,7 +824,7 @@ mod tests {
             assert!(err.to_string().contains(CUDA_UNSUPPORTED), "{err}");
         };
         let backend = crate::test_support::available_jit_backends()[0];
-        check(solve_factory_jit("", backend, cuda, ScalarType::F64));
+        check(solve_factory_jit("", backend, cuda, ScalarType::F64, false));
         check(solve_factory_from_serialized_diffsl(
             &[],
             cuda,

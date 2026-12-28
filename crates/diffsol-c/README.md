@@ -13,6 +13,8 @@ The crate is built as a C dynamic library and a Rust library
 
 - Runtime selection of scalar / matrix / linear-solver / ODE-solver types.
 - A C API for building and solving ODE/DAE problems.
+- First-order sensitivities and adjoints, and second-order ones (Hessians and Hessian-vector
+  products) with the LLVM backend or C callbacks.
 - Integration with the [DiffSL](https://martinjrobins.github.io/diffsl/) DSL for
   specifying equations.
 
@@ -78,15 +80,20 @@ cc main.c -I target/release/include target/release/libdiffsol_c.a -lc++ -liconv 
 ```
 
 The book chapter [The C API](https://martinjrobins.github.io/diffsol/use/c_api.html) gives
-more details. The directory `examples/diffsol-c-logistic/c` of the workspace has two
+more details. The directory `examples/diffsol-c-logistic/c` of the workspace has three
 examples, and the script `run_examples.sh`, which compiles and runs them against a Cargo
 build. From the root of the workspace:
 `examples/diffsol-c-logistic/c/run_examples.sh target/debug`. The CI runs it on Linux, macOS
 and Windows.
 
 - `logistic_callbacks.c`: give the equations as C callbacks (`diffsol_ode_new_callbacks_f64`).
+- `logistic_callbacks_second_order.c`: give also the second derivatives as C callbacks, and
+  calculate the gradient and the Hessian of a loss.
 - `logistic_diffsl_jit.c`: give the equations as DiffSL code, which the library compiles at run
   time (`diffsol_ode_new_jit`). This needs a JIT backend feature.
+- `logistic_second_order.c`: calculate the gradient and the Hessian of a loss with DiffSL code
+  (`diffsol_ode_solve_adjoint2_fwd` and `diffsol_ode_solve_adjoint2_bkwd`). This needs an LLVM
+  backend feature.
 
 ## Links
 

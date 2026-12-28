@@ -3,7 +3,7 @@
 
 use diffsol::error::DiffsolError;
 use diffsol::ode_equations::{
-    OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens,
+    OdeEquations, OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens,
 };
 use diffsol::{
     matrix::MatrixRef, DefaultDenseMatrix, DenseMatrix, LinearSolver, Matrix, OdeSolverProblem,
@@ -11,15 +11,15 @@ use diffsol::{
 };
 use diffsol::{
     ode_solver_error, AdjointOdeSolverMethod, Checkpointing, CheckpointingPath, DefaultSolver,
-    OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StepVjp,
+    DenseVjpTape, OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution,
+    StepVjp,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::adjoint_checkpoint::{AdjointCheckpoint, AdjointCheckpointData};
+use crate::checkpoint::{Checkpoint, CheckpointData};
 use crate::ode_solver_tag::{BdfTag, Esdirk34Tag, OdeSolverMethodTag, TrBdf2Tag, Tsit45Tag};
 use crate::scalar_type::Scalar;
-use crate::vjp_checkpoint::{VjpCheckpoint, VjpCheckpointData};
 use crate::{
     linear_solver_type::LinearSolverType,
     valid_linear_solver::{KluValidator, LuValidator},
@@ -41,6 +41,43 @@ pub enum OdeSolverType {
     Tsit45,
 }
 
+/// Call `$f::<M, Eqn, LS, Tag>` with the linear solver and the tag for the runtime values
+/// `$linear_solver` and `$method`.
+macro_rules! dispatch {
+    ($method:expr, $linear_solver:expr, $f:ident $args:tt) => {
+        match $method {
+            OdeSolverType::Bdf => dispatch!(@ls BdfTag, $linear_solver, $f $args),
+            OdeSolverType::Esdirk34 => dispatch!(@ls Esdirk34Tag, $linear_solver, $f $args),
+            OdeSolverType::TrBdf2 => dispatch!(@ls TrBdf2Tag, $linear_solver, $f $args),
+            // the explicit solver does not use a linear solver
+            OdeSolverType::Tsit45 => $f::<M, Eqn, <M as DefaultSolver>::LS, Tsit45Tag> $args,
+        }
+    };
+    (@ls $tag:ty, $linear_solver:expr, $f:ident $args:tt) => {
+        match $linear_solver {
+            LinearSolverType::Default => $f::<M, Eqn, <M as DefaultSolver>::LS, $tag> $args,
+            LinearSolverType::Lu => $f::<M, Eqn, <M as LuValidator<M>>::LS, $tag> $args,
+            LinearSolverType::Klu => $f::<M, Eqn, <M as KluValidator<M>>::LS, $tag> $args,
+        }
+    };
+}
+pub(crate) use dispatch;
+
+/// The index of the root that stopped the solver before the end of the solve, if any.
+pub(crate) fn pending_root<V: DefaultDenseMatrix>(soln: &Solution<V>) -> Option<usize> {
+    match soln.stop_reason {
+        Some(OdeSolverStopReason::RootFound(_, root_idx)) if !soln.is_complete() => Some(root_idx),
+        _ => None,
+    }
+}
+
+/// The parameters of all the lanes, which a forward pass keeps for its backward pass.
+pub(crate) fn current_params<Eqn: OdeEquations>(problem: &OdeSolverProblem<Eqn>) -> Eqn::V {
+    let mut params = Eqn::V::zeros(problem.eqn.nparams(), problem.context().clone());
+    problem.eqn.get_params(&mut params);
+    params
+}
+
 fn solve_with_tag<M, Eqn, LS, Tag>(
     problem: &mut OdeSolverProblem<Eqn>,
     mut soln: Solution<M::V>,
@@ -57,9 +94,8 @@ where
     let mut solver = Tag::solver::<LS>(problem)?;
     while !soln.is_complete() {
         solver = solver.solve_soln(&mut soln)?;
-        let root_idx = match soln.stop_reason {
-            Some(OdeSolverStopReason::RootFound(_, root_idx)) if !soln.is_complete() => root_idx,
-            _ => continue,
+        let Some(root_idx) = pending_root(&soln) else {
+            continue;
         };
         if problem.eqn.reset().is_none() {
             soln.truncate(problem, solver.state())?;
@@ -90,9 +126,8 @@ where
     let mut solver = Tag::solver_sens::<LS>(problem)?;
     while !soln.is_complete() {
         solver = solver.solve_soln_sensitivities(&mut soln)?;
-        let root_idx = match soln.stop_reason {
-            Some(OdeSolverStopReason::RootFound(_, root_idx)) if !soln.is_complete() => root_idx,
-            _ => continue,
+        let Some(root_idx) = pending_root(&soln) else {
+            continue;
         };
         if problem.eqn.reset().is_none() {
             soln.truncate_sens(problem, solver.state())?;
@@ -128,9 +163,8 @@ where
     let mut checkpointing = Vec::new();
     while !soln.is_complete() {
         solver = solver.solve_soln_with_checkpointing(&mut soln, &mut checkpointing, None)?;
-        let root_idx = match soln.stop_reason {
-            Some(OdeSolverStopReason::RootFound(_, root_idx)) if !soln.is_complete() => root_idx,
-            _ => continue,
+        let Some(root_idx) = pending_root(&soln) else {
+            continue;
         };
         if problem.eqn.reset().is_none() {
             soln.truncate(problem, solver.state())?;
@@ -144,7 +178,7 @@ where
     Ok((soln, checkpointing))
 }
 
-fn integral_from_soln<V>(soln: &Solution<V>) -> Result<V, DiffsolError>
+pub(crate) fn integral_from_soln<V>(soln: &Solution<V>) -> Result<V, DiffsolError>
 where
     V: DefaultDenseMatrix,
 {
@@ -163,7 +197,7 @@ fn solve_adjoint_fwd_with_tag<M, Eqn, LS, Tag>(
     t_eval: &[M::T],
     method: OdeSolverType,
     linear_solver: LinearSolverType,
-) -> Result<(Solution<M::V>, Box<dyn AdjointCheckpoint>), DiffsolError>
+) -> Result<(Solution<M::V>, Checkpoint), DiffsolError>
 where
     M: Matrix<T: Scalar> + DefaultSolver + 'static,
     M::V: DefaultDenseMatrix,
@@ -173,21 +207,13 @@ where
     for<'b> &'b M::V: VectorRef<M::V>,
     for<'b> &'b M: MatrixRef<M>,
 {
-    // keep the parameters of all the lanes, so the backward pass can use them again
-    let mut params = M::V::zeros(problem.eqn.nparams(), problem.context().clone());
-    problem.eqn.get_params(&mut params);
+    let params = current_params(problem);
     let soln = Solution::new_dense(t_eval.to_vec())?;
     let (soln, checkpointing) =
         solve_with_checkpointing_with_tag::<M, Eqn, LS, Tag>(problem, soln)?;
-    Ok((
-        soln,
-        Box::new(AdjointCheckpointData::<M, Eqn, Tag>::new(
-            checkpointing,
-            params,
-            method,
-            linear_solver,
-        )),
-    ))
+    let checkpoint =
+        Checkpoint::new::<Eqn, Tag, _>(params, checkpointing, soln.ts.len(), method, linear_solver);
+    Ok((soln, checkpoint))
 }
 
 fn solve_continuous_adjoint_with_tag<M, Eqn, LS, Tag>(
@@ -248,7 +274,7 @@ where
 
 fn solve_adjoint_bkwds_with_fwd_tag<M, Eqn, FwdLS, BwdLS, Tag>(
     problem: &mut OdeSolverProblem<Eqn>,
-    checkpoint: &AdjointCheckpointData<M, Eqn, Tag>,
+    checkpoint: &CheckpointData<Eqn, Tag, CheckpointingPath<Eqn, Tag::State>>,
     backwards_method: OdeSolverType,
     dgdu_eval: &<M::V as DefaultDenseMatrix>::M,
     t_eval: &[M::T],
@@ -269,7 +295,7 @@ where
     problem.eqn.set_params(&checkpoint.params);
     // TODO: can we avoid cloning here? Adjoint equations require ownership of the checkpointing segments so maybe not
     // unless we can change the adjoint equations to take references to the checkpointing segments instead
-    let checkpointing = checkpoint.checkpointing.clone();
+    let checkpointing = checkpoint.payload.clone();
     let soln = Solution::new_dense(t_eval.to_vec())?;
 
     // we will only consider a single output g for now, so nout_override is 1
@@ -312,7 +338,7 @@ where
 
 /// The model index of the segment that comes after the segments `earlier`: the root index of the
 /// reset at the end of the last one, or 0 for the first segment.
-fn next_model_index<Eqn, State>(earlier: &[Checkpointing<Eqn, State>]) -> usize
+pub(crate) fn next_model_index<Eqn, State>(earlier: &[Checkpointing<Eqn, State>]) -> usize
 where
     Eqn: diffsol::OdeEquations,
     State: OdeSolverState<Eqn::V>,
@@ -364,11 +390,14 @@ where
     problem
         .eqn_mut()
         .set_model_index(next_model_index(&checkpointing));
-    let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
+    let fwd_solver = current_checkpointing
+        .needs_solver()
+        .then(|| FwdTag::uninitialised_solver::<FwdLS>(&*problem))
+        .transpose()?;
     let mut adjoint = BwdTag::solver_adjoint::<BwdLS, _>(
         &*problem,
         vec![current_checkpointing],
-        Some(fwd_solver),
+        fwd_solver,
         nout_override,
     )?;
     loop {
@@ -395,13 +424,13 @@ where
         )?;
         let fwd_state_minus = fwd_state_minus.clone();
         problem.eqn_mut().set_model_index(model_index);
-        let fwd_solver = FwdTag::uninitialised_solver::<FwdLS>(&*problem)?;
+        let fwd_solver = previous_checkpointing
+            .needs_solver()
+            .then(|| FwdTag::uninitialised_solver::<FwdLS>(&*problem))
+            .transpose()?;
         // TODO: remove clone here
-        let mut adjoint_eqn = problem.adjoint_equations(
-            vec![previous_checkpointing],
-            Some(fwd_solver),
-            nout_override,
-        )?;
+        let mut adjoint_eqn =
+            problem.adjoint_equations(vec![previous_checkpointing], fwd_solver, nout_override)?;
         // the rest of the jump, with the model of the previous segment. This also makes the adjoint
         // state consistent with the new adjoint equations
         state.as_mut().set_consistent::<BwdLS, _>(&*problem)?;
@@ -423,7 +452,7 @@ fn solve_vjp_fwd_with_tag<M, Eqn, LS, Tag>(
     t_eval: &[M::T],
     method: OdeSolverType,
     linear_solver: LinearSolverType,
-) -> Result<(Solution<M::V>, Box<dyn VjpCheckpoint>), DiffsolError>
+) -> Result<(Solution<M::V>, Checkpoint), DiffsolError>
 where
     M: Matrix<T: Scalar> + DefaultSolver + 'static,
     M::V: DefaultDenseMatrix + Send,
@@ -432,27 +461,19 @@ where
     Tag: OdeSolverMethodTag<M, Eqn> + 'static,
     Tag::State: Send,
 {
-    // keep the parameters of all the lanes, so the backward pass can use them again
-    let mut params = M::V::zeros(problem.eqn.nparams(), problem.context().clone());
-    problem.eqn.get_params(&mut params);
+    let params = current_params(problem);
     let (ys, tape) = Tag::solver_vjp::<LS>(problem)?.solve_dense_vjp_fwd(t_eval)?;
     let mut soln = Solution::new_dense(t_eval.to_vec())?;
     soln.ys = ys;
     soln.stop_reason = Some(OdeSolverStopReason::TstopReached);
-    Ok((
-        soln,
-        Box::new(VjpCheckpointData::<M, Eqn, Tag>::new(
-            tape,
-            params,
-            method,
-            linear_solver,
-        )),
-    ))
+    let checkpoint =
+        Checkpoint::new::<Eqn, Tag, _>(params, tape, t_eval.len(), method, linear_solver);
+    Ok((soln, checkpoint))
 }
 
 fn solve_vjp_bkwd_with_tag<M, Eqn, LS, Tag>(
     problem: &mut OdeSolverProblem<Eqn>,
-    checkpoint: &dyn VjpCheckpoint,
+    checkpoint: &Checkpoint,
     dgdu_eval: &<M::V as DefaultDenseMatrix>::M,
 ) -> Result<M::V, DiffsolError>
 where
@@ -462,13 +483,13 @@ where
     Eqn: OdeEquationsImplicitAdjoint<M = M, T = M::T, V = M::V, C = M::C> + 'static,
     Tag: OdeSolverMethodTag<M, Eqn> + 'static,
 {
-    let data = checkpoint.data::<M, Eqn, Tag>()?;
+    let data = checkpoint.data::<Eqn, Tag, DenseVjpTape<M::V, Tag::State>>()?;
     // use the parameters of the forward pass
     problem.eqn.set_params(&data.params);
     // a solver at the end of the forward pass, where the backward pass starts, so that its
     // Newton matrix is a good preconditioner for the first transposed solves
-    let mut solver = Tag::solver_vjp_with_state::<LS>(problem, data.tape.end().clone())?;
-    solver.solve_dense_vjp_bkwd(&data.tape, dgdu_eval)
+    let mut solver = Tag::solver_vjp_with_state::<LS>(problem, data.payload.end().clone())?;
+    solver.solve_dense_vjp_bkwd(&data.payload, dgdu_eval)
 }
 
 impl OdeSolverType {
@@ -567,7 +588,7 @@ impl OdeSolverType {
         problem: &mut OdeSolverProblem<Eqn>,
         t_eval: &[M::T],
         linear_solver: LinearSolverType,
-    ) -> Result<(Solution<M::V>, Box<dyn AdjointCheckpoint>), DiffsolError>
+    ) -> Result<(Solution<M::V>, Checkpoint), DiffsolError>
     where
         M: Matrix<T: Scalar> + DefaultSolver + 'static,
         M::V: DefaultDenseMatrix,
@@ -640,7 +661,7 @@ impl OdeSolverType {
     pub(crate) fn solve_adjoint_bkwd<M, Eqn, BwdLS>(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
-        checkpoint: &dyn AdjointCheckpoint,
+        checkpoint: &Checkpoint,
         dgdu_eval: &<M::V as DefaultDenseMatrix>::M,
         t_eval: &[M::T],
     ) -> Result<M::V, DiffsolError>
@@ -656,8 +677,8 @@ impl OdeSolverType {
     {
         match checkpoint.method() {
             OdeSolverType::Bdf => {
-                let data = checkpoint.data::<M, Eqn, BdfTag>()?;
-                match data.linear_solver() {
+                let data = checkpoint.data::<Eqn, BdfTag, _>()?;
+                match checkpoint.linear_solver() {
                     LinearSolverType::Default => {
                         solve_adjoint_bkwds_with_fwd_tag::<
                             M,
@@ -688,8 +709,8 @@ impl OdeSolverType {
                 }
             }
             OdeSolverType::Esdirk34 => {
-                let data = checkpoint.data::<M, Eqn, Esdirk34Tag>()?;
-                match data.linear_solver() {
+                let data = checkpoint.data::<Eqn, Esdirk34Tag, _>()?;
+                match checkpoint.linear_solver() {
                     LinearSolverType::Default => {
                         solve_adjoint_bkwds_with_fwd_tag::<
                             M,
@@ -720,8 +741,8 @@ impl OdeSolverType {
                 }
             }
             OdeSolverType::TrBdf2 => {
-                let data = checkpoint.data::<M, Eqn, TrBdf2Tag>()?;
-                match data.linear_solver() {
+                let data = checkpoint.data::<Eqn, TrBdf2Tag, _>()?;
+                match checkpoint.linear_solver() {
                     LinearSolverType::Default => {
                         solve_adjoint_bkwds_with_fwd_tag::<
                             M,
@@ -752,8 +773,8 @@ impl OdeSolverType {
                 }
             }
             OdeSolverType::Tsit45 => {
-                let data = checkpoint.data::<M, Eqn, Tsit45Tag>()?;
-                match data.linear_solver() {
+                let data = checkpoint.data::<Eqn, Tsit45Tag, _>()?;
+                match checkpoint.linear_solver() {
                     LinearSolverType::Default => {
                         solve_adjoint_bkwds_with_fwd_tag::<
                             M,
@@ -792,7 +813,7 @@ impl OdeSolverType {
         problem: &mut OdeSolverProblem<Eqn>,
         t_eval: &[M::T],
         linear_solver: LinearSolverType,
-    ) -> Result<(Solution<M::V>, Box<dyn VjpCheckpoint>), DiffsolError>
+    ) -> Result<(Solution<M::V>, Checkpoint), DiffsolError>
     where
         M: Matrix<T: Scalar> + DefaultSolver + 'static,
         M::V: DefaultDenseMatrix + Send,
@@ -833,7 +854,7 @@ impl OdeSolverType {
     /// pass that made `checkpoint`, because the tape holds states of that solver.
     pub(crate) fn solve_vjp_bkwd<M, Eqn>(
         problem: &mut OdeSolverProblem<Eqn>,
-        checkpoint: &dyn VjpCheckpoint,
+        checkpoint: &Checkpoint,
         dgdu_eval: &<M::V as DefaultDenseMatrix>::M,
     ) -> Result<M::V, DiffsolError>
     where
@@ -845,33 +866,11 @@ impl OdeSolverType {
         for<'b> &'b M::V: VectorRef<M::V>,
         for<'b> &'b M: MatrixRef<M>,
     {
-        macro_rules! with_ls {
-            ($tag:ty) => {
-                match checkpoint.linear_solver() {
-                    LinearSolverType::Default => {
-                        solve_vjp_bkwd_with_tag::<M, Eqn, <M as DefaultSolver>::LS, $tag>(
-                            problem, checkpoint, dgdu_eval,
-                        )
-                    }
-                    LinearSolverType::Lu => {
-                        solve_vjp_bkwd_with_tag::<M, Eqn, <M as LuValidator<M>>::LS, $tag>(
-                            problem, checkpoint, dgdu_eval,
-                        )
-                    }
-                    LinearSolverType::Klu => {
-                        solve_vjp_bkwd_with_tag::<M, Eqn, <M as KluValidator<M>>::LS, $tag>(
-                            problem, checkpoint, dgdu_eval,
-                        )
-                    }
-                }
-            };
-        }
-        match checkpoint.method() {
-            OdeSolverType::Bdf => with_ls!(BdfTag),
-            OdeSolverType::Esdirk34 => with_ls!(Esdirk34Tag),
-            OdeSolverType::TrBdf2 => with_ls!(TrBdf2Tag),
-            OdeSolverType::Tsit45 => with_ls!(Tsit45Tag),
-        }
+        dispatch!(
+            checkpoint.method(),
+            checkpoint.linear_solver(),
+            solve_vjp_bkwd_with_tag(problem, checkpoint, dgdu_eval)
+        )
     }
 }
 
@@ -1179,7 +1178,7 @@ mod tests {
         let gradient = OdeSolverType::TrBdf2
             .solve_adjoint_bkwd::<M, diffsol::DiffSl<M, diffsol::LlvmModule>, <M as LuValidator<M>>::LS>(
                 &mut problem,
-                checkpoint.as_ref(),
+                &checkpoint,
                 &dgdu,
                 &soln.ts,
             )
@@ -1240,7 +1239,7 @@ mod tests {
             let gradient = backwards_method
                 .solve_adjoint_bkwd::<M, diffsol::DiffSl<M, diffsol::LlvmModule>, <M as crate::valid_linear_solver::KluValidator<M>>::LS>(
                     &mut problem,
-                    checkpoint.as_ref(),
+                    &checkpoint,
                     &dgdu,
                     &soln.ts,
                 )
@@ -1266,7 +1265,7 @@ mod tests {
         let gradient = OdeSolverType::Bdf
             .solve_adjoint_bkwd::<M, diffsol::DiffSl<M, diffsol::LlvmModule>, <M as DefaultSolver>::LS>(
                 &mut problem,
-                checkpoint.as_ref(),
+                &checkpoint,
                 &dgdu,
                 &soln.ts,
             )
@@ -1322,12 +1321,9 @@ mod tests {
                     vec![1.0; nout * t_eval.len()],
                     problem.context().to_owned(),
                 );
-                let gradient = OdeSolverType::solve_vjp_bkwd::<M, Eqn>(
-                    &mut problem,
-                    checkpoint.as_ref(),
-                    &dgdu,
-                )
-                .unwrap();
+                let gradient =
+                    OdeSolverType::solve_vjp_bkwd::<M, Eqn>(&mut problem, &checkpoint, &dgdu)
+                        .unwrap();
                 assert_eq!(gradient.len(), 1);
                 assert_close(
                     gradient.get_index(0),
@@ -1363,7 +1359,7 @@ mod tests {
             let gradient = OdeSolverType::Bdf
                 .solve_adjoint_bkwd::<M, diffsol::DiffSl<M, diffsol::LlvmModule>, <M as DefaultSolver>::LS>(
                     &mut problem,
-                    checkpoint.as_ref(),
+                    &checkpoint,
                     &dgdu,
                     &soln.ts,
                 )

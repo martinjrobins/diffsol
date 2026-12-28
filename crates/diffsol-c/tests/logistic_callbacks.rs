@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::{
-    all_ode_solvers, assert_close, assert_solution_tail, hybrid_logistic_state,
+    all_ode_solvers, assert_close, assert_solution_tail, err_string, hybrid_logistic_state,
     hybrid_logistic_state_dr, lane_f64, logistic_integral, logistic_integral_dr, logistic_state,
     logistic_state_dr, matrix_tensor, test_items, vector_tensor, ASSERT_TOL, LOGISTIC_X0,
 };
@@ -344,13 +344,6 @@ fn new_callbacks_batched<T: diffsol_c::CallbackScalar>(
     // SAFETY: the test callbacks are valid, use the documented lengths, and each test gives
     // its own `user_data` to one solver only
     unsafe { OdeWrapper::new_callbacks(desc, matrix_type, linear_solver, ode_solver, nbatch) }
-}
-
-fn err_string<T>(result: Result<T, diffsol_c::DiffsolRtError>) -> String {
-    match result {
-        Ok(_) => panic!("expected an error"),
-        Err(err) => err.to_string(),
-    }
 }
 
 #[test]
@@ -1989,6 +1982,144 @@ fn c_api_vjp_solves_and_frees() {
 
     unsafe {
         diffsol_vjp_checkpoint_free(checkpoint);
+        diffsol_solution_wrapper_free(solution);
+        diffsol_ode_free(ode);
+    }
+}
+
+#[test]
+fn c_api_adjoint_solves_and_frees() {
+    use diffsol_c::adjoint_checkpoint_c::diffsol_adjoint_checkpoint_free;
+    use diffsol_c::ode_c::{
+        diffsol_ode_solve_adjoint_bkwd, diffsol_ode_solve_adjoint_fwd,
+        diffsol_ode_solve_continuous_adjoint,
+    };
+    use diffsol_c::solution_wrapper_c::{
+        diffsol_solution_wrapper_free, diffsol_solution_wrapper_get_ys,
+    };
+    use diffsol_c::tensor_c::diffsol_tensor_free;
+    use std::ptr;
+
+    // the C enum values of MatrixType::NalgebraDense, LinearSolverType::Default and
+    // OdeSolverType::Bdf
+    let (matrix_type, linear_solver, ode_solver) = (0, 0, 0);
+    let (ud, _) = new_user_data(0);
+    let desc = f64_callbacks::desc(ud);
+    let ode = unsafe {
+        diffsol_ode_new_callbacks_f64(&desc, matrix_type, linear_solver, ode_solver, 1, 0)
+    };
+    // `as_ref` checks for null, so no raw pointer is dereferenced
+    configure(unsafe { ode.as_ref() }.expect("the ODE is not null"));
+
+    let r = [2.0];
+    let params = TensorView::from_slice(&r, &[1, 1]);
+
+    // the integral of the output and its gradient
+    let final_time = 1.0;
+    let (mut integral, mut gradient) = (ptr::null_mut(), ptr::null_mut());
+    let status = unsafe {
+        diffsol_ode_solve_continuous_adjoint(ode, &params, final_time, &mut integral, &mut gradient)
+    };
+    assert_eq!(status, 0);
+    let integral_ref = unsafe { integral.as_ref() }.expect("the integral is not null");
+    assert_eq!(integral_ref.shape(), &[1, 1]);
+    assert_close(
+        value_f64(integral_ref, &[0, 0]),
+        logistic_integral(LOGISTIC_X0, r[0], final_time),
+        5e-5,
+        "C API integral",
+    );
+    let gradient_ref = unsafe { gradient.as_ref() }.expect("the gradient is not null");
+    assert_eq!(gradient_ref.shape(), &[1, 1, 1]);
+    assert_close(
+        value_f64(gradient_ref, &[0, 0, 0]),
+        logistic_integral_dr(LOGISTIC_X0, r[0], final_time),
+        5e-4,
+        "C API integral gradient",
+    );
+    unsafe {
+        diffsol_tensor_free(integral);
+        diffsol_tensor_free(gradient);
+    }
+
+    // the gradient of the objective of the VJP tests
+    let t_eval = VJP_T_EVAL;
+    let nt = t_eval.len();
+    let times = TensorView::from_slice(&t_eval, &[nt]);
+    let (mut solution, mut checkpoint) = (ptr::null_mut(), ptr::null_mut());
+    let status = unsafe {
+        diffsol_ode_solve_adjoint_fwd(ode, &params, &times, &mut solution, &mut checkpoint)
+    };
+    assert_eq!(status, 0);
+    assert!(!solution.is_null() && !checkpoint.is_null());
+
+    let mut ys = ptr::null_mut();
+    assert_eq!(
+        unsafe { diffsol_solution_wrapper_get_ys(solution, &mut ys) },
+        0
+    );
+    let dgdu = vjp_dgdu(unsafe { ys.as_ref() }.expect("ys is not null"));
+    let dgdu_values: Vec<f64> = (0..nt).map(|i| value_f64(&dgdu, &[0, i, 0])).collect();
+    unsafe { diffsol_tensor_free(ys) };
+    let dgdu = TensorView::from_slice(&dgdu_values, &[1, nt, 1]);
+
+    // the checkpoint can be used again
+    for _ in 0..2 {
+        let mut gradient = ptr::null_mut();
+        let status = unsafe {
+            diffsol_ode_solve_adjoint_bkwd(ode, solution, checkpoint, &dgdu, &mut gradient)
+        };
+        assert_eq!(status, 0);
+        let gradient_ref = unsafe { gradient.as_ref() }.expect("the gradient is not null");
+        assert_eq!(gradient_ref.shape(), &[1, 1, 1]);
+        assert_close(
+            value_f64(gradient_ref, &[0, 0, 0]),
+            vjp_expected_gradient(r[0]),
+            1e-4,
+            "C API adjoint gradient",
+        );
+        unsafe { diffsol_tensor_free(gradient) };
+    }
+
+    // null arguments are rejected, and a wrong number of times is an error of the solve
+    let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
+    let (mut other_solution, mut other_checkpoint) = (ptr::null_mut(), ptr::null_mut());
+    let short = TensorView::from_slice(&dgdu_values[..nt - 1], &[1, nt - 1, 1]);
+    let null = ptr::null_mut();
+    let bad = unsafe {
+        [
+            diffsol_ode_solve_continuous_adjoint(null, &params, final_time, &mut a, &mut b),
+            diffsol_ode_solve_continuous_adjoint(ode, ptr::null(), final_time, &mut a, &mut b),
+            diffsol_ode_solve_continuous_adjoint(ode, &params, final_time, &mut a, ptr::null_mut()),
+            diffsol_ode_solve_adjoint_fwd(
+                ode,
+                &params,
+                ptr::null(),
+                &mut other_solution,
+                &mut other_checkpoint,
+            ),
+            diffsol_ode_solve_adjoint_fwd(
+                ode,
+                &params,
+                &times,
+                &mut other_solution,
+                ptr::null_mut(),
+            ),
+            diffsol_ode_solve_adjoint_bkwd(ode, ptr::null(), checkpoint, &dgdu, &mut a),
+            diffsol_ode_solve_adjoint_bkwd(ode, solution, ptr::null(), &dgdu, &mut a),
+            diffsol_ode_solve_adjoint_bkwd(ode, solution, checkpoint, ptr::null(), &mut a),
+            diffsol_ode_solve_adjoint_bkwd(ode, solution, checkpoint, &short, &mut a),
+        ]
+    };
+    for (i, status) in bad.into_iter().enumerate() {
+        assert_ne!(status, 0, "call {i}");
+    }
+    assert!(a.is_null() && b.is_null());
+    assert!(other_solution.is_null() && other_checkpoint.is_null());
+
+    unsafe {
+        diffsol_adjoint_checkpoint_free(ptr::null_mut());
+        diffsol_adjoint_checkpoint_free(checkpoint);
         diffsol_solution_wrapper_free(solution);
         diffsol_ode_free(ode);
     }
