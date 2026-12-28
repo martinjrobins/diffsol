@@ -19,3 +19,6 @@ ndarray = "0.15"
 ndarray-npy = { version = "0.8", default-features = false }
 serde_json = "1"
 
+
+[lints]
+workspace = true

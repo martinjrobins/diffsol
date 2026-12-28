@@ -22,3 +22,6 @@ diffsl-llvm21 = ["diffsol-c/diffsl-llvm21", "diffsl-llvm"]
 [[bin]]
 name = "second_order"
 required-features = ["diffsl-llvm"]
+
+[lints]
+workspace = true

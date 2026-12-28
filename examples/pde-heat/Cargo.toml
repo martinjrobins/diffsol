@@ -14,3 +14,6 @@ diffsl-llvm18 = ["diffsol/diffsl-llvm18"]
 diffsol = { path = "../../crates/diffsol", features = ["diffsl-cranelift"] }
 faer = { workspace = true }
 plotly = { workspace = true }
+
+[lints]
+workspace = true

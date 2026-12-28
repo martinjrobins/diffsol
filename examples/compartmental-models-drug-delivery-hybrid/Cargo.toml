@@ -8,3 +8,6 @@ publish = false
 diffsol = { path = "../../crates/diffsol", features = ["diffsl-cranelift"] }
 nalgebra = { workspace = true }
 plotly = { workspace = true }
+
+[lints]
+workspace = true

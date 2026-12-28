@@ -20,3 +20,6 @@ diffsol = { path = "../../crates/diffsol", features = ["diffsl-cranelift"] }
 nalgebra = { workspace = true }
 numpy = "0.30.0"
 pyo3 = "0.30.1"
+
+[lints]
+workspace = true

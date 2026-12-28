@@ -11,3 +11,6 @@ nalgebra = { workspace = true }
 
 [features]
 autodiff = ["diffsol/autodiff"]
+
+[lints]
+workspace = true
