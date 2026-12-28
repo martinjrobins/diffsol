@@ -1074,6 +1074,10 @@ where
     Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
     AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
 {
+    fn solves_augmented(&self) -> bool {
+        self.s_op.is_some()
+    }
+
     /// The cotangents are as for [StepVjp::step_vjp].
     fn step_vjp2(
         &mut self,

@@ -41,6 +41,10 @@ use std::ops::{AddAssign, SubAssign};
 /// Second-order reverse-mode derivative of a checkpointed step with forward sensitivities. See the
 /// [module docs](self) for the cotangents and their lanes.
 pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVjp<'a, Eqn> {
+    /// Whether the solver's steps solve augmented equations, such as the forward sensitivities. If
+    /// not, the sensitivities in its state are not up to date.
+    fn solves_augmented(&self) -> bool;
+
     /// Pull `lambda` and `mu`, cotangent states at `end` of the sensitivities and of the state,
     /// back through the step that ended there. `end` is a state that a solver with forward
     /// sensitivities had straight after a step. On return they are the cotangent states at the
@@ -226,6 +230,9 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
     {
         let problem = self.problem();
         let eqn = &problem.eqn;
+        if !self.solves_augmented() {
+            return Err(ode_solver_error!(NoStepSensitivities));
+        }
         check_sens(problem, self.state().s)?;
         let nout = eqn.nout();
         let nt = t_eval.len();
@@ -1104,6 +1111,23 @@ mod tests {
             .unwrap()
             .solve_dense_vjp2_fwd(&t_eval)
             .is_err());
+        // nor if the solver starts from a state that has some, which its steps do not solve
+        macro_rules! check_stale {
+            ($sens:expr, $($solver:tt)*) => {
+                let mut sens = $sens.unwrap();
+                sens.step().unwrap();
+                let mut plain = problem.$($solver)*(sens.state_clone()).unwrap();
+                assert!(matches!(
+                    plain.solve_dense_vjp2_fwd(&t_eval),
+                    Err(DiffsolError::OdeSolverError(
+                        OdeSolverError::NoStepSensitivities
+                    ))
+                ));
+            };
+        }
+        check_stale!(problem.bdf_sens::<LS>(), bdf_solver::<LS>);
+        check_stale!(problem.tr_bdf2_sens::<LS>(), tr_bdf2_solver::<LS>);
+        check_stale!(problem.tsit45_sens(), tsit45_solver);
         let (ys, dys, tape) = problem
             .bdf_sens::<LS>()
             .unwrap()

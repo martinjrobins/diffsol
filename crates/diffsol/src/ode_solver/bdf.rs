@@ -2331,6 +2331,10 @@ where
     for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
     for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
 {
+    fn solves_augmented(&self) -> bool {
+        self.s_op.is_some()
+    }
+
     /// The cotangents are as for [StepVjp::step_vjp].
     fn step_vjp2(
         &mut self,
