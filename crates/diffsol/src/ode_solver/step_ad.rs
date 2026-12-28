@@ -377,12 +377,10 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     where
         Eqn::M: DefaultSolver,
     {
-        let init = InitialStateVjp::new(self.problem(), start)?;
-        if let Some(mu) = init.derivative_adjoint(cotangent)? {
-            init.pull_derivative(&mu, cotangent, p_bar);
-        }
-        let lambda = init.residual_adjoint(cotangent)?;
-        init.pull_residual(&lambda, cotangent, p_bar);
+        let problem = self.problem();
+        check_initial_time(problem, start)?;
+        let init = ConsistentStateVjp::new(problem, start);
+        init.pull_consistent(cotangent, p_bar)?;
         init.pull_init(cotangent, p_bar);
         Ok(())
     }
@@ -509,64 +507,89 @@ pub(crate) fn check_dense_cotangent<M: Matrix>(
     Ok(lanes / base_lanes)
 }
 
-/// The parts of [StepVjp::initial_state_vjp], in the order they are used: the time derivative of
-/// a state with algebraic parts ([Self::derivative_adjoint], [Self::pull_derivative]), the
-/// residual `f(y) - M dy` ([Self::residual_adjoint], [Self::pull_residual]), and the init operator
-/// ([Self::pull_init]). [crate::StepVjp2::initial_state_vjp2] adds the second-order terms between
-/// them.
-pub(crate) struct InitialStateVjp<'e, Eqn: OdeEquations> {
+/// Check that `start` is at the initial time of `problem`, for the derivative of the initial state.
+pub(crate) fn check_initial_time<Eqn: OdeEquations, S: OdeSolverState<Eqn::V>>(
+    problem: &OdeSolverProblem<Eqn>,
+    start: &S,
+) -> Result<(), DiffsolError> {
+    if start.as_ref().t != problem.t0 {
+        return Err(ode_solver_error!(
+            Other,
+            "the derivative of the initial state needs the state at the problem's initial time"
+        ));
+    }
+    Ok(())
+}
+
+/// The reverse of [crate::StateRefMut::set_consistent] at a consistent state, in the order the
+/// parts are used: the time derivative of a state with algebraic parts
+/// ([Self::derivative_adjoint], [Self::pull_derivative]), and the residual `f(y) - M dy`
+/// ([Self::residual_adjoint], [Self::pull_residual]). [Self::pull_consistent] does both. At the
+/// initial state, the init operator ([Self::pull_init]) follows.
+/// [crate::StepVjp2::initial_state_vjp2] adds the second-order terms between them.
+pub(crate) struct ConsistentStateVjp<'e, Eqn: OdeEquations> {
     eqn: &'e Eqn,
     pub(crate) y0: &'e Eqn::V,
     pub(crate) dy0: &'e Eqn::V,
     pub(crate) t0: Eqn::T,
-    mass: Option<InitialMass<Eqn::M>>,
+    mass: Option<ConsistentMass<Eqn::M>>,
 }
 
 /// The mass matrix, its algebraic and differential indices, and with algebraic states the rhs
-/// Jacobian at the initial state.
-struct InitialMass<M: Matrix> {
+/// Jacobian at the state.
+struct ConsistentMass<M: Matrix> {
     mass: M,
     algebraic: <M::V as Vector>::Index,
     differential: <M::V as Vector>::Index,
     jac: Option<M>,
 }
 
-impl<'e, Eqn> InitialStateVjp<'e, Eqn>
+impl<'e, Eqn> ConsistentStateVjp<'e, Eqn>
 where
     Eqn: OdeEquationsImplicitAdjoint,
     Eqn::M: DefaultSolver,
 {
-    /// Fails if `start` is not at the problem's initial time.
+    /// `state` must be consistent.
     pub(crate) fn new<S: OdeSolverState<Eqn::V>>(
         problem: &'e OdeSolverProblem<Eqn>,
-        start: &'e S,
-    ) -> Result<Self, DiffsolError> {
-        let start = start.as_ref();
-        if start.t != problem.t0 {
-            return Err(ode_solver_error!(
-                Other,
-                "the derivative of the initial state needs the state at the problem's initial time"
-            ));
-        }
+        state: &'e S,
+    ) -> Self {
+        let state = state.as_ref();
         let eqn = &problem.eqn;
         let mass = eqn.mass().map(|mass| {
-            let mass = mass.matrix(start.t);
+            let mass = mass.matrix(state.t);
             let (algebraic, differential) = mass.partition_indices_by_zero_diagonal();
-            let jac = (!algebraic.is_empty()).then(|| eqn.rhs().jacobian(start.y, start.t));
-            InitialMass {
+            let jac = (!algebraic.is_empty()).then(|| eqn.rhs().jacobian(state.y, state.t));
+            ConsistentMass {
                 jac,
                 mass,
                 algebraic,
                 differential,
             }
         });
-        Ok(Self {
+        Self {
             eqn,
-            y0: start.y,
-            dy0: start.dy,
-            t0: start.t,
+            y0: state.y,
+            dy0: state.dy,
+            t0: state.t,
             mass,
-        })
+        }
+    }
+
+    /// Pull the cotangent of `y` and `dy` back to the value of `y` before
+    /// [crate::StateRefMut::set_consistent], which the cotangent's `y` then holds, and to the
+    /// parameters.
+    pub(crate) fn pull_consistent<S: OdeSolverState<Eqn::V>>(
+        &self,
+        c: &mut S,
+        p_bar: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        if let Some(mu) = self.derivative_adjoint(c)? {
+            self.pull_derivative(&mu, c, p_bar);
+        }
+        let lambda = self.residual_adjoint(c.as_ref().y, c.as_ref().dy)?;
+        self.pull_residual(&lambda, c.as_mut().y, p_bar);
+        Ok(())
     }
 
     /// With algebraic states, the consistent initialisation solves `A dy = b`, with
@@ -641,43 +664,37 @@ where
 
     /// The cotangent `lambda` of the residual `f(y) - M dy` of the initialisation, once
     /// [Self::pull_derivative] has used up the cotangent of `dy` of a state with algebraic parts.
-    pub(crate) fn residual_adjoint<S: OdeSolverState<Eqn::V>>(
+    pub(crate) fn residual_adjoint(
         &self,
-        c: &S,
+        y_bar: &Eqn::V,
+        dy_bar: &Eqn::V,
     ) -> Result<Eqn::V, DiffsolError> {
-        let c = c.as_ref();
         let Some(m) = self.mass.as_ref() else {
             // dy = f(y)
-            return Ok(c.dy.clone());
+            return Ok(dy_bar.clone());
         };
         let Some(jac) = m.jac.as_ref() else {
             // M dy = f(y), so lambda = M^{-T} dy_bar
-            let mut lambda = c.dy.clone();
+            let mut lambda = dy_bar.clone();
             solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&m.mass, &mut lambda, true)?;
             return Ok(lambda);
         };
         // the algebraic y is solved for from f_a(y) = 0, and dy_bar = 0, so
         //   lambda_d = 0 and lambda_a = -f_aa^{-T} y_bar_a
-        let mut lambda_a = Eqn::V::zeros(m.algebraic.len(), c.y.context().clone());
-        lambda_a.gather(c.y, &m.algebraic);
+        let mut lambda_a = Eqn::V::zeros(m.algebraic.len(), y_bar.context().clone());
+        lambda_a.gather(y_bar, &m.algebraic);
         lambda_a *= scale(-Eqn::T::one());
         let [_, _, _, (f_aa, _)] = jac.split(&m.algebraic);
         solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&f_aa, &mut lambda_a, true)?;
-        let mut lambda = Eqn::V::zeros(c.y.len(), c.y.context().clone());
+        let mut lambda = Eqn::V::zeros(y_bar.len(), y_bar.context().clone());
         lambda_a.scatter(&m.algebraic, &mut lambda);
         Ok(lambda)
     }
 
     /// Pull `lambda` of [Self::residual_adjoint] back to `y` and the parameters.
-    pub(crate) fn pull_residual<S: OdeSolverState<Eqn::V>>(
-        &self,
-        lambda: &Eqn::V,
-        c: &mut S,
-        p_bar: &mut Eqn::V,
-    ) {
-        let y_bar = c.as_mut().y;
+    pub(crate) fn pull_residual(&self, lambda: &Eqn::V, y_bar: &mut Eqn::V, p_bar: &mut Eqn::V) {
         pull_op(&self.eqn.rhs(), self.y0, self.t0, lambda, y_bar, p_bar);
-        // the algebraic y is solved for, so its initial value does not matter
+        // the algebraic y is solved for, so its value before the solve does not matter
         if let Some(m) = self.mass.as_ref() {
             y_bar.assign_at_indices(&m.algebraic, Eqn::T::zero());
         }

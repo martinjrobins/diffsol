@@ -355,7 +355,7 @@ impl<V: Vector> StateRefMut<'_, V> {
     /// from the equations after it: add `G_pᵀ μ⁺ - r_{p,k}ᵀ α` to `sg`, and return
     /// `w = G_xᵀ μ⁺ - r_{x,k}ᵀ α` and the root basis vector of `α` (one lane per adjoint channel;
     /// entry `k = root_idx` is `α = (μ⁺ · c - l⁺ + l⁻) / d`, and the other entries are 0).
-    fn adjoint_reset_minus<Eqn>(
+    pub(crate) fn adjoint_reset_minus<Eqn>(
         eqn: &Eqn,
         root_idx: usize,
         fwd_state_minus: StateRef<'_, V>,

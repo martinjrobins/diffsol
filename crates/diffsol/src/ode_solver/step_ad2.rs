@@ -24,7 +24,8 @@
 //! call it for `lambda` and for `mu`.
 
 use super::step_ad::{
-    check_dense_cotangent, dense_forward_pass, pull_op, DenseVjpTape, InitialStateVjp, StepVjp,
+    check_dense_cotangent, check_initial_time, dense_forward_pass, pull_op, ConsistentStateVjp,
+    DenseVjpTape, StepVjp,
 };
 use super::{adjoint2::output_derivative, root_event::transpose_derivative};
 use crate::ode_equations::adjoint2_equations::Adjoint2Lanes;
@@ -83,7 +84,8 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         Eqn::M: DefaultSolver,
     {
         let problem = self.problem();
-        let init = InitialStateVjp::new(problem, start)?;
+        check_initial_time(problem, start)?;
+        let init = ConsistentStateVjp::new(problem, start);
         let (lambda_y, mu_y) = (lambda.as_ref().y, mu.as_ref().y);
         check_step_vjp2_inputs(problem, start.as_ref().s, true, lambda_y, mu_y)?;
         let rhs = problem.eqn.rhs();
@@ -122,13 +124,13 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
             });
         }
 
-        let adj = init.residual_adjoint(lambda)?;
-        init.pull_residual(&adj, lambda, p_bar);
+        let adj = init.residual_adjoint(lambda.as_ref().y, lambda.as_ref().dy)?;
+        init.pull_residual(&adj, lambda.as_mut().y, p_bar);
         work.update(&rhs, y0, t0, &adj);
         mu.as_mut().y.sub_assign(work.y_term());
         p_bar2.sub_assign(work.p_term());
-        let adj_mu = init.residual_adjoint(mu)?;
-        init.pull_residual(&adj_mu, mu, p_bar2);
+        let adj_mu = init.residual_adjoint(mu.as_ref().y, mu.as_ref().dy)?;
+        init.pull_residual(&adj_mu, mu.as_mut().y, p_bar2);
 
         init.pull_init(lambda, p_bar);
         init.pull_init(mu, p_bar2);
