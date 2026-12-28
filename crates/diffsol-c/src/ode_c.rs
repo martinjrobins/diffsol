@@ -2220,7 +2220,11 @@ mod external_dynamic_tests {
                 DIFFSOL_ERR
             );
             assert!(solution.is_null());
-            assert_last_error_contains("Second-order");
+            assert_last_error_contains(if cfg!(target_os = "windows") {
+                "not supported on Windows"
+            } else {
+                "Second-order"
+            });
             diffsol_ode_free(ode);
         }
     }
