@@ -180,7 +180,7 @@ use diffsol::{
 use num_traits::Zero;
 
 use crate::{
-    error::{unsupported, DiffsolRtError},
+    error::DiffsolRtError,
     linear_solver_type::LinearSolverType,
     matrix_type::MatrixType,
     ode::OdeWrapper,
@@ -733,7 +733,9 @@ impl OdeWrapper {
         callbacks.check_nbatch(nbatch)?;
         #[cfg(not(feature = "cuda"))]
         if matches!(matrix_type, MatrixType::CudaDense { .. }) {
-            return unsupported("the cuda_dense matrix type needs the `cuda` feature");
+            return crate::error::unsupported(
+                "the cuda_dense matrix type needs the `cuda` feature",
+            );
         }
         // SAFETY: the caller guarantees the conditions of `OdeCallbacks::new`
         unsafe {
