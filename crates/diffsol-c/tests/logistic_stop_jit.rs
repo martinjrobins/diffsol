@@ -27,6 +27,7 @@ fn make_no_reset_stop_ode(ode_solver: OdeSolverType) -> OdeWrapper {
         MatrixType::NalgebraDense,
         LinearSolverType::Default,
         ode_solver,
+        false,
     )
     .unwrap();
     ode.set_rtol(1e-8).unwrap();

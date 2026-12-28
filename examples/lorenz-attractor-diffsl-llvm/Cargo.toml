@@ -14,3 +14,6 @@ diffsl-llvm = []
 
 [dependencies]
 diffsol = { path = "../../crates/diffsol" }
+
+[lints]
+workspace = true

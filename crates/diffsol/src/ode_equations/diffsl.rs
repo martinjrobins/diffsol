@@ -368,6 +368,12 @@ pub struct DiffSl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> {
 }
 
 impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> DiffSl<M, CG> {
+    /// Whether the compiled module has the second-order derivative functions, which the
+    /// second-order sensitivities and adjoints need (see [DiffSlCompileOptions::second_order]).
+    pub fn supports_second_order(&self) -> bool {
+        self.context.compiler.supports_second_order_autodiff()
+    }
+
     /// Create a `DiffSl` instance from a pre-compiled `DiffSlContext`.
     ///
     /// This function extracts the sparsity patterns and Jacobian colorings from the compiled

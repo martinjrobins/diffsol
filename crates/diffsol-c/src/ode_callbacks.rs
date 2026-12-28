@@ -40,6 +40,34 @@
 //! `J` is the Jacobian of the function with respect to the state `x`. `J_p` is the Jacobian
 //! with respect to the parameters `p`.
 //!
+//! # Second derivatives
+//!
+//! The second-order solves (`solve_fwd_sens2`, `solve_adjoint2_fwd`, `solve_adjoint2_bkwd` and
+//! `solve_continuous_adjoint2`) also need the callbacks in this table. `F` is one of `rhs`,
+//! `root`, `out` and `reset`, and `nf` is the number of its values (nstates, nroots, nout and
+//! nstates). `F_xp[u, v]` is the second derivative of `F` along the state direction `u` and the
+//! parameter direction `v`, and so on.
+//!
+//! | callback | output `y` | size of `y` |
+//! |---|---|---|
+//! | `F_hess(x, p, t, u1, v1, u2, v2, y)` | `F_xx[u1, u2] + F_xp[u1, v2] + F_xp[u2, v1] + F_pp[v1, v2]` | nf |
+//! | `F_hess_adjoint(x, p, t, w, u, v, y)` | `-(F_xx[u] + F_xp[v])^T w` | nstates |
+//! | `F_sens_hess_adjoint(x, p, t, w, u, v, y)` | `-(F_px[u] + F_pp[v])^T w` | nparams |
+//! | `init_hess(p, t, v1, v2, y)` | `F_pp[v1, v2]` | nstates |
+//! | `init_sens_hess_adjoint(p, t, w, v, y)` | `-(F_pp[v])^T w` | nparams |
+//!
+//! The state directions `u`, `u1` and `u2` have nstates values, the parameter directions `v`,
+//! `v1` and `v2` have nparams values, and the adjoint `w` has `nf` values (nstates for `init`).
+//! `F_hess_adjoint` is the derivative of `F_adjoint` along `(u, v)`, and `F_sens_hess_adjoint` is
+//! the derivative of `F_sens_adjoint`.
+//!
+//! If a function is linear in `x` and `p` together, its second derivatives are zero. Then the
+//! callback must write zeros to `y`: a callback that is not given is an error, not a zero.
+//!
+//! There are no callbacks for the derivatives with respect to `t`, which the solver needs at a
+//! root or a reset. The solver calculates them with finite differences in `t` of the callbacks.
+//! Thus it calls the callbacks at times a small distance before and after the event.
+//!
 //! # Lanes
 //!
 //! The output `y` has `P * B` lanes, as the grid `[P, B]`. Lane `(k, b)` of each argument has
@@ -71,7 +99,7 @@
 //! The `root` and `reset` callbacks are not available with more than one lane (`nbatch > 1`).
 //!
 //! Each `*_adjoint` and `*_sens_adjoint` callback calculates the *negative* transposed product.
-//! For example, `out_adjoint` calculates `y = -J^T v`, and `init_sens_adjoint` calculates
+//! The `*_hess_adjoint` callbacks have the same sign. For example, `out_adjoint` calculates `y = -J^T v`, and `init_sens_adjoint` calculates
 //! `y = -(dy0/dp)^T v`. `mass_adjoint` is the only exception: it calculates `y = M^T v + beta y`.
 //!
 //! Each callback has the same meaning as the related [`diffsol::OdeBuilder`] closure. For
@@ -142,9 +170,11 @@ use diffsol::{
     },
     matrix::sparsity::MatrixSparsity,
     op::OpStatistics,
-    ConstantOp, ConstantOpSens, ConstantOpSensAdjoint, Context, LinearOp, LinearOpTranspose,
-    Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
-    NonLinearOpSensAdjoint, OdeEquations, OdeEquationsRef, Op, Scalar, Vector,
+    ConstantOp, ConstantOpHessian, ConstantOpSens, ConstantOpSensAdjoint,
+    ConstantOpSensHessianAdjoint, Context, LinearOp, LinearOpTranspose, Matrix, NonLinearOp,
+    NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint, NonLinearOpJacobian,
+    NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
+    OdeEquationsRef, Op, Scalar, Vector,
 };
 
 use num_traits::Zero;
@@ -223,6 +253,52 @@ pub type OdeCallbackMassFn<T> = Option<
     ) -> i32,
 >;
 
+/// The second derivative along the two directions `(u1, v1)` and `(u2, v2)` in `(x, p)` space:
+/// used for every `*_hess` callback of `rhs`, `root`, `out` and `reset`.
+pub type OdeCallbackHessFn<T> = Option<
+    unsafe extern "C" fn(
+        x: *const TensorView<'_>,
+        p: *const TensorView<'_>,
+        t: T,
+        u1: *const TensorView<'_>,
+        v1: *const TensorView<'_>,
+        u2: *const TensorView<'_>,
+        v2: *const TensorView<'_>,
+        y: *mut TensorViewMut<'_>,
+        user_data: *mut c_void,
+    ) -> i32,
+>;
+
+/// The derivative along the direction `(u, v)` in `(x, p)` space of an adjoint product with `w`:
+/// used for every `*_hess_adjoint` and `*_sens_hess_adjoint` callback of `rhs`, `root`, `out` and
+/// `reset`.
+pub type OdeCallbackHessAdjointFn<T> = Option<
+    unsafe extern "C" fn(
+        x: *const TensorView<'_>,
+        p: *const TensorView<'_>,
+        t: T,
+        w: *const TensorView<'_>,
+        u: *const TensorView<'_>,
+        v: *const TensorView<'_>,
+        y: *mut TensorViewMut<'_>,
+        user_data: *mut c_void,
+    ) -> i32,
+>;
+
+/// The second derivative of the initial state: used for `init_hess`, where `a` and `b` are the
+/// parameter directions `v1` and `v2`, and for `init_sens_hess_adjoint`, where `a` is the adjoint
+/// `w` and `b` is the parameter direction `v`.
+pub type OdeCallbackInitHessFn<T> = Option<
+    unsafe extern "C" fn(
+        p: *const TensorView<'_>,
+        t: T,
+        a: *const TensorView<'_>,
+        b: *const TensorView<'_>,
+        y: *mut TensorViewMut<'_>,
+        user_data: *mut c_void,
+    ) -> i32,
+>;
+
 /// Frees `user_data`, see the [module documentation](self).
 pub type OdeCallbackFreeFn = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
 
@@ -252,10 +328,15 @@ pub struct OdeCallbacksDesc<T> {
     pub rhs_sens: OdeCallbackMulFn<T>,
     pub rhs_adjoint: OdeCallbackMulFn<T>,
     pub rhs_sens_adjoint: OdeCallbackMulFn<T>,
+    pub rhs_hess: OdeCallbackHessFn<T>,
+    pub rhs_hess_adjoint: OdeCallbackHessAdjointFn<T>,
+    pub rhs_sens_hess_adjoint: OdeCallbackHessAdjointFn<T>,
 
     pub init: OdeCallbackInitFn<T>,
     pub init_sens: OdeCallbackInitMulFn<T>,
     pub init_sens_adjoint: OdeCallbackInitMulFn<T>,
+    pub init_hess: OdeCallbackInitHessFn<T>,
+    pub init_sens_hess_adjoint: OdeCallbackInitHessFn<T>,
 
     pub mass: OdeCallbackMassFn<T>,
     pub mass_adjoint: OdeCallbackMassFn<T>,
@@ -265,18 +346,27 @@ pub struct OdeCallbacksDesc<T> {
     pub root_sens: OdeCallbackMulFn<T>,
     pub root_adjoint: OdeCallbackMulFn<T>,
     pub root_sens_adjoint: OdeCallbackMulFn<T>,
+    pub root_hess: OdeCallbackHessFn<T>,
+    pub root_hess_adjoint: OdeCallbackHessAdjointFn<T>,
+    pub root_sens_hess_adjoint: OdeCallbackHessAdjointFn<T>,
 
     pub out: OdeCallbackFn<T>,
     pub out_jac: OdeCallbackMulFn<T>,
     pub out_sens: OdeCallbackMulFn<T>,
     pub out_adjoint: OdeCallbackMulFn<T>,
     pub out_sens_adjoint: OdeCallbackMulFn<T>,
+    pub out_hess: OdeCallbackHessFn<T>,
+    pub out_hess_adjoint: OdeCallbackHessAdjointFn<T>,
+    pub out_sens_hess_adjoint: OdeCallbackHessAdjointFn<T>,
 
     pub reset: OdeCallbackFn<T>,
     pub reset_jac: OdeCallbackMulFn<T>,
     pub reset_sens: OdeCallbackMulFn<T>,
     pub reset_adjoint: OdeCallbackMulFn<T>,
     pub reset_sens_adjoint: OdeCallbackMulFn<T>,
+    pub reset_hess: OdeCallbackHessFn<T>,
+    pub reset_hess_adjoint: OdeCallbackHessAdjointFn<T>,
+    pub reset_sens_hess_adjoint: OdeCallbackHessAdjointFn<T>,
 }
 
 // SAFETY: `user_data` is the only field that is not `Send`. The caller of the C API agrees to
@@ -341,9 +431,14 @@ impl<T> OdeCallbacksDesc<T> {
             rhs_sens: None,
             rhs_adjoint: None,
             rhs_sens_adjoint: None,
+            rhs_hess: None,
+            rhs_hess_adjoint: None,
+            rhs_sens_hess_adjoint: None,
             init: Some(init),
             init_sens: None,
             init_sens_adjoint: None,
+            init_hess: None,
+            init_sens_hess_adjoint: None,
             mass: None,
             mass_adjoint: None,
             root: None,
@@ -351,16 +446,25 @@ impl<T> OdeCallbacksDesc<T> {
             root_sens: None,
             root_adjoint: None,
             root_sens_adjoint: None,
+            root_hess: None,
+            root_hess_adjoint: None,
+            root_sens_hess_adjoint: None,
             out: None,
             out_jac: None,
             out_sens: None,
             out_adjoint: None,
             out_sens_adjoint: None,
+            out_hess: None,
+            out_hess_adjoint: None,
+            out_sens_hess_adjoint: None,
             reset: None,
             reset_jac: None,
             reset_sens: None,
             reset_adjoint: None,
             reset_sens_adjoint: None,
+            reset_hess: None,
+            reset_hess_adjoint: None,
+            reset_sens_hess_adjoint: None,
         }
     }
 
@@ -394,7 +498,15 @@ impl<T> OdeCallbacksDesc<T> {
             return Err("the 'mass_adjoint' callback requires the 'mass' callback".to_string());
         }
         // the derivative callbacks of root, out and reset, in the order of `SUFFIXES`
-        const SUFFIXES: [&str; 4] = ["jac", "sens", "adjoint", "sens_adjoint"];
+        const SUFFIXES: [&str; 7] = [
+            "jac",
+            "sens",
+            "adjoint",
+            "sens_adjoint",
+            "hess",
+            "hess_adjoint",
+            "sens_hess_adjoint",
+        ];
         let derived = [
             (
                 "root",
@@ -404,6 +516,9 @@ impl<T> OdeCallbacksDesc<T> {
                     self.root_sens.is_some(),
                     self.root_adjoint.is_some(),
                     self.root_sens_adjoint.is_some(),
+                    self.root_hess.is_some(),
+                    self.root_hess_adjoint.is_some(),
+                    self.root_sens_hess_adjoint.is_some(),
                 ],
             ),
             (
@@ -414,6 +529,9 @@ impl<T> OdeCallbacksDesc<T> {
                     self.out_sens.is_some(),
                     self.out_adjoint.is_some(),
                     self.out_sens_adjoint.is_some(),
+                    self.out_hess.is_some(),
+                    self.out_hess_adjoint.is_some(),
+                    self.out_sens_hess_adjoint.is_some(),
                 ],
             ),
             (
@@ -424,6 +542,9 @@ impl<T> OdeCallbacksDesc<T> {
                     self.reset_sens.is_some(),
                     self.reset_adjoint.is_some(),
                     self.reset_sens_adjoint.is_some(),
+                    self.reset_hess.is_some(),
+                    self.reset_hess_adjoint.is_some(),
+                    self.reset_sens_hess_adjoint.is_some(),
                 ],
             ),
         ];
@@ -922,6 +1043,61 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         });
     }
 
+    /// Evaluate `y = f(x, p, t, u1, v1, u2, v2)` for all the lanes, with
+    /// `dirs = [u1, v1, u2, v2]`.
+    fn eval_hess(
+        &self,
+        name: &'static str,
+        f: OdeCallbackHessFn<M::T>,
+        x: &M::V,
+        t: M::T,
+        dirs: [&M::V; 4],
+        y: &mut M::V,
+    ) {
+        let ud = self.callbacks.user_data;
+        let [u1, v1, u2, v2] = dirs;
+        let inputs = [x, &self.p, u1, v1, u2, v2];
+        self.eval_lanes(name, f, inputs, y, |f, [x, p, u1, v1, u2, v2], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(x, p, t, u1, v1, u2, v2, y, ud) }
+        });
+    }
+
+    /// Evaluate `y = f(x, p, t, w, u, v)` for all the lanes, with `dirs = [w, u, v]`.
+    fn eval_hess_adjoint(
+        &self,
+        name: &'static str,
+        f: OdeCallbackHessAdjointFn<M::T>,
+        x: &M::V,
+        t: M::T,
+        dirs: [&M::V; 3],
+        y: &mut M::V,
+    ) {
+        let ud = self.callbacks.user_data;
+        let [w, u, v] = dirs;
+        let inputs = [x, &self.p, w, u, v];
+        self.eval_lanes(name, f, inputs, y, |f, [x, p, w, u, v], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(x, p, t, w, u, v, y, ud) }
+        });
+    }
+
+    /// Evaluate `y = f(p, t, a, b)` for all the lanes.
+    fn eval_init_hess(
+        &self,
+        name: &'static str,
+        f: OdeCallbackInitHessFn<M::T>,
+        t: M::T,
+        [a, b]: [&M::V; 2],
+        y: &mut M::V,
+    ) {
+        let ud = self.callbacks.user_data;
+        self.eval_lanes(name, f, [&self.p, a, b], y, |f, [p, a, b], y| {
+            // SAFETY: the views have the documented layouts, and `ud` is the caller's `user_data`
+            unsafe { f(p, t, a, b, y, ud) }
+        });
+    }
+
     /// Evaluate `y = f(v, p, t, beta, y)` for all the lanes.
     fn eval_mass(
         &self,
@@ -1001,64 +1177,135 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         // implicit methods need the rhs Jacobian. Tsit45, the only explicit method, does not
         // support a mass matrix, so a mass matrix needs no separate row.
         let needs_rhs_jac = |method| !matches!(method, OdeSolverType::Tsit45);
+        // the rows that more than one requirement uses
+        let fwd_sens = || {
+            vec![
+                (true, "rhs_jac", cb.rhs_jac.is_some()),
+                (true, "rhs_sens", cb.rhs_sens.is_some()),
+                (true, "init_sens", cb.init_sens.is_some()),
+                (has_out, "out_jac", cb.out_jac.is_some()),
+                (has_out, "out_sens", cb.out_sens.is_some()),
+                (has_root, "root_jac", cb.root_jac.is_some()),
+                (has_root, "root_sens", cb.root_sens.is_some()),
+                (has_reset, "reset_jac", cb.reset_jac.is_some()),
+                (has_reset, "reset_sens", cb.reset_sens.is_some()),
+            ]
+        };
+        let vjp = |method| {
+            vec![
+                (needs_rhs_jac(method), "rhs_jac", cb.rhs_jac.is_some()),
+                (true, "rhs_adjoint", cb.rhs_adjoint.is_some()),
+                (true, "rhs_sens_adjoint", cb.rhs_sens_adjoint.is_some()),
+                (true, "init_sens_adjoint", cb.init_sens_adjoint.is_some()),
+                (cb.mass.is_some(), "mass_adjoint", cb.mass_adjoint.is_some()),
+                (has_out, "out_adjoint", cb.out_adjoint.is_some()),
+                (has_out, "out_sens_adjoint", cb.out_sens_adjoint.is_some()),
+            ]
+        };
+        let adjoint = |method| {
+            let mut rows = vjp(method);
+            rows.extend([
+                (has_root, "root_jac", cb.root_jac.is_some()),
+                (has_root, "root_adjoint", cb.root_adjoint.is_some()),
+                (
+                    has_root,
+                    "root_sens_adjoint",
+                    cb.root_sens_adjoint.is_some(),
+                ),
+                (has_reset, "reset_jac", cb.reset_jac.is_some()),
+                (has_reset, "reset_adjoint", cb.reset_adjoint.is_some()),
+                (
+                    has_reset,
+                    "reset_sens_adjoint",
+                    cb.reset_sens_adjoint.is_some(),
+                ),
+            ]);
+            rows
+        };
         let (operation, rows) = match requirement {
             EqnRequirement::Solve(method) => (
                 "this solver",
                 vec![(needs_rhs_jac(method), "rhs_jac", cb.rhs_jac.is_some())],
             ),
-            EqnRequirement::FwdSens => (
-                "a forward sensitivity solve",
-                vec![
-                    (true, "rhs_jac", cb.rhs_jac.is_some()),
-                    (true, "rhs_sens", cb.rhs_sens.is_some()),
-                    (true, "init_sens", cb.init_sens.is_some()),
-                    (has_out, "out_jac", cb.out_jac.is_some()),
-                    (has_out, "out_sens", cb.out_sens.is_some()),
-                    (has_root, "root_jac", cb.root_jac.is_some()),
-                    (has_root, "root_sens", cb.root_sens.is_some()),
-                    (has_reset, "reset_jac", cb.reset_jac.is_some()),
-                    (has_reset, "reset_sens", cb.reset_sens.is_some()),
-                ],
-            ),
-            EqnRequirement::Adjoint(method) => (
-                "an adjoint solve",
-                vec![
-                    (needs_rhs_jac(method), "rhs_jac", cb.rhs_jac.is_some()),
-                    (true, "rhs_adjoint", cb.rhs_adjoint.is_some()),
-                    (true, "rhs_sens_adjoint", cb.rhs_sens_adjoint.is_some()),
-                    (true, "init_sens_adjoint", cb.init_sens_adjoint.is_some()),
-                    (cb.mass.is_some(), "mass_adjoint", cb.mass_adjoint.is_some()),
-                    (has_out, "out_adjoint", cb.out_adjoint.is_some()),
-                    (has_out, "out_sens_adjoint", cb.out_sens_adjoint.is_some()),
-                    (has_root, "root_jac", cb.root_jac.is_some()),
-                    (has_root, "root_adjoint", cb.root_adjoint.is_some()),
+            EqnRequirement::FwdSens => ("a forward sensitivity solve", fwd_sens()),
+            EqnRequirement::Adjoint(method) => ("an adjoint solve", adjoint(method)),
+            // roots and resets are not supported, see GenericSolve::solve_vjp_fwd
+            EqnRequirement::Vjp(method) => ("a VJP solve", vjp(method)),
+            EqnRequirement::FwdSens2 => {
+                let mut rows = fwd_sens();
+                rows.extend([
+                    (true, "rhs_hess", cb.rhs_hess.is_some()),
+                    (true, "init_hess", cb.init_hess.is_some()),
+                    (has_out, "out_hess", cb.out_hess.is_some()),
+                    (has_root, "root_hess", cb.root_hess.is_some()),
+                    (has_reset, "reset_hess", cb.reset_hess.is_some()),
+                ]);
+                ("a second-order forward sensitivity solve", rows)
+            }
+            EqnRequirement::Adjoint2 {
+                method,
+                integrate_out,
+            } => {
+                // the forward pass also solves the forward sensitivities, but it does not
+                // calculate the sensitivities of the output
+                let mut rows = fwd_sens();
+                rows.retain(|&(_, name, _)| !matches!(name, "out_jac" | "out_sens"));
+                rows.extend(adjoint(method));
+                // a loss on the values of the output needs their sensitivities. The integral of
+                // the output needs them only where the time of a root changes it
+                let out_sens = has_out && (!integrate_out || has_root);
+                // the change of the outputs with the time of a stop
+                let out_hess = has_out && has_root && !has_reset && !integrate_out;
+                // the second time derivative of algebraic states at a root. The check does not
+                // know if the mass matrix is singular
+                let rhs_hess = has_root && cb.mass.is_some();
+                rows.extend([
+                    (out_sens, "out_jac", cb.out_jac.is_some()),
+                    (out_sens, "out_sens", cb.out_sens.is_some()),
+                    (out_hess, "out_hess", cb.out_hess.is_some()),
+                    (rhs_hess, "rhs_hess", cb.rhs_hess.is_some()),
+                    (true, "rhs_hess_adjoint", cb.rhs_hess_adjoint.is_some()),
+                    (
+                        true,
+                        "rhs_sens_hess_adjoint",
+                        cb.rhs_sens_hess_adjoint.is_some(),
+                    ),
+                    (
+                        true,
+                        "init_sens_hess_adjoint",
+                        cb.init_sens_hess_adjoint.is_some(),
+                    ),
+                    (has_out, "out_hess_adjoint", cb.out_hess_adjoint.is_some()),
+                    (
+                        has_out,
+                        "out_sens_hess_adjoint",
+                        cb.out_sens_hess_adjoint.is_some(),
+                    ),
+                    (has_root, "root_hess", cb.root_hess.is_some()),
                     (
                         has_root,
-                        "root_sens_adjoint",
-                        cb.root_sens_adjoint.is_some(),
+                        "root_hess_adjoint",
+                        cb.root_hess_adjoint.is_some(),
                     ),
-                    (has_reset, "reset_jac", cb.reset_jac.is_some()),
-                    (has_reset, "reset_adjoint", cb.reset_adjoint.is_some()),
+                    (
+                        has_root,
+                        "root_sens_hess_adjoint",
+                        cb.root_sens_hess_adjoint.is_some(),
+                    ),
+                    (has_reset, "reset_hess", cb.reset_hess.is_some()),
                     (
                         has_reset,
-                        "reset_sens_adjoint",
-                        cb.reset_sens_adjoint.is_some(),
+                        "reset_hess_adjoint",
+                        cb.reset_hess_adjoint.is_some(),
                     ),
-                ],
-            ),
-            // roots and resets are not supported, see GenericSolve::solve_vjp_fwd
-            EqnRequirement::Vjp(method) => (
-                "a VJP solve",
-                vec![
-                    (needs_rhs_jac(method), "rhs_jac", cb.rhs_jac.is_some()),
-                    (true, "rhs_adjoint", cb.rhs_adjoint.is_some()),
-                    (true, "rhs_sens_adjoint", cb.rhs_sens_adjoint.is_some()),
-                    (true, "init_sens_adjoint", cb.init_sens_adjoint.is_some()),
-                    (cb.mass.is_some(), "mass_adjoint", cb.mass_adjoint.is_some()),
-                    (has_out, "out_adjoint", cb.out_adjoint.is_some()),
-                    (has_out, "out_sens_adjoint", cb.out_sens_adjoint.is_some()),
-                ],
-            ),
+                    (
+                        has_reset,
+                        "reset_sens_hess_adjoint",
+                        cb.reset_sens_hess_adjoint.is_some(),
+                    ),
+                ]);
+                ("a second-order adjoint solve", rows)
+            }
         };
         match rows
             .into_iter()
@@ -1303,6 +1550,70 @@ macro_rules! impl_nonlinear_view {
                     .map(|p| p.sparsity.clone())
             }
         }
+
+        impl<M: CallbackMatrix> NonLinearOpHessian for $view<'_, M> {
+            fn hess_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                u1: &M::V,
+                v1: &M::V,
+                u2: &M::V,
+                v2: &M::V,
+                y: &mut M::V,
+            ) {
+                self.0.eval_hess(
+                    stringify!([<$f _hess>]),
+                    self.0.callbacks.[<$f _hess>],
+                    x,
+                    t,
+                    [u1, v1, u2, v2],
+                    y,
+                );
+            }
+        }
+
+        impl<M: CallbackMatrix> NonLinearOpHessianAdjoint for $view<'_, M> {
+            fn hess_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                lambda: &M::V,
+                u: &M::V,
+                v: &M::V,
+                y: &mut M::V,
+            ) {
+                self.0.eval_hess_adjoint(
+                    stringify!([<$f _hess_adjoint>]),
+                    self.0.callbacks.[<$f _hess_adjoint>],
+                    x,
+                    t,
+                    [lambda, u, v],
+                    y,
+                );
+            }
+        }
+
+        impl<M: CallbackMatrix> NonLinearOpSensHessianAdjoint for $view<'_, M> {
+            fn sens_hess_transpose_mul_inplace(
+                &self,
+                x: &M::V,
+                t: M::T,
+                lambda: &M::V,
+                u: &M::V,
+                v: &M::V,
+                y: &mut M::V,
+            ) {
+                self.0.eval_hess_adjoint(
+                    stringify!([<$f _sens_hess_adjoint>]),
+                    self.0.callbacks.[<$f _sens_hess_adjoint>],
+                    x,
+                    t,
+                    [lambda, u, v],
+                    y,
+                );
+            }
+        }
         }
     };
 }
@@ -1345,6 +1656,25 @@ impl<M: CallbackMatrix> ConstantOpSensAdjoint for OdeCallbacksInit<'_, M> {
             self.0.callbacks.init_sens_adjoint,
             t,
             v,
+            y,
+        );
+    }
+}
+
+impl<M: CallbackMatrix> ConstantOpHessian for OdeCallbacksInit<'_, M> {
+    fn hess_mul_inplace(&self, t: M::T, v1: &M::V, v2: &M::V, y: &mut M::V) {
+        self.0
+            .eval_init_hess("init_hess", self.0.callbacks.init_hess, t, [v1, v2], y);
+    }
+}
+
+impl<M: CallbackMatrix> ConstantOpSensHessianAdjoint for OdeCallbacksInit<'_, M> {
+    fn sens_hess_transpose_mul_inplace(&self, t: M::T, lambda: &M::V, v: &M::V, y: &mut M::V) {
+        self.0.eval_init_hess(
+            "init_sens_hess_adjoint",
+            self.0.callbacks.init_sens_hess_adjoint,
+            t,
+            [lambda, v],
             y,
         );
     }
@@ -1505,8 +1835,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use diffsol::{
-        ConstantOp, Context, LinearOp, LinearOpTranspose, Matrix, NalgebraContext, NalgebraMat,
-        NonLinearOp, NonLinearOpJacobian, OdeEquations, Vector,
+        ConstantOp, ConstantOpHessian, ConstantOpSensHessianAdjoint, Context, LinearOp,
+        LinearOpTranspose, Matrix, NalgebraContext, NalgebraMat, NonLinearOp, NonLinearOpHessian,
+        NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSensHessianAdjoint,
+        OdeEquations, Vector,
     };
 
     use super::{for_each_batch, OdeCallbackError, OdeCallbacks, OdeCallbacksDesc};
@@ -1773,6 +2105,164 @@ mod tests {
         assert_eq!(y.clone_as_vec(), expected);
     }
 
+    /// Record the layouts of `inputs` and `y`, and set the values of each lane of `y` to
+    /// `sum_i 10^i inputs[i][0]`, so each input has its own decimal digit.
+    unsafe fn record<const N: usize>(inputs: [View<'_>; N], y: ViewMut<'_>) -> i32 {
+        let seen = inputs.map(|v| unsafe { layout((*v).shape(), (*v).strides()) });
+        let y_seen = unsafe { layout((*y).shape(), (*y).strides()) };
+        SEEN.with(|s| *s.borrow_mut() = [&seen[..], &[y_seen]].concat());
+        unsafe {
+            for_each_batch(inputs, y, |inputs: [&[f64]; N], y, _| {
+                let digits = inputs.iter().rev().fold(0.0, |sum, v| 10.0 * sum + v[0]);
+                y.fill(digits)
+            })
+        };
+        0
+    }
+
+    unsafe extern "C" fn record_hess(
+        x: View<'_>,
+        p: View<'_>,
+        _t: f64,
+        u1: View<'_>,
+        v1: View<'_>,
+        u2: View<'_>,
+        v2: View<'_>,
+        y: ViewMut<'_>,
+        _ud: *mut c_void,
+    ) -> i32 {
+        unsafe { record([x, p, u1, v1, u2, v2], y) }
+    }
+
+    unsafe extern "C" fn record_hess_adjoint(
+        x: View<'_>,
+        p: View<'_>,
+        _t: f64,
+        w: View<'_>,
+        u: View<'_>,
+        v: View<'_>,
+        y: ViewMut<'_>,
+        _ud: *mut c_void,
+    ) -> i32 {
+        unsafe { record([x, p, w, u, v], y) }
+    }
+
+    unsafe extern "C" fn record_init_hess(
+        p: View<'_>,
+        _t: f64,
+        a: View<'_>,
+        b: View<'_>,
+        y: ViewMut<'_>,
+        _ud: *mut c_void,
+    ) -> i32 {
+        unsafe { record([p, a, b], y) }
+    }
+
+    unsafe extern "C" fn failing_hess(
+        _x: View<'_>,
+        _p: View<'_>,
+        _t: f64,
+        _u1: View<'_>,
+        _v1: View<'_>,
+        _u2: View<'_>,
+        _v2: View<'_>,
+        _y: ViewMut<'_>,
+        _ud: *mut c_void,
+    ) -> i32 {
+        3
+    }
+
+    /// Each Hessian callback gets its arguments in the documented order, with the documented
+    /// sizes, for more than one batch lane and more than one direction.
+    #[test]
+    fn hessian_callbacks_get_their_arguments() {
+        const NSTATES: usize = 2;
+        const NPARAMS: usize = 3;
+        const NOUT: usize = 4;
+        const NBATCH: usize = 2;
+        const NDIRS: usize = 3;
+        let mut d = OdeCallbacksDesc::new(NSTATES, NPARAMS, rhs2, init2);
+        d.nout = NOUT;
+        d.out = Some(rhs2);
+        d.out_hess = Some(record_hess);
+        d.out_hess_adjoint = Some(record_hess_adjoint);
+        d.out_sens_hess_adjoint = Some(record_hess_adjoint);
+        d.init_hess = Some(record_init_hess);
+        d.init_sens_hess_adjoint = Some(record_init_hess);
+        let ctx = NalgebraContext::default()
+            .clone_with_nbatch(NBATCH)
+            .unwrap();
+        let dir_ctx = ctx.clone_with_nbatch(NBATCH * NDIRS).unwrap();
+        // SAFETY: the test callbacks are valid and use the documented lengths
+        let mut eqn = unsafe { OdeCallbacks::<M>::new(d, ctx) }.unwrap();
+        // all the values of an argument are its digit
+        let batch = |n: usize, digit: f64| ctx.vector_from_vec(vec![digit; n * NBATCH]);
+        let dirs = |n: usize, digit: f64| dir_ctx.vector_from_vec(vec![digit; n * NBATCH * NDIRS]);
+        eqn.set_params(&batch(NPARAMS, 2.0));
+        let x = batch(NSTATES, 1.0);
+
+        let s = std::mem::size_of::<f64>();
+        // the layouts of an argument with one lane for each batch lane, and for each direction
+        let shared = |n: usize| layout(&[n, NDIRS, NBATCH], &[s, 0, n * s]);
+        let full = |n: usize| layout(&[n, NDIRS, NBATCH], &[s, n * s, NDIRS * n * s]);
+        let check = |y: &diffsol::NalgebraVec<f64>, digits: f64, layouts: Seen| {
+            assert!(y.clone_as_vec().iter().all(|&y| y == digits), "{y:?}");
+            assert_eq!(SEEN.with(|s| s.borrow().clone()), layouts);
+        };
+
+        let out = eqn.out().unwrap();
+        let mut y = dirs(NOUT, 0.0);
+        let (u1, v1) = (dirs(NSTATES, 3.0), dirs(NPARAMS, 4.0));
+        let (u2, v2) = (dirs(NSTATES, 5.0), dirs(NPARAMS, 6.0));
+        out.hess_mul_inplace(&x, 0.0, &u1, &v1, &u2, &v2, &mut y);
+        let direction = [full(NSTATES), full(NPARAMS)];
+        let state = [shared(NSTATES), shared(NPARAMS)];
+        let layouts = [&state[..], &direction, &direction, &[full(NOUT)]].concat();
+        check(&y, 654321.0, layouts);
+
+        let (w, u, v) = (dirs(NOUT, 3.0), dirs(NSTATES, 4.0), dirs(NPARAMS, 5.0));
+        let layouts = |ny: usize| [&state[..], &[full(NOUT)], &direction, &[full(ny)]].concat();
+        let mut y = dirs(NSTATES, 0.0);
+        out.hess_transpose_mul_inplace(&x, 0.0, &w, &u, &v, &mut y);
+        check(&y, 54321.0, layouts(NSTATES));
+        let mut y = dirs(NPARAMS, 0.0);
+        out.sens_hess_transpose_mul_inplace(&x, 0.0, &w, &u, &v, &mut y);
+        check(&y, 54321.0, layouts(NPARAMS));
+
+        let init = eqn.init();
+        let mut y = dirs(NSTATES, 0.0);
+        ConstantOpHessian::hess_mul_inplace(&init, 0.0, &v1, &v2, &mut y);
+        let (np, ns) = (full(NPARAMS), full(NSTATES));
+        check(&y, 642.0, vec![shared(NPARAMS), np, np, ns]);
+        let (w, mut y) = (dirs(NSTATES, 3.0), dirs(NPARAMS, 0.0));
+        ConstantOpSensHessianAdjoint::sens_hess_transpose_mul_inplace(&init, 0.0, &w, &v, &mut y);
+        check(&y, 532.0, vec![shared(NPARAMS), ns, np, np]);
+        assert!(eqn.take_callback_error().is_none());
+    }
+
+    #[test]
+    fn hessian_callback_failures_are_recorded() {
+        let mut d = desc();
+        d.rhs_hess = Some(failing_hess);
+        let eqn = build(d).unwrap();
+        let x = NalgebraContext::default().vector_from_vec(vec![3.0]);
+        let y = eqn.rhs().hess_mul(&x, 0.0, &x, &x, &x, &x);
+        assert!(y.get_index(0).is_nan());
+        let err = eqn.take_callback_error().unwrap();
+        assert_eq!(err.to_string(), "callback 'rhs_hess' returned error code 3");
+
+        let mut y = x.clone();
+        eqn.rhs()
+            .hess_transpose_mul_inplace(&x, 0.0, &x, &x, &x, &mut y);
+        assert!(y.get_index(0).is_nan());
+        assert_eq!(
+            eqn.take_callback_error(),
+            Some(OdeCallbackError::Missing {
+                callback: "rhs_hess_adjoint"
+            })
+        );
+    }
+
     #[test]
     fn rejects_invalid_descriptors() {
         let mut d = desc();
@@ -1808,6 +2298,15 @@ mod tests {
         d.nroots = 1;
         d.reset_jac = Some(rhs_jac);
         assert!(build_err(d).contains("'reset_jac' callback requires the 'reset' callback"));
+
+        let mut d = desc();
+        d.out_hess = Some(failing_hess);
+        assert!(build_err(d).contains("'out_hess' callback requires the 'out' callback"));
+
+        let mut d = desc();
+        d.root_sens_hess_adjoint = Some(record_hess_adjoint);
+        let err = build_err(d);
+        assert!(err.contains("'root_sens_hess_adjoint' callback requires the 'root' callback"));
     }
 
     #[test]

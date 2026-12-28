@@ -15,6 +15,8 @@ env:
   RUSTFLAGS: -D warnings -A unused-imports
   RUSTDOCFLAGS: -D warnings
   RUST_BACKTRACE: full
+  # full debuginfo doubles rustc memory and target size, and runs the runner out of memory
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   LLVM_VERSION: "17"
 
 jobs:
@@ -129,7 +131,8 @@ jobs:
         haskell: true
         large-packages: false
         docker-images: true
-        swap-storage: true
+        # keep swap: the diffsol-c builds need more than the runner's 16 GB of RAM
+        swap-storage: false
     - name: Install LLVM and Clang
       uses: KyleMayes/install-llvm-action@v2
       if : (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') && matrix.book == false

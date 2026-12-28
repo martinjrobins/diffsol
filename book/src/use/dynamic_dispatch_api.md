@@ -92,5 +92,41 @@ Get the solution data from the `SolutionWrapper`:
 {{#include ../../../examples/diffsol-c-logistic/src/main.rs:extract}}
 ```
 
-The full example is in
+## Second derivatives
+
+`OdeWrapper` can also calculate second derivatives with respect to the parameters:
+
+- `solve_fwd_sens2` gives the first- and second-order sensitivities of the outputs, for pairs of
+  parameter directions. Use it for a small number of parameters.
+- `solve_adjoint2_fwd` and `solve_adjoint2_bkwd` give the gradient of a scalar loss, and the
+  products of its Hessian with some directions. You supply the first and second derivatives of
+  the loss with respect to the outputs.
+- `solve_continuous_adjoint2` gives the same for the integral of each output.
+
+These methods need the second derivatives of the equations. DiffSL gives them if the LLVM backend
+compiles the code with the `second_order` argument. The other backends, and DiffSL code that was
+compiled before (`new_external` and `new_external_dynamic`), do not support them. Equations from C
+callbacks give them with the `*_hess*` callbacks of
+[ode_callbacks](https://docs.rs/diffsol-c/latest/diffsol_c/ode_callbacks/index.html).
+
+With DiffSL:
+
+```rust,ignore
+{{#include ../../../examples/diffsol-c-logistic/src/bin/second_order.rs:create}}
+```
+
+The directions are the columns of the optional `seed` argument. If there is no seed, they are the
+parameters. The second-order forward sensitivities:
+
+```rust,ignore
+{{#include ../../../examples/diffsol-c-logistic/src/bin/second_order.rs:forward}}
+```
+
+The second-order adjoint. With no seed, the products are the full Hessian of the loss:
+
+```rust,ignore
+{{#include ../../../examples/diffsol-c-logistic/src/bin/second_order.rs:adjoint}}
+```
+
+The full examples are in
 [examples/diffsol-c-logistic](https://github.com/martinjrobins/diffsol/tree/main/examples/diffsol-c-logistic).

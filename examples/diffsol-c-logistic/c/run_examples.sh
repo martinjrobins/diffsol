@@ -5,9 +5,9 @@
 #
 # <dir> is the directory where `cargo build -p diffsol-c` put the library and include/diffsol.h
 # (default: target/debug). The script compiles the DiffSL JIT example only if the library has a
-# JIT backend, also runs it with LLVM if the library has LLVM, and compiles the CUDA example
-# with nvcc if the library has the cuda feature. Each example returns a
-# non-zero exit code if its solution is not correct.
+# JIT backend, also runs it with LLVM if the library has LLVM, compiles the DiffSL second-order
+# example only if the library has LLVM, and compiles the CUDA example with nvcc if the library has the
+# cuda feature. Each example returns a non-zero exit code if its solution is not correct.
 #
 # On Windows (Git Bash), the script uses MSVC (`cl`), so run it in a developer environment. On
 # other systems it uses $CC, or `cc`.
@@ -24,9 +24,13 @@ fi
 # whether the header (and so the library) has the feature macro $1
 has() { grep -q "^#define $1 1" "$header"; }
 
-examples=(logistic_callbacks)
+examples=(logistic_callbacks logistic_callbacks_second_order)
 if has DIFFSOL_DIFFSL_CRANELIFT || has DIFFSOL_DIFFSL_LLVM; then
     examples+=(logistic_diffsl_jit)
+fi
+# only LLVM compiles the second derivatives
+if has DIFFSOL_DIFFSL_LLVM; then
+    examples+=(logistic_second_order)
 fi
 
 out=$(mktemp -d)

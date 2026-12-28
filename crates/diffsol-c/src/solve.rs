@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use crate::adjoint2_checkpoint::Adjoint2CheckpointWrapper;
 use crate::adjoint_checkpoint::AdjointCheckpointWrapper;
+use crate::checkpoint::SharedCheckpoint;
 use crate::error::DiffsolRtError;
 use crate::scalar_type::Scalar;
 use crate::tensor::{host_values, FromTensor, Tensor, TensorLayout, TensorView, ToTensor};
@@ -18,8 +20,8 @@ use diffsol::{
     error::DiffsolError,
     matrix::{Matrix, MatrixRef},
     ConstantOp, Context, DefaultDenseMatrix, DefaultSolver, NonLinearOp, NonLinearOpJacobian,
-    OdeEquations, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Vector,
-    VectorRef, VectorView,
+    OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverProblem, Vector, VectorRef,
+    VectorView,
 };
 use num_traits::{FromPrimitive, ToPrimitive}; // for from_f64 and to_f64
 use paste::paste;
@@ -27,6 +29,7 @@ use paste::paste;
 use crate::solve_eqn::{EqnRequirement, SolveEqn};
 use crate::{
     linear_solver_type::LinearSolverType, matrix_type::MatrixType, ode_solver_type::OdeSolverType,
+    ode_solver_type2,
 };
 use crate::{
     matrix_type::MatrixKind,
@@ -154,6 +157,41 @@ pub(crate) trait Solve: Send {
         checkpoint: &VjpCheckpointWrapper,
         dgdu_eval: TensorView<'_>,
     ) -> Result<Tensor, DiffsolRtError>;
+
+    fn solve_fwd_sens2(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+        pairs: Option<&[(usize, usize)]>,
+    ) -> SolveResult;
+
+    fn solve_adjoint2_fwd(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Arc<dyn Solution>, Adjoint2CheckpointWrapper), DiffsolRtError>;
+
+    fn solve_adjoint2_bkwd(
+        &mut self,
+        checkpoint: &Adjoint2CheckpointWrapper,
+        dgdu_eval: TensorView<'_>,
+        d2gdu2_eval: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError>;
+
+    fn solve_continuous_adjoint2(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        final_time: f64,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Tensor, Tensor, Vec<Tensor>), DiffsolRtError>;
 
     generate_trait_ic_option_accessors! {
         use_linesearch: bool,
@@ -335,6 +373,33 @@ where
         tensor.with_layout(&shape, &strides)
     }
 
+    /// Read the optional directions `seed` of a sensitivity or a second-order adjoint solve, see
+    /// [OdeSolverProblem::sens_seed].
+    fn read_seed(&self, seed: Option<TensorView<'_>>) -> Result<Option<M::V>, DiffsolRtError>
+    where
+        M::V: FromTensor<Context = M::C>,
+    {
+        let nparams = self.problem.eqn.nparams();
+        seed.map(|seed| self.read_directions(seed, &[nparams], "seed"))
+            .transpose()
+    }
+
+    /// Run `solve` with the directions `seed` (see [Self::read_seed]) in the problem. They are for
+    /// this solve only.
+    fn solve_with_seed<R>(
+        &mut self,
+        seed: Option<TensorView<'_>>,
+        solve: impl FnOnce(&mut OdeSolverProblem<Eqn>) -> Result<R, DiffsolError>,
+    ) -> Result<R, DiffsolRtError>
+    where
+        M::V: FromTensor<Context = M::C>,
+    {
+        self.problem.sens_seed = self.read_seed(seed)?;
+        let result = solve(&mut self.problem);
+        self.problem.sens_seed = None;
+        self.finish(result)
+    }
+
     /// Return the error recorded by the equations during the last evaluation, if any.
     fn take_eqn_error(&self) -> Result<(), DiffsolRtError> {
         match self.problem.eqn.take_error() {
@@ -370,8 +435,7 @@ where
         + LuValidator<M>
         + KluValidator<M>
         + MatrixKind,
-    Eqn: OdeEquationsImplicitSens<M = M, T = M::T, V = M::V, C = M::C>
-        + OdeEquationsImplicitAdjoint<M = M, T = M::T, V = M::V, C = M::C>
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint<M = M, T = M::T, V = M::V, C = M::C>
         + SolveEqn
         + Send
         + 'static,
@@ -668,21 +732,18 @@ where
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
-        let nparams = self.problem.eqn.nparams();
-        // the seed is for this solve only
-        self.problem.sens_seed = seed
-            .map(|seed| self.read_directions(seed, &[nparams], "seed"))
-            .transpose()?;
-        let soln = match linear_solver {
-            LinearSolverType::Default => method
-                .solve_fwd_sens::<M, Eqn, <M as DefaultSolver>::LS>(&mut self.problem, &t_eval),
-            LinearSolverType::Lu => method
-                .solve_fwd_sens::<M, Eqn, <M as LuValidator<M>>::LS>(&mut self.problem, &t_eval),
-            LinearSolverType::Klu => method
-                .solve_fwd_sens::<M, Eqn, <M as KluValidator<M>>::LS>(&mut self.problem, &t_eval),
-        };
-        self.problem.sens_seed = None;
-        Ok(Arc::new(self.finish(soln)?))
+        let soln = self.solve_with_seed(seed, |problem| match linear_solver {
+            LinearSolverType::Default => {
+                method.solve_fwd_sens::<M, Eqn, <M as DefaultSolver>::LS>(problem, &t_eval)
+            }
+            LinearSolverType::Lu => {
+                method.solve_fwd_sens::<M, Eqn, <M as LuValidator<M>>::LS>(problem, &t_eval)
+            }
+            LinearSolverType::Klu => {
+                method.solve_fwd_sens::<M, Eqn, <M as KluValidator<M>>::LS>(problem, &t_eval)
+            }
+        })?;
+        Ok(Arc::new(soln))
     }
 
     fn solve_continuous_adjoint(
@@ -755,7 +816,10 @@ where
                 ),
         };
         let (soln, checkpoint) = self.finish(result)?;
-        Ok((Arc::new(soln), AdjointCheckpointWrapper::new(checkpoint)))
+        Ok((
+            Arc::new(soln),
+            AdjointCheckpointWrapper(SharedCheckpoint::new(checkpoint)),
+        ))
     }
 
     fn solve_adjoint_bkwd(
@@ -769,7 +833,7 @@ where
         self.problem
             .eqn
             .check_requirement(EqnRequirement::Adjoint(method))?;
-        let checkpoint = checkpoint.guard()?;
+        let checkpoint = checkpoint.0.guard()?;
         // the backward pass sets the parameters that the checkpoint holds
         self.reset_eval_state();
 
@@ -782,20 +846,20 @@ where
             LinearSolverType::Default => method
                 .solve_adjoint_bkwd::<M, Eqn, <M as DefaultSolver>::LS>(
                     &mut self.problem,
-                    checkpoint.as_ref(),
+                    &checkpoint,
                     &dgdu_eval,
                     &t_eval,
                 ),
             LinearSolverType::Lu => method.solve_adjoint_bkwd::<M, Eqn, <M as LuValidator<M>>::LS>(
                 &mut self.problem,
-                checkpoint.as_ref(),
+                &checkpoint,
                 &dgdu_eval,
                 &t_eval,
             ),
             LinearSolverType::Klu => method
                 .solve_adjoint_bkwd::<M, Eqn, <M as KluValidator<M>>::LS>(
                     &mut self.problem,
-                    checkpoint.as_ref(),
+                    &checkpoint,
                     &dgdu_eval,
                     &t_eval,
                 ),
@@ -847,7 +911,10 @@ where
             ),
         };
         let (soln, checkpoint) = self.finish(result)?;
-        Ok((Arc::new(soln), VjpCheckpointWrapper::new(checkpoint)))
+        Ok((
+            Arc::new(soln),
+            VjpCheckpointWrapper(SharedCheckpoint::new(checkpoint)),
+        ))
     }
 
     fn solve_vjp_bkwd(
@@ -855,7 +922,7 @@ where
         checkpoint: &VjpCheckpointWrapper,
         dgdu_eval: TensorView<'_>,
     ) -> Result<Tensor, DiffsolRtError> {
-        let checkpoint = checkpoint.guard()?;
+        let checkpoint = checkpoint.0.guard()?;
         self.problem
             .eqn
             .check_requirement(EqnRequirement::Vjp(checkpoint.method()))?;
@@ -865,12 +932,136 @@ where
         let lane_shape = [self.problem.eqn.nout(), checkpoint.nt()];
         let dgdu_eval: <M::V as DefaultDenseMatrix>::M =
             self.read_directions(dgdu_eval, &lane_shape, "dgdu_eval")?;
-        let result = OdeSolverType::solve_vjp_bkwd::<M, Eqn>(
-            &mut self.problem,
-            checkpoint.as_ref(),
-            &dgdu_eval,
-        );
+        let result =
+            OdeSolverType::solve_vjp_bkwd::<M, Eqn>(&mut self.problem, &checkpoint, &dgdu_eval);
         let gradient = self.finish(result)?;
         Ok(self.gradient_to_tensor(gradient))
+    }
+
+    fn solve_fwd_sens2(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+        pairs: Option<&[(usize, usize)]>,
+    ) -> SolveResult {
+        self.problem
+            .eqn
+            .check_requirement(EqnRequirement::FwdSens2)?;
+        self.setup_problem(params)?;
+
+        let t_eval: Vec<M::T> = read_times(t_eval)?;
+        let soln = self.solve_with_seed(seed, |problem| {
+            // the pairs are for this solve only
+            problem.sens_pairs = pairs.map(<[_]>::to_vec);
+            let soln = ode_solver_type2::solve_fwd_sens2(problem, method, linear_solver, &t_eval);
+            problem.sens_pairs = None;
+            soln
+        })?;
+        Ok(Arc::new(soln))
+    }
+
+    fn solve_adjoint2_fwd(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Arc<dyn Solution>, Adjoint2CheckpointWrapper), DiffsolRtError> {
+        self.problem
+            .eqn
+            .check_requirement(EqnRequirement::Adjoint2 {
+                method,
+                integrate_out: false,
+            })?;
+        self.setup_problem(params)?;
+
+        let t_eval: Vec<M::T> = read_times(t_eval)?;
+        // the checkpoint keeps the seed for the backward pass
+        let (soln, checkpoint) = self.solve_with_seed(seed, |problem| {
+            ode_solver_type2::solve_adjoint2_fwd(problem, method, linear_solver, &t_eval)
+        })?;
+        Ok((
+            Arc::new(soln),
+            Adjoint2CheckpointWrapper(SharedCheckpoint::new(checkpoint)),
+        ))
+    }
+
+    fn solve_adjoint2_bkwd(
+        &mut self,
+        checkpoint: &Adjoint2CheckpointWrapper,
+        dgdu_eval: TensorView<'_>,
+        d2gdu2_eval: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError> {
+        let checkpoint = checkpoint.0.guard()?;
+        self.problem
+            .eqn
+            .check_requirement(EqnRequirement::Adjoint2 {
+                method: checkpoint.method(),
+                integrate_out: false,
+            })?;
+        // the backward pass sets the parameters and the seed that the checkpoint holds
+        self.reset_eval_state();
+
+        let (nout, nt) = (self.problem.eqn.nout(), checkpoint.nt());
+        let dgdu_eval: <M::V as DefaultDenseMatrix>::M =
+            self.read_input(dgdu_eval, &[nout, nt], "dgdu_eval")?;
+        let d2gdu2_eval: <M::V as DefaultDenseMatrix>::M =
+            self.read_input(d2gdu2_eval, &[nout, nout * nt], "d2gdu2_eval")?;
+        let result = ode_solver_type2::solve_adjoint2_bkwd(
+            &mut self.problem,
+            &checkpoint,
+            &dgdu_eval,
+            &d2gdu2_eval,
+        );
+        let (gradient, products) = self.finish(result)?;
+        // there is one loss, so the lanes of the products are the directions
+        Ok((
+            self.gradient_to_tensor(gradient),
+            self.gradient_to_tensor(products),
+        ))
+    }
+
+    fn solve_continuous_adjoint2(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        final_time: f64,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Tensor, Tensor, Vec<Tensor>), DiffsolRtError> {
+        self.problem
+            .eqn
+            .check_requirement(EqnRequirement::Adjoint2 {
+                method,
+                integrate_out: true,
+            })?;
+        self.setup_problem(params)?;
+
+        let final_time = M::T::from_f64(final_time).unwrap();
+        let (ndirections, integral, gradient, products) =
+            self.solve_with_seed(seed, |problem| {
+                // the integration of the output is for this solve only
+                let integrate_out = std::mem::replace(&mut problem.integrate_out, true);
+                let result = ode_solver_type2::solve_continuous_adjoint2(
+                    problem,
+                    method,
+                    linear_solver,
+                    final_time,
+                );
+                problem.integrate_out = integrate_out;
+                let (integral, gradient, products) = result?;
+                Ok((problem.nsens_directions(), integral, gradient, products))
+            })?;
+        // the products have one lane for each (batch lane, output, direction)
+        let nout = self.problem.eqn.nout();
+        Ok((
+            integral.to_tensor(),
+            self.gradient_to_tensor(gradient),
+            products.to_tensor().split_lanes(ndirections, nout),
+        ))
     }
 }

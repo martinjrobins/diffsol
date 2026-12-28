@@ -1,7 +1,8 @@
 use crate::{
-    ode_equations::sens_equations::ParamTerm, ode_solver_error, Context, DefaultDenseMatrix,
-    DenseMatrix, DiffsolError, Matrix, MatrixCommon, OdeEquations, OdeEquationsImplicitSens,
-    OdeSolverProblem, OdeSolverStopReason, Scalar, StateRef,
+    ode_equations::sens_equations::ParamTerm, ode_solver::sensitivities2::Sens2Writer,
+    ode_solver_error, Context, DefaultDenseMatrix, DenseMatrix, DiffsolError, LinearSolver, Matrix,
+    MatrixCommon, OdeEquations, OdeEquationsImplicitHessian, OdeEquationsImplicitSens,
+    OdeSolverProblem, OdeSolverStopReason, Scalar, Sensitivities2OdeSolverMethod, StateRef,
 };
 
 pub(crate) enum SolutionMode<T: Scalar> {
@@ -71,6 +72,9 @@ pub struct Solution<V: DefaultDenseMatrix> {
     pub ts: Vec<V::T>,
     pub ys: <V as DefaultDenseMatrix>::M,
     pub y_sens: Vec<<V as DefaultDenseMatrix>::M>,
+    /// the second-order sensitivities, one matrix for each pair of
+    /// [`OdeSolverProblem::sens2_pairs`] (empty if the solve does not calculate them)
+    pub y_sens2: Vec<<V as DefaultDenseMatrix>::M>,
     pub stop_reason: Option<OdeSolverStopReason<V::T>>,
     pub(crate) tmp_nout: V,
     pub(crate) tmp_nstates: V,
@@ -115,14 +119,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
                     .position(|&t| t > t_root)
                     .unwrap_or(self.ts.len()),
             };
-            self.ts.truncate(ncols);
-            self.ys.resize_cols(ncols);
-            for sens in &mut self.y_sens {
-                sens.resize_cols(ncols);
-            }
-            if let SolutionMode::Tevals(_) = self.mode {
-                self.mode = SolutionMode::Tevals(ncols);
-            }
+            self.truncate_cols(ncols);
         }
         Ok(())
     }
@@ -166,16 +163,57 @@ impl<V: DefaultDenseMatrix> Solution<V> {
                     .position(|&t| t > t_root)
                     .unwrap_or(self.ts.len()),
             };
-            self.ts.truncate(ncols);
-            self.ys.resize_cols(ncols);
-            for sens in &mut self.y_sens {
-                sens.resize_cols(ncols);
-            }
-            if let SolutionMode::Tevals(_) = self.mode {
-                self.mode = SolutionMode::Tevals(ncols);
-            }
+            self.truncate_cols(ncols);
         }
         Ok(())
+    }
+
+    /// As [Self::truncate_sens], for a solve of the second-order sensitivities with
+    /// [`crate::Sensitivities2OdeSolverMethod::solve_soln_second_order_sensitivities`]. `solver`
+    /// is the solver that stopped at the root, and `LS` is the solver for its mass matrix.
+    pub fn truncate_sens2<'a, LS, Eqn, S>(&mut self, solver: &S) -> Result<(), DiffsolError>
+    where
+        LS: LinearSolver<Eqn::M>,
+        Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C> + 'a,
+        S: Sensitivities2OdeSolverMethod<'a, Eqn>,
+        V: 'a,
+    {
+        // (a solve of the second-order sensitivities always has evaluation times)
+        let (Some(OdeSolverStopReason::RootFound(_, root_idx)), &SolutionMode::Tevals(col)) =
+            (&self.stop_reason, &self.mode)
+        else {
+            return Ok(());
+        };
+        if col >= self.ts.len() {
+            return Ok(());
+        }
+        let state = solver.state();
+        let lanes = solver.sens2_eqn().lanes();
+        Sens2Writer::new(solver.problem(), solver.augmented_eqn().unwrap(), lanes)
+            .write_stop::<LS>(
+                lanes,
+                &state,
+                *root_idx,
+                col,
+                &mut self.ys,
+                &mut self.y_sens,
+                &mut self.y_sens2,
+            )?;
+        self.ts[col] = state.t;
+        self.truncate_cols(col + 1);
+        Ok(())
+    }
+
+    /// Keep only the first `ncols` times.
+    fn truncate_cols(&mut self, ncols: usize) {
+        self.ts.truncate(ncols);
+        self.ys.resize_cols(ncols);
+        for sens in self.y_sens.iter_mut().chain(&mut self.y_sens2) {
+            sens.resize_cols(ncols);
+        }
+        if let SolutionMode::Tevals(_) = self.mode {
+            self.mode = SolutionMode::Tevals(ncols);
+        }
     }
 
     pub fn new(t_final: V::T) -> Self {
@@ -184,6 +222,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
             ts: Vec::new(),
             ys: <V as DefaultDenseMatrix>::M::zeros(0, 0, ctx.clone()),
             y_sens: Vec::new(),
+            y_sens2: Vec::new(),
             stop_reason: None,
             tmp_nout: V::zeros(0, ctx.clone()),
             tmp_nstates: V::zeros(0, ctx.clone()),
@@ -203,6 +242,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
             ts: t_evals,
             ys: <V as DefaultDenseMatrix>::M::zeros(0, 0, ctx.clone()),
             y_sens: Vec::new(),
+            y_sens2: Vec::new(),
             stop_reason: None,
             tmp_nout: V::zeros(0, ctx.clone()),
             tmp_nstates: V::zeros(0, ctx.clone()),
@@ -288,18 +328,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
         self.ensure_ode_allocation(ctx, nrows, nout, nstates)?;
         let ndirections = aug_ctx.nbatch() / ctx.nbatch();
 
-        if self.y_sens.is_empty() {
-            self.y_sens =
-                vec![
-                    <V as DefaultDenseMatrix>::M::zeros(nrows, self.ts.len(), ctx.clone());
-                    ndirections
-                ];
-        } else if self.y_sens.len() != ndirections
-            || self
-                .y_sens
-                .iter()
-                .any(|m| m.nrows() != nrows || m.ncols() != self.ts.len())
-        {
+        if !allocate_or_check::<V>(&mut self.y_sens, ndirections, nrows, self.ts.len(), ctx) {
             return Err(ode_solver_error!(
                 Other,
                 "Solution is incompatible with the current equations: sensitivity size changed"
@@ -320,6 +349,41 @@ impl<V: DefaultDenseMatrix> Solution<V> {
         }
         Ok(())
     }
+
+    /// Allocate the second-order sensitivities for `npairs` pairs, after
+    /// [Self::ensure_sens_allocation].
+    pub(crate) fn ensure_sens2_allocation(
+        &mut self,
+        ctx: &V::C,
+        npairs: usize,
+        nrows: usize,
+    ) -> Result<(), DiffsolError> {
+        if !allocate_or_check::<V>(&mut self.y_sens2, npairs, nrows, self.ts.len(), ctx) {
+            return Err(ode_solver_error!(
+                Other,
+                "Solution is incompatible with the current equations: second-order sensitivity size changed"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Allocate `n` matrices of the size `[nrows, ncols]` if `mats` is empty. If not, return whether
+/// `mats` has this number of matrices with this size.
+fn allocate_or_check<V: DefaultDenseMatrix>(
+    mats: &mut Vec<V::M>,
+    n: usize,
+    nrows: usize,
+    ncols: usize,
+    ctx: &V::C,
+) -> bool {
+    if mats.is_empty() {
+        *mats = vec![V::M::zeros(nrows, ncols, ctx.clone()); n];
+    }
+    mats.len() == n
+        && mats
+            .iter()
+            .all(|m| m.nrows() == nrows && m.ncols() == ncols)
 }
 
 #[cfg(test)]

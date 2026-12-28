@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 diffsol = { path = "../../crates/diffsol" }
 nalgebra = { workspace = true }
+
+[lints]
+workspace = true

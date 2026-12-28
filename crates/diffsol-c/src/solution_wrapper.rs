@@ -36,6 +36,12 @@ impl SolutionWrapper {
     pub fn get_sens(&self) -> Result<Vec<Tensor>, DiffsolRtError> {
         Ok(self.0.clone().get_sens())
     }
+
+    /// The second-order sensitivities of [crate::OdeWrapper::solve_fwd_sens2], as one
+    /// `[nout, nt, nbatch]` array for each pair of directions. It is empty for the other solves.
+    pub fn get_sens2(&self) -> Result<Vec<Tensor>, DiffsolRtError> {
+        Ok(self.0.clone().get_sens2())
+    }
 }
 
 /// Read a 3D array, for example `[nout, nt, nbatch]`, as nested values of the scalar type `T` in
@@ -45,6 +51,12 @@ fn nested<T: Scalar>(tensor: &Tensor) -> Result<Vec<Vec<&[T]>>, DiffsolRtError> 
     (0..n2)
         .map(|k| (0..n1).map(|j| tensor.column::<T>(&[j, k])).collect())
         .collect()
+}
+
+/// [nested] for each array of `tensors`.
+#[allow(clippy::type_complexity)]
+fn nested_list<T: Scalar>(tensors: &[Tensor]) -> Result<Vec<Vec<Vec<&[T]>>>, DiffsolRtError> {
+    tensors.iter().map(nested::<T>).collect()
 }
 
 impl SolutionWrapper {
@@ -58,30 +70,30 @@ impl SolutionWrapper {
         let ys_tensor = self.get_ys().map_err(error)?;
         let ts = ts_tensor.column::<T>(&[]).map_err(error)?;
         let ys = nested::<T>(&ys_tensor).map_err(error)?;
-        // keep the tensors alive while `sensitivities` borrows their columns
+        // keep the tensors alive while the nested values borrow their columns
         let sens_tensors = self.get_sens().map_err(error)?;
-        let sensitivities = sens_tensors
-            .iter()
-            .map(nested::<T>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(error)?;
+        let sensitivities = nested_list::<T>(&sens_tensors).map_err(error)?;
+        let sens2_tensors = self.get_sens2().map_err(error)?;
+        let sensitivities2 = nested_list::<T>(&sens2_tensors).map_err(error)?;
 
-        let mut state = serializer.serialize_struct("SolutionWrapper", 4)?;
+        let mut state = serializer.serialize_struct("SolutionWrapper", 5)?;
         state.serialize_field("dtype", &T::scalar_type())?;
         state.serialize_field("ts", ts)?;
         state.serialize_field("ys", &ys)?;
         state.serialize_field("sensitivities", &sensitivities)?;
+        state.serialize_field("sensitivities2", &sensitivities2)?;
         state.end()
     }
 }
 
-/// The solution serializes as `{dtype, ts, ys, sensitivities}`. The values have the scalar type
-/// of the solver, `dtype`, so an `f32` solution keeps its values exactly as `f32` (in JSON, `0.1`
-/// and not `0.10000000149011612`).
+/// The solution serializes as `{dtype, ts, ys, sensitivities, sensitivities2}`. The values have
+/// the scalar type of the solver, `dtype`, so an `f32` solution keeps its values exactly as `f32`
+/// (in JSON, `0.1` and not `0.10000000149011612`).
 ///
 /// `ys` is nested as `[lane][time][output]`, the memory order of the `[nout, nt, nbatch]` array:
 /// `ys[k][j][i]` is the output `i` at the time `j` for the lane `k`. Each sensitivity in
-/// `sensitivities` is nested in the same order.
+/// `sensitivities`, and each second-order sensitivity in `sensitivities2`, is nested in the same
+/// order.
 impl Serialize for SolutionWrapper {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -173,6 +185,9 @@ mod tests {
         fn get_sens(self: Arc<Self>) -> Vec<Tensor> {
             Vec::new()
         }
+        fn get_sens2(self: Arc<Self>) -> Vec<Tensor> {
+            Vec::new()
+        }
     }
 
     #[test]
@@ -181,7 +196,7 @@ mod tests {
         let json = serde_json::to_string(&solution).unwrap();
         assert_eq!(
             json,
-            r#"{"dtype":"f32","ts":[0.5,1.0],"ys":[[[0.1],[0.2]]],"sensitivities":[]}"#
+            r#"{"dtype":"f32","ts":[0.5,1.0],"ys":[[[0.1],[0.2]]],"sensitivities":[],"sensitivities2":[]}"#
         );
     }
 }

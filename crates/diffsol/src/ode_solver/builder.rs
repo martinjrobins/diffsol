@@ -57,6 +57,8 @@ pub struct OdeBuilder<
     reset: Option<Reset>,
     ic_options: InitialConditionSolverOptions<f64>,
     ode_options: OdeSolverOptions<f64>,
+    #[cfg(feature = "diffsl")]
+    diffsl_options: crate::DiffSlCompileOptions,
     ctx: M::C,
 }
 
@@ -147,6 +149,8 @@ where
             ctx: M::C::default(),
             ic_options: Default::default(),
             ode_options: Default::default(),
+            #[cfg(feature = "diffsl")]
+            diffsl_options: Default::default(),
         }
     }
 
@@ -195,6 +199,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -250,6 +256,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -309,6 +317,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -375,6 +385,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -443,6 +455,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -493,6 +507,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -537,6 +553,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -590,6 +608,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -644,6 +664,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -691,6 +713,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -742,6 +766,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -799,6 +825,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -851,6 +879,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -903,6 +933,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -964,6 +996,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1029,6 +1063,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1079,6 +1115,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1130,6 +1168,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1187,6 +1227,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1245,6 +1287,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1307,6 +1351,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1359,6 +1405,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1417,6 +1465,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1480,6 +1530,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -1547,6 +1599,8 @@ where
             ctx: self.ctx,
             ic_options: self.ic_options,
             ode_options: self.ode_options,
+            #[cfg(feature = "diffsl")]
+            diffsl_options: self.diffsl_options,
         }
     }
 
@@ -2212,10 +2266,23 @@ where
         Ok(problem)
     }
 
+    /// Set the options that [`Self::build_from_diffsl`] uses to compile the DiffSL code. The other
+    /// build methods ignore them.
+    ///
+    /// Set [`second_order`](crate::DiffSlCompileOptions::second_order) to also compile the second
+    /// derivatives, which the second-order sensitivities and adjoints need. Only the LLVM backend
+    /// supports this. The default is one thread and no second derivatives.
+    #[cfg(feature = "diffsl")]
+    pub fn diffsl_options(mut self, options: crate::DiffSlCompileOptions) -> Self {
+        self.diffsl_options = options;
+        self
+    }
+
     /// Build an ODE problem from a DiffSL model string.
     ///
     /// DiffSL is a domain-specific language for specifying differential equations.
     /// This method compiles the DiffSL code and creates an ODE problem from it.
+    /// [`Self::diffsl_options`] sets the compile options.
     ///
     /// # Arguments
     /// - `code`: The DiffSL model code as a string.
@@ -2243,7 +2310,8 @@ where
             && std::any::TypeId::of::<CG>() != std::any::TypeId::of::<diffsl::CraneliftJitModule>();
         #[cfg(not(feature = "diffsl-cranelift"))]
         let include_sensitivities = M::is_sparse();
-        let eqn = crate::DiffSl::compile(code, self.ctx.clone(), include_sensitivities)?;
+        let context = crate::DiffSlContext::new(code, self.diffsl_options, self.ctx.clone())?;
+        let eqn = crate::DiffSl::from_context(context, include_sensitivities);
         // if the user hasn't set the parameters, resize them to match the number of parameters in the equations
         let nparams = eqn.rhs().nparams();
         if self.p.len() != nparams && self.p.is_empty() {
@@ -2665,5 +2733,34 @@ mod tests {
     #[test]
     fn build_from_diffsl_sparse_problem_compiles_for_llvm() {
         build_from_diffsl_sparse_problem_compiles::<crate::LlvmModule>();
+    }
+
+    #[cfg(feature = "diffsl-llvm")]
+    #[test]
+    fn build_from_diffsl_uses_the_compile_options() {
+        type M = crate::NalgebraMat<f64>;
+        let code = logistic_diffsl_code();
+        let problem = OdeBuilder::<M>::new()
+            .build_from_diffsl::<crate::LlvmModule>(code)
+            .unwrap();
+        assert!(!problem.eqn.supports_second_order());
+
+        for second_order in [false, true] {
+            let options = crate::DiffSlCompileOptions {
+                second_order,
+                ..Default::default()
+            };
+            let builder = || OdeBuilder::<M>::new().diffsl_options(options);
+            let problem = builder()
+                .build_from_diffsl::<crate::LlvmModule>(code)
+                .unwrap();
+            assert_eq!(problem.eqn.supports_second_order(), second_order);
+            // a method that changes the type of the builder keeps the options
+            let problem = builder()
+                .rhs(|_x, _p, _t, _y| {})
+                .build_from_diffsl::<crate::LlvmModule>(code)
+                .unwrap();
+            assert_eq!(problem.eqn.supports_second_order(), second_order);
+        }
     }
 }

@@ -1,5 +1,7 @@
 //! The functions here take an `OdeWrapper` pointer as a shared reference: `OdeWrapper` is `Sync`
 //! and locks its own state, so calls from several threads never alias a `&mut`.
+use crate::adjoint2_checkpoint::Adjoint2CheckpointWrapper;
+use crate::adjoint_checkpoint::AdjointCheckpointWrapper;
 use crate::c_api_utils::{DIFFSOL_BAD_ARG, DIFFSOL_ERR, DIFFSOL_OK};
 use crate::error::DiffsolRtError;
 use crate::linear_solver_type_c::{linear_solver_from_i32, linear_solver_to_i32};
@@ -8,6 +10,7 @@ use crate::matrix_type_c::matrix_type_with_device;
 use crate::ode::OdeWrapper;
 use crate::ode_solver_type_c::{ode_solver_from_i32, ode_solver_to_i32};
 use crate::solution_wrapper::SolutionWrapper;
+use crate::solution_wrapper_c::write_tensor_list;
 use crate::tensor::{Tensor, TensorView};
 use crate::vjp_checkpoint::VjpCheckpointWrapper;
 use crate::{c_error, c_invalid_arg};
@@ -152,6 +155,18 @@ macro_rules! read_views {
                 }
             };
         )+
+    };
+}
+
+/// As [read_views], for one view that can be null: gives `None` for a null pointer.
+macro_rules! read_optional_view {
+    ($fn_name:literal, $view:ident) => {
+        if $view.is_null() {
+            None
+        } else {
+            read_views!($fn_name, $view);
+            Some($view)
+        }
     };
 }
 
@@ -320,16 +335,115 @@ pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens(
         return DIFFSOL_BAD_ARG;
     }
     read_views!("diffsol_ode_solve_fwd_sens", params, t_eval);
-    let seed = if seed.is_null() {
-        None
-    } else {
-        read_views!("diffsol_ode_solve_fwd_sens", seed);
-        Some(seed)
-    };
+    let seed = read_optional_view!("diffsol_ode_solve_fwd_sens", seed);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
     // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.solve_fwd_sens(params, t_eval, seed), out_solution) }
+}
+
+/// Solve for the integral of the model output from the initial time to `final_time`, and its
+/// gradient with respect to the parameters, with the continuous adjoint.
+///
+/// `params` holds lanes of parameters, as for `diffsol_ode_y0`. On success, `out_integral`
+/// receives a `[nout, nbatch]` array and `out_gradient` a `[nparams, nout, nbatch]` array (free
+/// each with `diffsol_tensor_free`).
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_integral` and `out_gradient` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_continuous_adjoint(
+    ode: *mut OdeWrapper,
+    params: *const TensorView,
+    final_time: f64,
+    out_integral: *mut *mut Tensor,
+    out_gradient: *mut *mut Tensor,
+) -> i32 {
+    if ode.is_null() || out_integral.is_null() || out_gradient.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_continuous_adjoint");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_continuous_adjoint", params);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    let result = ode.solve_continuous_adjoint(params, final_time);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_integral, out_gradient) }
+}
+
+/// Solve an ODE at requested times, and keep the checkpoints for a later backward pass with
+/// `diffsol_ode_solve_adjoint_bkwd`, for the gradient of a scalar objective.
+///
+/// `params` and `t_eval` are as for `diffsol_ode_solve_dense`. On success, `out_solution`
+/// receives a solution (free it with `diffsol_solution_wrapper_free`) and `out_checkpoint` a
+/// checkpoint (free it with `diffsol_adjoint_checkpoint_free`). The backward pass needs both.
+///
+/// If the solve stops at a root (and the model has no reset), the last time of the solution is the
+/// stop time.
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_solution` and `out_checkpoint` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_adjoint_fwd(
+    ode: *mut OdeWrapper,
+    params: *const TensorView,
+    t_eval: *const TensorView,
+    out_solution: *mut *mut SolutionWrapper,
+    out_checkpoint: *mut *mut AdjointCheckpointWrapper,
+) -> i32 {
+    if ode.is_null() || out_solution.is_null() || out_checkpoint.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_adjoint_fwd");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_adjoint_fwd", params, t_eval);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    let result = ode.solve_adjoint_fwd(params, t_eval);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_solution, out_checkpoint) }
+}
+
+/// The backward pass for a forward pass of `diffsol_ode_solve_adjoint_fwd`: the gradient of a
+/// scalar objective with respect to the parameters, with the adjoint equations.
+///
+/// `solution` and `checkpoint` are the outputs of the forward pass. The objective is a sum over
+/// the `nt` times of `solution`. `dgdu` is a `[nout, nt, nlanes]` array, with column `j` the
+/// gradient of the objective with respect to the output at time `j`, and `nlanes` equal to
+/// `nbatch` or 1. On success, `out_tensor` receives a `[nparams, 1, nbatch]` gradient array (free
+/// it with `diffsol_tensor_free`).
+///
+/// The backward pass uses the current method and linear solver of the ODE, which can be different
+/// from those of the forward pass. The checkpoint does not change, so it can be used again.
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_tensor` writable, and `solution` and `checkpoint` must be
+/// valid pointers returned by one call of `diffsol_ode_solve_adjoint_fwd` for this ODE.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_adjoint_bkwd(
+    ode: *mut OdeWrapper,
+    solution: *const SolutionWrapper,
+    checkpoint: *const AdjointCheckpointWrapper,
+    dgdu: *const TensorView,
+    out_tensor: *mut *mut Tensor,
+) -> i32 {
+    if ode.is_null() || solution.is_null() || checkpoint.is_null() || out_tensor.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_adjoint_bkwd");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_adjoint_bkwd", dgdu);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    // SAFETY: `solution` is not null (checked above), and the caller guarantees that it is valid
+    let solution = unsafe { &*solution };
+    // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
+    let checkpoint = unsafe { &*checkpoint };
+    // SAFETY: the output is not null (checked above) and writable
+    unsafe {
+        write_boxed(
+            ode.solve_adjoint_bkwd(solution, checkpoint, dgdu),
+            out_tensor,
+        )
+    }
 }
 
 /// Solve an ODE at requested times, and keep the solver state after each step for a later
@@ -356,25 +470,9 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
     read_views!("diffsol_ode_solve_vjp_fwd", params, t_eval);
     // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
     let ode = unsafe { &*ode };
-    match ode.solve_vjp_fwd(params, t_eval) {
-        Ok((solution, checkpoint)) => {
-            // SAFETY: `out_solution` is not null (checked above), and the `# Safety` contract
-            // says that it is writable
-            unsafe {
-                *out_solution = Box::into_raw(Box::new(solution));
-            }
-            // SAFETY: `out_checkpoint` is not null (checked above), and the `# Safety` contract
-            // says that it is writable
-            unsafe {
-                *out_checkpoint = Box::into_raw(Box::new(checkpoint));
-            }
-            DIFFSOL_OK
-        }
-        Err(err) => {
-            c_error!(&format!("{}", err));
-            DIFFSOL_ERR
-        }
-    }
+    let result = ode.solve_vjp_fwd(params, t_eval);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_solution, out_checkpoint) }
 }
 
 /// Pull the gradient of a scalar objective with respect to the model outputs back through the
@@ -411,6 +509,225 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_bkwd(
     let checkpoint = unsafe { &*checkpoint };
     // SAFETY: the output is not null (checked above) and writable
     unsafe { write_boxed(ode.solve_vjp_bkwd(checkpoint, dgdu), out_tensor) }
+}
+
+/// Solve an ODE and sample the first- and second-order forward sensitivities at requested times.
+///
+/// `params`, `t_eval` and `seed` are as for `diffsol_ode_solve_fwd_sens`. The second-order
+/// sensitivities are `d²(out)/dp² [v_k, v_l]`, for pairs `(k, l)` of the directions of `seed` (or of
+/// the parameters if `seed` is null). `pairs` holds `2 * npairs` indices `k0, l0, k1, l1, ..`. If
+/// `pairs` is null, `npairs` must be 0 and the solve uses all the pairs with `k <= l`, in the order
+/// `(0, 0), (0, 1), .., (1, 1), ..`. Read the sensitivities with
+/// `diffsol_solution_wrapper_get_sens` and `diffsol_solution_wrapper_get_sens2`.
+///
+/// The ODE must have second derivatives: it is from `diffsol_ode_new_jit` with `second_order` set
+/// to 1 and the LLVM backend, or from `diffsol_ode_new_callbacks_f64/f32` with the `*_hess*`
+/// callbacks.
+///
+/// # Safety
+/// As for `diffsol_ode_solve_fwd_sens`. `pairs` must be null or point to `2 * npairs` values that
+/// stay valid and unchanged during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_fwd_sens2(
+    ode: *mut OdeWrapper,
+    params: *const TensorView,
+    t_eval: *const TensorView,
+    seed: *const TensorView,
+    pairs: *const usize,
+    npairs: usize,
+    out_solution: *mut *mut SolutionWrapper,
+) -> i32 {
+    if ode.is_null() || out_solution.is_null() || (pairs.is_null() && npairs > 0) {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_fwd_sens2");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_fwd_sens2", params, t_eval);
+    let seed = read_optional_view!("diffsol_ode_solve_fwd_sens2", seed);
+    let pairs: Option<Vec<(usize, usize)>> = if pairs.is_null() {
+        None
+    } else {
+        let Some(len) = npairs.checked_mul(2) else {
+            c_invalid_arg!("npairs is too large");
+            return DIFFSOL_BAD_ARG;
+        };
+        // SAFETY: `pairs` is not null, and the caller guarantees that it points to `2 * npairs`
+        // values that stay valid during the call
+        let indices = unsafe { std::slice::from_raw_parts(pairs, len) };
+        Some(
+            (0..npairs)
+                .map(|i| (indices[2 * i], indices[2 * i + 1]))
+                .collect(),
+        )
+    };
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    let solution = ode.solve_fwd_sens2(params, t_eval, seed, pairs.as_deref());
+    // SAFETY: the output is not null (checked above) and writable
+    unsafe { write_boxed(solution, out_solution) }
+}
+
+/// Solve an ODE at requested times with its sensitivities, and keep the checkpoints for a later
+/// backward pass with `diffsol_ode_solve_adjoint2_bkwd`, for the gradient and the Hessian-vector
+/// products of a scalar objective.
+///
+/// `params` and `t_eval` are as for `diffsol_ode_solve_dense`. `seed` gives the directions of the
+/// Hessian-vector products, as for `diffsol_ode_solve_fwd_sens`. If `seed` is null, the directions
+/// are the parameters, so the products are the full Hessian. On success, `out_solution` receives a
+/// solution (free it with `diffsol_solution_wrapper_free`) and `out_checkpoint` a checkpoint (free
+/// it with `diffsol_adjoint2_checkpoint_free`).
+///
+/// If the solve stops at a root (and the model has no reset), the last time of the solution is the
+/// stop time.
+///
+/// The ODE must have second derivatives: it is from `diffsol_ode_new_jit` with `second_order` set
+/// to 1 and the LLVM backend, or from `diffsol_ode_new_callbacks_f64/f32` with the `*_hess*`
+/// callbacks.
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_solution` and `out_checkpoint` writable. `seed` can be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_adjoint2_fwd(
+    ode: *mut OdeWrapper,
+    params: *const TensorView,
+    t_eval: *const TensorView,
+    seed: *const TensorView,
+    out_solution: *mut *mut SolutionWrapper,
+    out_checkpoint: *mut *mut Adjoint2CheckpointWrapper,
+) -> i32 {
+    if ode.is_null() || out_solution.is_null() || out_checkpoint.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_adjoint2_fwd");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_adjoint2_fwd", params, t_eval);
+    let seed = read_optional_view!("diffsol_ode_solve_adjoint2_fwd", seed);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    let result = ode.solve_adjoint2_fwd(params, t_eval, seed);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_solution, out_checkpoint) }
+}
+
+/// The backward pass for a forward pass of `diffsol_ode_solve_adjoint2_fwd`: the gradient of a
+/// scalar objective with respect to the parameters, and the products of its Hessian with the
+/// directions of the forward pass.
+///
+/// The objective is a sum over the `nt` times of the solution of the forward pass. `dgdu` is a
+/// `[nout, nt, nlanes]` array, with column `j` the gradient of the objective with respect to the
+/// output at time `j`. `d2gdu2` is a `[nout, nout * nt, nlanes]` array: columns `j * nout` to
+/// `(j + 1) * nout` are the `[nout, nout]` Hessian of the objective with respect to the output at
+/// time `j`. `nlanes` is `nbatch` or 1.
+///
+/// On success, `out_gradient` receives a `[nparams, 1, nbatch]` array and `out_products` a
+/// `[nparams, ndirections, nbatch]` array (free each with `diffsol_tensor_free`).
+///
+/// The backward pass uses the method and the linear solver of the forward pass. The checkpoint
+/// does not change, so it can be used again.
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_gradient` and `out_products` writable, and `checkpoint` must
+/// be a valid pointer returned by `diffsol_ode_solve_adjoint2_fwd` for this ODE.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_adjoint2_bkwd(
+    ode: *mut OdeWrapper,
+    checkpoint: *const Adjoint2CheckpointWrapper,
+    dgdu: *const TensorView,
+    d2gdu2: *const TensorView,
+    out_gradient: *mut *mut Tensor,
+    out_products: *mut *mut Tensor,
+) -> i32 {
+    if ode.is_null() || checkpoint.is_null() || out_gradient.is_null() || out_products.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_adjoint2_bkwd");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_adjoint2_bkwd", dgdu, d2gdu2);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
+    let checkpoint = unsafe { &*checkpoint };
+    let result = ode.solve_adjoint2_bkwd(checkpoint, dgdu, d2gdu2);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_gradient, out_products) }
+}
+
+/// Solve for the integral of the model output from the initial time to `final_time`, its gradient
+/// with respect to the parameters, and the products of its Hessian with the directions of `seed`.
+///
+/// `params` holds lanes of parameters, as for `diffsol_ode_y0`. `seed` is as for
+/// `diffsol_ode_solve_adjoint2_fwd`, and can be null. On success, `out_integral` receives a
+/// `[nout, nbatch]` array and `out_gradient` a `[nparams, nout, nbatch]` array (free each with
+/// `diffsol_tensor_free`). `out_products` receives a list of `[nparams, ndirections, nbatch]`
+/// arrays, one for each output, and `out_products_len` its length (free the list with
+/// `diffsol_tensor_list_free`).
+///
+/// The ODE must have second derivatives: it is from `diffsol_ode_new_jit` with `second_order` set
+/// to 1 and the LLVM backend, or from `diffsol_ode_new_callbacks_f64/f32` with the `*_hess*`
+/// callbacks.
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_integral`, `out_gradient`, `out_products` and
+/// `out_products_len` writable. `seed` can be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_continuous_adjoint2(
+    ode: *mut OdeWrapper,
+    params: *const TensorView,
+    final_time: f64,
+    seed: *const TensorView,
+    out_integral: *mut *mut Tensor,
+    out_gradient: *mut *mut Tensor,
+    out_products: *mut *mut *mut Tensor,
+    out_products_len: *mut usize,
+) -> i32 {
+    if ode.is_null()
+        || out_integral.is_null()
+        || out_gradient.is_null()
+        || out_products.is_null()
+        || out_products_len.is_null()
+    {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_continuous_adjoint2");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_continuous_adjoint2", params);
+    let seed = read_optional_view!("diffsol_ode_solve_continuous_adjoint2", seed);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    match ode.solve_continuous_adjoint2(params, final_time, seed) {
+        Ok((integral, gradient, products)) => {
+            // SAFETY: the output is not null (checked above) and writable
+            unsafe { write_boxed(Ok(integral), out_integral) };
+            // SAFETY: the output is not null (checked above) and writable
+            unsafe { write_boxed(Ok(gradient), out_gradient) };
+            // SAFETY: the outputs are not null (checked above) and writable
+            unsafe { write_tensor_list(Ok(products), out_products, out_products_len) }
+        }
+        Err(err) => {
+            c_error!(&format!("{}", err));
+            DIFFSOL_ERR
+        }
+    }
+}
+
+/// Write the two values of `result` to `out_a` and `out_b` (owned by the caller), or set the error.
+///
+/// # Safety
+/// `out_a` and `out_b` must be writable.
+unsafe fn write_boxed_pair<A, B>(
+    result: Result<(A, B), DiffsolRtError>,
+    out_a: *mut *mut A,
+    out_b: *mut *mut B,
+) -> i32 {
+    match result {
+        Ok((a, b)) => {
+            // SAFETY: the caller guarantees that `out_a` is writable
+            unsafe { *out_a = Box::into_raw(Box::new(a)) };
+            // SAFETY: the caller guarantees that `out_b` is writable
+            unsafe { *out_b = Box::into_raw(Box::new(b)) };
+            DIFFSOL_OK
+        }
+        Err(err) => {
+            c_error!(&format!("{}", err));
+            DIFFSOL_ERR
+        }
+    }
 }
 
 /// Write `result` to `out` (owned by the caller), or set the error.
@@ -1810,7 +2127,7 @@ mod external_dynamic_tests {
     use crate::test_support::{
         assert_last_error_contains, assert_last_error_set, clear_last_error,
         external_dynamic_fixture_path, ffi_read_tensor_vector, mass_state_deps, rhs_input_deps,
-        rhs_state_deps, LOGISTIC_X0,
+        rhs_state_deps, LOGISTIC_X0, NO_SECOND_ORDER_ERROR,
     };
 
     use super::*;
@@ -1874,6 +2191,36 @@ mod external_dynamic_tests {
                 DIFFSOL_OK
             );
             assert_eq!(ffi_read_tensor_vector(y0_ptr), vec![LOGISTIC_X0]);
+            diffsol_ode_free(ode);
+        }
+    }
+
+    #[test]
+    fn c_api_second_order_is_not_supported_for_an_external_ode() {
+        clear_last_error();
+        unsafe {
+            let ode = make_ode_ptr(
+                matrix_type_to_i32(MatrixType::NalgebraDense),
+                linear_solver_to_i32(LinearSolverType::Default),
+                ode_solver_to_i32(OdeSolverType::Bdf),
+            );
+            assert!(!ode.is_null());
+            let (params, t_eval) = ([2.0_f64], [0.5_f64, 1.0]);
+            let mut solution = ptr::null_mut();
+            assert_eq!(
+                diffsol_ode_solve_fwd_sens2(
+                    ode,
+                    &lanes(&params),
+                    &TensorView::from_slice(&t_eval, &[2]),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &mut solution,
+                ),
+                DIFFSOL_ERR
+            );
+            assert!(solution.is_null());
+            assert_last_error_contains(NO_SECOND_ORDER_ERROR);
             diffsol_ode_free(ode);
         }
     }
@@ -1972,7 +2319,7 @@ mod jit_tests {
         assert_close, available_jit_backends, clear_last_error, ffi_free_solution,
         ffi_read_tensor_1d, ffi_read_tensor_matrix, ffi_read_tensor_vector, find_time_window,
         hybrid_logistic_diffsl_code, hybrid_logistic_state, logistic_diffsl_code_cstring,
-        logistic_state, ASSERT_TOL, LOGISTIC_X0,
+        logistic_state, ASSERT_TOL, LOGISTIC_X0, NO_SECOND_ORDER_ERROR,
     };
     #[cfg(feature = "diffsl-llvm")]
     use crate::test_support::{hybrid_logistic_state_dr, logistic_state_dr};
@@ -2012,6 +2359,7 @@ mod jit_tests {
                 matrix_type,
                 linear_solver,
                 ode_solver,
+                0,
             )
         }
     }
@@ -2301,6 +2649,267 @@ mod jit_tests {
         }
     }
 
+    /// The second derivative of the logistic solution with respect to `r`.
+    #[cfg(feature = "diffsl-llvm")]
+    fn logistic_state_d2r(r: f64, t: f64) -> f64 {
+        let y = logistic_state(LOGISTIC_X0, r, t);
+        t * t * y * (1.0 - y) * (1.0 - 2.0 * y)
+    }
+
+    #[cfg(feature = "diffsl-llvm")]
+    #[test]
+    fn c_api_second_order_lifecycle_matches_the_logistic_model() {
+        use crate::adjoint2_checkpoint_c::diffsol_adjoint2_checkpoint_free;
+        use crate::solution_wrapper_c::diffsol_solution_wrapper_get_sens2;
+        clear_last_error();
+        let r = 2.0;
+        let (params, seed) = ([r], [3.0_f64]);
+        let t_eval = [0.25_f64, 0.5, 1.0];
+        let (params, seed) = (lanes(&params), lanes(&seed));
+        let times = TensorView::from_slice(&t_eval, &[t_eval.len()]);
+        let code = logistic_diffsl_code_cstring();
+        unsafe {
+            let ode = diffsol_ode_new_jit(
+                code.as_ptr(),
+                jit_backend_to_i32(JitBackendType::Llvm),
+                matrix_type_to_i32(MatrixType::NalgebraDense),
+                linear_solver_to_i32(LinearSolverType::Default),
+                ode_solver_to_i32(OdeSolverType::Bdf),
+                1,
+            );
+            assert!(!ode.is_null());
+            assert_eq!(diffsol_ode_set_rtol(ode, 1e-9), DIFFSOL_OK);
+            assert_eq!(diffsol_ode_set_atol(ode, 1e-9), DIFFSOL_OK);
+
+            // forward, with a seed and with a list of pairs
+            let pairs = [0_usize, 0, 0, 0];
+            for (pairs, npairs) in [(ptr::null(), 0), (pairs.as_ptr(), 2)] {
+                let mut solution = ptr::null_mut();
+                assert_eq!(
+                    diffsol_ode_solve_fwd_sens2(
+                        ode,
+                        &params,
+                        &times,
+                        &seed,
+                        pairs,
+                        npairs,
+                        &mut solution,
+                    ),
+                    DIFFSOL_OK
+                );
+                let (mut list, mut len) = (ptr::null_mut(), 0_usize);
+                assert_eq!(
+                    diffsol_solution_wrapper_get_sens2(solution, &mut list, &mut len),
+                    DIFFSOL_OK
+                );
+                let sens2 = ffi_read_tensor_list_matrices(list, len);
+                assert_eq!(sens2.len(), npairs.max(1));
+                for (rows, cols, values) in sens2 {
+                    assert_eq!((rows, cols), (1, t_eval.len()));
+                    for (&value, &t) in values.iter().zip(&t_eval) {
+                        let expected = 9.0 * logistic_state_d2r(r, t);
+                        assert_close(value, expected, 1e-4, "ffi sens2");
+                    }
+                }
+                ffi_free_solution(solution);
+            }
+
+            // the loss is the half sum of squares
+            let (mut solution, mut checkpoint) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(
+                diffsol_ode_solve_adjoint2_fwd(
+                    ode,
+                    &params,
+                    &times,
+                    &seed,
+                    &mut solution,
+                    &mut checkpoint,
+                ),
+                DIFFSOL_OK
+            );
+            let mut ys = ptr::null_mut();
+            assert_eq!(
+                diffsol_solution_wrapper_get_ys(solution, &mut ys),
+                DIFFSOL_OK
+            );
+            let (_, _, ys) = ffi_read_tensor_matrix(ys);
+            let ones = [1.0_f64; 3];
+            let (mut gradient, mut products) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(
+                diffsol_ode_solve_adjoint2_bkwd(
+                    ode,
+                    checkpoint,
+                    &TensorView::from_slice(&ys, &[1, 3, 1]),
+                    &TensorView::from_slice(&ones, &[1, 3, 1]),
+                    &mut gradient,
+                    &mut products,
+                ),
+                DIFFSOL_OK
+            );
+            let (mut expected_gradient, mut expected_hessian) = (0.0, 0.0);
+            for &t in &t_eval {
+                let y = logistic_state(LOGISTIC_X0, r, t);
+                let dy = logistic_state_dr(LOGISTIC_X0, r, t);
+                expected_gradient += y * dy;
+                expected_hessian += dy * dy + y * logistic_state_d2r(r, t);
+            }
+            let gradient = ffi_read_tensor_matrix(gradient);
+            assert_eq!((gradient.0, gradient.1), (1, 1));
+            assert_close(gradient.2[0], expected_gradient, 1e-4, "ffi gradient");
+            let products = ffi_read_tensor_matrix(products);
+            assert_eq!((products.0, products.1), (1, 1));
+            assert_close(products.2[0], 3.0 * expected_hessian, 1e-4, "ffi product");
+            diffsol_adjoint2_checkpoint_free(checkpoint);
+            ffi_free_solution(solution);
+
+            // with no seed, the product is the second derivative of the integral
+            let (mut integral, mut gradient) = (ptr::null_mut(), ptr::null_mut());
+            let (mut list, mut len) = (ptr::null_mut(), 0_usize);
+            assert_eq!(
+                diffsol_ode_solve_continuous_adjoint2(
+                    ode,
+                    &params,
+                    1.0,
+                    ptr::null(),
+                    &mut integral,
+                    &mut gradient,
+                    &mut list,
+                    &mut len,
+                ),
+                DIFFSOL_OK
+            );
+            let exact = |r: f64| crate::test_support::logistic_integral(LOGISTIC_X0, r, 1.0);
+            let h = 1e-3;
+            assert_close(
+                ffi_read_tensor_vector(integral)[0],
+                exact(r),
+                1e-5,
+                "ffi integral",
+            );
+            assert_close(
+                ffi_read_tensor_matrix(gradient).2[0],
+                (exact(r + h) - exact(r - h)) / (2.0 * h),
+                1e-4,
+                "ffi integral gradient",
+            );
+            let products = ffi_read_tensor_list_matrices(list, len);
+            assert_eq!(products.len(), 1);
+            assert_close(
+                products[0].2[0],
+                (exact(r + h) - 2.0 * exact(r) + exact(r - h)) / (h * h),
+                1e-4,
+                "ffi integral product",
+            );
+            diffsol_ode_free(ode);
+        }
+    }
+
+    #[test]
+    fn c_api_second_order_rejects_bad_arguments() {
+        use crate::adjoint2_checkpoint_c::diffsol_adjoint2_checkpoint_free;
+        use crate::solution_wrapper_c::diffsol_solution_wrapper_get_sens2;
+        let code = logistic_diffsl_code_cstring();
+        let values = [1.0_f64];
+        let view = lanes(&values);
+        unsafe {
+            clear_last_error();
+            assert!(diffsol_ode_new_jit(
+                code.as_ptr(),
+                jit_backend_to_i32(available_jit_backends()[0]),
+                matrix_type_to_i32(MatrixType::NalgebraDense),
+                linear_solver_to_i32(LinearSolverType::Default),
+                ode_solver_to_i32(OdeSolverType::Bdf),
+                2,
+            )
+            .is_null());
+            assert!(last_error_message().contains("second_order must be 0 or 1"));
+
+            let ode = make_ode_ptr(
+                available_jit_backends()[0],
+                matrix_type_to_i32(MatrixType::NalgebraDense),
+                linear_solver_to_i32(LinearSolverType::Default),
+                ode_solver_to_i32(OdeSolverType::Bdf),
+            );
+            let mut solution = ptr::null_mut();
+            let mut checkpoint = ptr::null_mut();
+            let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
+            let (mut list, mut len) = (ptr::null_mut(), 0_usize);
+
+            // a null ODE, null pairs with a length, and a null view
+            for (ode, params, npairs) in [
+                (ptr::null_mut(), &view as *const _, 0),
+                (ode, &view as *const _, 1),
+                (ode, ptr::null(), 0),
+            ] {
+                assert_eq!(
+                    diffsol_ode_solve_fwd_sens2(
+                        ode,
+                        params,
+                        &view,
+                        ptr::null(),
+                        ptr::null(),
+                        npairs,
+                        &mut solution,
+                    ),
+                    DIFFSOL_BAD_ARG
+                );
+            }
+            assert_eq!(
+                diffsol_ode_solve_adjoint2_fwd(
+                    ode,
+                    &view,
+                    &view,
+                    ptr::null(),
+                    &mut solution,
+                    ptr::null_mut(),
+                ),
+                DIFFSOL_BAD_ARG
+            );
+            assert_eq!(
+                diffsol_ode_solve_adjoint2_bkwd(ode, ptr::null(), &view, &view, &mut a, &mut b),
+                DIFFSOL_BAD_ARG
+            );
+            assert_eq!(
+                diffsol_ode_solve_continuous_adjoint2(
+                    ode,
+                    &view,
+                    1.0,
+                    ptr::null(),
+                    &mut a,
+                    &mut b,
+                    &mut list,
+                    ptr::null_mut(),
+                ),
+                DIFFSOL_BAD_ARG
+            );
+            assert_eq!(
+                diffsol_solution_wrapper_get_sens2(ptr::null(), &mut list, &mut len),
+                DIFFSOL_BAD_ARG
+            );
+
+            // the ODE has no second derivatives: no output is written
+            clear_last_error();
+            assert_eq!(
+                diffsol_ode_solve_adjoint2_fwd(
+                    ode,
+                    &view,
+                    &view,
+                    ptr::null(),
+                    &mut solution,
+                    &mut checkpoint,
+                ),
+                DIFFSOL_ERR
+            );
+            assert!(last_error_message().contains(NO_SECOND_ORDER_ERROR));
+            assert!(solution.is_null() && checkpoint.is_null());
+
+            clear_last_error();
+            diffsol_adjoint2_checkpoint_free(ptr::null_mut());
+            assert!(last_error_message().contains("checkpoint is null"));
+            diffsol_ode_free(ode);
+        }
+    }
+
     #[test]
     fn c_api_rejects_invalid_jit_arguments() {
         unsafe {
@@ -2311,6 +2920,7 @@ mod jit_tests {
                 matrix_type_to_i32(MatrixType::NalgebraDense),
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
+                0,
             )
             .is_null());
             assert!(last_error_message().contains("code is null"));
@@ -2323,6 +2933,7 @@ mod jit_tests {
                 matrix_type_to_i32(MatrixType::NalgebraDense),
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
+                0,
             )
             .is_null());
             assert!(last_error_message().contains("valid UTF-8"));
@@ -2335,6 +2946,7 @@ mod jit_tests {
                 matrix_type_to_i32(MatrixType::NalgebraDense),
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
+                0,
             )
             .is_null());
             assert!(last_error_message().contains("invalid jit_backend_type"));
@@ -2346,6 +2958,7 @@ mod jit_tests {
                 99,
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
+                0,
             )
             .is_null());
             assert!(last_error_message().contains("invalid matrix_type"));
@@ -2357,6 +2970,7 @@ mod jit_tests {
                 matrix_type_to_i32(MatrixType::NalgebraDense),
                 99,
                 ode_solver_to_i32(OdeSolverType::Bdf),
+                0,
             )
             .is_null());
             assert!(last_error_message().contains("invalid linear_solver"));
@@ -2368,6 +2982,7 @@ mod jit_tests {
                 matrix_type_to_i32(MatrixType::NalgebraDense),
                 linear_solver_to_i32(LinearSolverType::Default),
                 99,
+                0,
             )
             .is_null());
             assert!(last_error_message().contains("invalid ode_solver"));
@@ -2380,6 +2995,7 @@ mod jit_tests {
                 matrix_type_to_i32(MatrixType::NalgebraDense),
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
+                0,
             )
             .is_null());
             assert!(diffsol_error_code() != 0);

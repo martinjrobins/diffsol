@@ -131,6 +131,7 @@ mod tests {
             MatrixType::NalgebraDense,
             LinearSolverType::Default,
             OdeSolverType::Bdf,
+            false,
         )
         .unwrap()
         .get_ic_options()

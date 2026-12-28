@@ -85,7 +85,9 @@
 //! - [ode_callbacks_c] — create an [OdeWrapper] from equations given as C callbacks.
 //! - `ode_diffsl_c` — create an [OdeWrapper] from DiffSL equations (JIT or external symbols).
 //! - [solution_wrapper_c] — extract solution data and destroy [SolutionWrapper] handles.
+//! - [adjoint_checkpoint_c] — destroy [AdjointCheckpointWrapper] handles.
 //! - [vjp_checkpoint_c] — destroy [VjpCheckpointWrapper] handles.
+//! - [adjoint2_checkpoint_c] — destroy [Adjoint2CheckpointWrapper] handles.
 //! - [ode_options_c] — get/set solver convergence and performance options.
 //! - [initial_condition_options_c] — get/set initial condition solver options.
 //! - [matrix_type_c], [scalar_type_c], [linear_solver_type_c],
@@ -202,20 +204,34 @@ compile_error!("diffsol-c cannot enable more than one `diffsl-llvm*` feature.");
 #[cfg(all(feature = "diffsl-llvm20", feature = "diffsl-llvm21"))]
 compile_error!("diffsol-c cannot enable more than one `diffsl-llvm*` feature.");
 
+/// Second-order adjoint checkpoint wrapper for keeping the forward pass of a solve for
+/// Hessian-vector products.
+///
+/// This module provides [Adjoint2CheckpointWrapper], a thread-safe checkpoint. It is created by
+/// [OdeWrapper::solve_adjoint2_fwd] and used by one or more backward passes (via
+/// [OdeWrapper::solve_adjoint2_bkwd]).
+///
+/// It holds the checkpoints of the solution and its sensitivities, and the parameters, the
+/// directions, the times, the method and the linear solver of the forward pass.
+pub mod adjoint2_checkpoint;
+/// C FFI function for freeing [Adjoint2CheckpointWrapper] objects, which
+/// `diffsol_ode_solve_adjoint2_fwd` returns.
+#[path = "adjoint2_checkpoint_c.rs"]
+pub mod adjoint2_checkpoint_c;
 /// Adjoint checkpoint wrapper for storing and retrieving forward-pass checkpoint data.
 ///
-/// This module provides [AdjointCheckpointWrapper], a thread-safe wrapper around the
-/// internal `AdjointCheckpoint` trait object. It is created during the forward pass of a
-/// discrete adjoint solve (via [OdeWrapper::solve_adjoint_fwd])
-/// and consumed during the backward pass (via [OdeWrapper::solve_adjoint_bkwd]).
+/// This module provides [AdjointCheckpointWrapper], a thread-safe checkpoint. It is created by the
+/// forward pass of a discrete adjoint solve (via [OdeWrapper::solve_adjoint_fwd]) and used by one
+/// or more backward passes (via [OdeWrapper::solve_adjoint_bkwd]).
 ///
-/// The internal `AdjointCheckpoint` trait erases the concrete matrix, codegen, and solver tag
-/// types, allowing the checkpoint to be shared between the forward and backward solvers which
-/// may use different ODE solver methods (e.g. BDF forward, ESDIRK backward).
-///
-/// The `AdjointCheckpointData<M, Eqn, Tag>` struct stores the concrete [CheckpointingPath](diffsol::CheckpointingPath)
-/// plus the forward solver metadata (method, linear solver, parameters).
+/// It holds the [CheckpointingPath](diffsol::CheckpointingPath), and the parameters, the method
+/// and the linear solver of the forward pass. The backward pass can use a different method (e.g.
+/// BDF forward, ESDIRK backward).
 pub mod adjoint_checkpoint;
+/// C FFI function for freeing [AdjointCheckpointWrapper] objects, which
+/// `diffsol_ode_solve_adjoint_fwd` returns.
+#[path = "adjoint_checkpoint_c.rs"]
+pub mod adjoint_checkpoint_c;
 /// Macros and helper functions for the C FFI layer.
 ///
 /// This module provides the internal infrastructure used by the `*_c` modules to implement
@@ -230,6 +246,7 @@ pub mod adjoint_checkpoint;
 /// This module is not intended for external use; it exists to share boilerplate across the
 /// `_c` modules.
 pub mod c_api_utils;
+mod checkpoint;
 /// Runtime error type for the dynamic dispatch API.
 ///
 /// This module defines [DiffsolRtError], a newtype wrapper around
@@ -344,6 +361,9 @@ pub mod matrix_type_c;
 /// - [OdeWrapper::solve_adjoint_fwd] / [OdeWrapper::solve_adjoint_bkwd] — discrete adjoint.
 /// - [OdeWrapper::solve_vjp_fwd] / [OdeWrapper::solve_vjp_bkwd] — reverse mode
 ///   through the solver steps.
+/// - [OdeWrapper::solve_fwd_sens2] — first- and second-order forward sensitivities.
+/// - [OdeWrapper::solve_adjoint2_fwd] / [OdeWrapper::solve_adjoint2_bkwd] and
+///   [OdeWrapper::solve_continuous_adjoint2] — adjoint gradients and Hessian-vector products.
 ///
 /// # Low-level evaluation
 /// - [OdeWrapper::y0] — compute initial state.
@@ -362,11 +382,15 @@ pub mod ode;
 /// - `diffsol_ode_wrapper_y0`, `diffsol_ode_wrapper_rhs`, `diffsol_ode_wrapper_rhs_jac_mul` —
 ///   low-level RHS evaluation.
 /// - `diffsol_ode_wrapper_solve`, `diffsol_ode_wrapper_solve_dense`,
-///   `diffsol_ode_wrapper_solve_fwd_sens`, `diffsol_ode_wrapper_solve_continuous_adjoint`,
-///   `diffsol_ode_wrapper_solve_adjoint_fwd`, `diffsol_ode_wrapper_solve_adjoint_bkwd` —
-///   solve functions returning [SolutionWrapper] pointers.
+///   `diffsol_ode_wrapper_solve_fwd_sens` — solve functions returning [SolutionWrapper] pointers.
+/// - `diffsol_ode_solve_continuous_adjoint` — the integral of the output and its gradient.
+/// - `diffsol_ode_solve_adjoint_fwd`, `diffsol_ode_solve_adjoint_bkwd` — adjoint gradient of a
+///   scalar objective, with an [AdjointCheckpointWrapper] between the two passes.
 /// - `diffsol_ode_solve_vjp_fwd`, `diffsol_ode_solve_vjp_bkwd` — reverse mode
 ///   through the solver steps, with a [VjpCheckpointWrapper] between the two passes.
+/// - `diffsol_ode_solve_fwd_sens2`, `diffsol_ode_solve_adjoint2_fwd`,
+///   `diffsol_ode_solve_adjoint2_bkwd`, `diffsol_ode_solve_continuous_adjoint2` — second-order
+///   sensitivities and Hessian-vector products.
 /// - `diffsol_ode_wrapper_free` — free an `OdeWrapper`.
 /// - Serialization: `diffsol_ode_wrapper_serialize`, `diffsol_ode_wrapper_deserialize`.
 #[path = "ode_c.rs"]
@@ -437,6 +461,7 @@ mod ode_solver_tag;
 /// The internal `solve` methods on this enum dispatch to the appropriate diffsol solver type
 /// via tag structs defined in the private `ode_solver_tag` module.
 pub mod ode_solver_type;
+mod ode_solver_type2;
 /// C FFI functions for querying and converting [OdeSolverType] enum values.
 ///
 /// Provides `extern "C"` functions to map between `i32` values and the `OdeSolverType` enum
@@ -585,10 +610,9 @@ pub mod utils;
 pub mod valid_linear_solver;
 /// VJP checkpoint wrapper for keeping the forward pass of a reverse-mode solve.
 ///
-/// This module provides [VjpCheckpointWrapper], a thread-safe wrapper around the internal
-/// `VjpCheckpoint` trait object. It is created by the forward pass of a VJP solve (via
-/// [OdeWrapper::solve_vjp_fwd]) and used by one or more backward passes (via
-/// [OdeWrapper::solve_vjp_bkwd]).
+/// This module provides [VjpCheckpointWrapper], a thread-safe checkpoint. It is created by the
+/// forward pass of a VJP solve (via [OdeWrapper::solve_vjp_fwd]) and used by one or more backward
+/// passes (via [OdeWrapper::solve_vjp_bkwd]).
 ///
 /// It holds a [DenseVjpTape](diffsol::DenseVjpTape): the solver state after each step of the
 /// forward solve. The backward pass must use the solver of the forward pass, so the checkpoint
@@ -605,6 +629,7 @@ mod test_support;
 #[cfg(test)]
 mod ode_callbacks_requirements_test;
 
+pub use adjoint2_checkpoint::Adjoint2CheckpointWrapper;
 pub use adjoint_checkpoint::AdjointCheckpointWrapper;
 pub use error::DiffsolRtError;
 pub use initial_condition_options::{

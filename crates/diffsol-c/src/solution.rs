@@ -17,6 +17,25 @@ pub(crate) trait Solution: Send + Sync {
     /// The sensitivities, as one `[nout, nt, nbatch]` array for each parameter, or for each
     /// direction if the solve had a seed.
     fn get_sens(self: Arc<Self>) -> Vec<Tensor>;
+    /// The second-order sensitivities, as one `[nout, nt, nbatch]` array for each pair of
+    /// directions. It is empty if the solve did not calculate them.
+    fn get_sens2(self: Arc<Self>) -> Vec<Tensor>;
+}
+
+/// The matrices `list` of `soln`, each as a `[nout, nt, nbatch]` array.
+fn time_series_list<V>(
+    soln: Arc<DiffsolSolution<V>>,
+    list: impl Fn(&DiffsolSolution<V>) -> &Vec<<V as DefaultDenseMatrix>::M> + Copy,
+) -> Vec<Tensor>
+where
+    V: Vector + DefaultDenseMatrix + Send + Sync + 'static,
+    <V as DefaultDenseMatrix>::M: DenseMatrix + Send + Sync + TensorLayout,
+{
+    let nt = soln.ts.len();
+    (0..list(&soln).len())
+        // a matrix can have more columns than times: keep a column for each time
+        .map(|i| shared_tensor(soln.clone(), |s| &list(s)[i]).truncate_axis(1, nt))
+        .collect()
 }
 
 impl<V> Solution for DiffsolSolution<V>
@@ -26,13 +45,11 @@ where
     Vec<V::T>: TensorLayout,
 {
     fn get_sens(self: Arc<Self>) -> Vec<Tensor> {
-        (0..self.y_sens.len())
-            .map(|i| {
-                let nt = self.ts.len();
-                // a matrix can have more columns than times: keep a column for each time
-                shared_tensor(self.clone(), |s| &s.y_sens[i]).truncate_axis(1, nt)
-            })
-            .collect()
+        time_series_list(self, |s| &s.y_sens)
+    }
+
+    fn get_sens2(self: Arc<Self>) -> Vec<Tensor> {
+        time_series_list(self, |s| &s.y_sens2)
     }
 
     fn get_ts(self: Arc<Self>) -> Tensor {

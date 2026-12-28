@@ -985,6 +985,19 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         Self::new_with_augmented(ode_problem, &mut augmented_eqn, solver_order)
     }
 
+    /// Like [Self::new_with_sensitivities], but this does not calculate the initial step size: it
+    /// is `h0` of the problem. Use it for a solver that gets its state later, for example the
+    /// replay solver of an adjoint solve.
+    fn new_without_initialise_sensitivities<Eqn>(
+        ode_problem: &OdeSolverProblem<Eqn>,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitSens<T = V::T, V = V, C = V::C>,
+    {
+        let mut augmented_eqn = SensEquations::new(ode_problem)?;
+        Self::new_without_initialise_augmented(ode_problem, &mut augmented_eqn)
+    }
+
     /// As [Self::new_with_sensitivities], for any augmented equations: the augmented state is
     /// from [Self::new_without_initialise_augmented], which assumes that the mass matrix is the
     /// identity.

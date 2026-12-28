@@ -10,3 +10,6 @@ nalgebra = { workspace = true }
 plotly = { workspace = true }
 rayon = "1.10"
 rayon-scan = "0.1.1"
+
+[lints]
+workspace = true
