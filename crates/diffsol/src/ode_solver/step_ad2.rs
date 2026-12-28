@@ -214,6 +214,9 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
     /// Both are `[nout, nt]` matrices: the solution has the lanes of the state, and the
     /// derivatives have lane `b * K + k` for direction `k` of batch `b`. The tape can also be used
     /// for [StepVjp::solve_dense_vjp_bkwd].
+    ///
+    /// Unlike [StepVjp::solve_dense_vjp_fwd], this does not support roots: a step that finds one is
+    /// an error.
     #[allow(clippy::type_complexity)]
     fn solve_dense_vjp2_fwd(
         &mut self,
@@ -284,6 +287,12 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
         let nout = eqn.nout();
         let nt = tape.t_eval.len();
+        if !tape.events.is_empty() {
+            return Err(ode_solver_error!(
+                Other,
+                "the second-order discrete adjoint does not support roots"
+            ));
+        }
         let state_lanes = tape.start.as_ref().y.context().nbatch();
         check_sens(problem, tape.start.as_ref().s)?;
         let nlosses = check_dense_cotangent("dgdu_eval", dgdu_eval, nout, nt, state_lanes)?;
