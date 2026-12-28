@@ -1,4 +1,5 @@
 use super::step_ad::check_step_vjp_inputs;
+use super::step_ad2::{check_step_vjp2_inputs, Vjp2Work};
 use crate::error::DiffsolError;
 use crate::error::OdeSolverError;
 use crate::ode_solver::sdirk_state::RkStepRecord;
@@ -13,8 +14,9 @@ use crate::Tableau;
 use crate::{
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, Context, Convergence,
     DefaultDenseMatrix, DenseMatrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
-    NonLinearSolver, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverProblem, OdeSolverState,
-    Op, Scalar, Vector, VectorViewMut,
+    NonLinearSolver, OdeEquations, OdeEquationsImplicitAdjoint,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverProblem, OdeSolverState, Op, Scalar, Vector,
+    VectorViewMut,
 };
 use crate::{TableauMat, TableauVec};
 use log::info;
@@ -65,7 +67,8 @@ where
     statistics: OdeSolverStatistics,
     root_finder: Option<RootFinder<Eqn::V>>,
     tstop: Option<Eqn::T>,
-    sdiff: M,
+    /// The solver solves augmented equations, whose stage increments are in the state's `sdiff`.
+    has_aug: bool,
     sgdiff: M,
     /// The stage increments of the state of the second augmented equations, if any
     s2diff: M,
@@ -85,8 +88,8 @@ where
     /// Work vectors for pulling a cotangent back through a step, keyed by the lane count of the
     /// cotangents.
     vjp_work: HashMap<usize, RkVjpWork<Eqn::V>>,
-    /// The lane count of the cotangent being pulled back, set by [Self::vjp_start].
-    vjp_lanes: usize,
+    /// The second-order terms of the stages for [crate::StepVjp2], for the last number of losses.
+    pub(crate) vjp2_work: Option<Vjp2Work<Eqn::V>>,
     /// Column `i` holds the coefficients of stage `i`'s value relative to the end of the step,
     /// for [Self::vjp_stage_value]: see [Self::stage_coeffs_from_end].
     vjp_stage_value_coeffs: TableauMat<Eqn::T>,
@@ -119,7 +122,7 @@ where
             root_finder: self.root_finder.clone(),
             tstop: self.tstop,
             is_state_mutated: self.is_state_mutated,
-            sdiff: self.sdiff.clone(),
+            has_aug: self.has_aug,
             sgdiff: self.sgdiff.clone(),
             s2diff: self.s2diff.clone(),
             sg2diff: self.sg2diff.clone(),
@@ -129,7 +132,7 @@ where
             sens_error: self.sens_error.clone(),
             sens_out_error: self.sens_out_error.clone(),
             vjp_work: HashMap::new(),
-            vjp_lanes: 0,
+            vjp2_work: None,
             vjp_stage_value_coeffs: self.vjp_stage_value_coeffs,
         }
     }
@@ -209,7 +212,7 @@ where
             tstop: None,
             is_state_mutated: false,
             gdiff,
-            sdiff: M::zeros(0, 0, ctx.clone()),
+            has_aug: false,
             sgdiff: M::zeros(0, 0, ctx.clone()),
             s2diff: M::zeros(0, tableau.s(), ctx.clone()),
             sg2diff: M::zeros(0, 0, ctx.clone()),
@@ -218,7 +221,7 @@ where
             sens_error: None,
             sens_out_error: None,
             vjp_work: HashMap::new(),
-            vjp_lanes: 0,
+            vjp2_work: None,
             vjp_stage_value_coeffs: Self::stage_coeffs_from_end(&tableau),
         })
     }
@@ -232,10 +235,9 @@ where
         state.check_sens_consistent_with_problem(problem, augmented_eqn)?;
         let integrate_main_eqn = augmented_eqn.integrate_main_eqn();
         let mut ret = Self::_new(problem, state, tableau, integrate_main_eqn)?;
-        let nstates = augmented_eqn.rhs().nstates();
         let order = ret.tableau.s();
+        ret.has_aug = true;
         let aug_ctx = augmented_eqn.aug_context().clone();
-        ret.sdiff = M::zeros(nstates, order, aug_ctx.clone());
         let nout_sens = augmented_eqn.out().map(|out| out.nout()).unwrap_or(0);
         ret.sgdiff = M::zeros(nout_sens, order, aug_ctx.clone());
         if augmented_eqn.include_in_error_control() {
@@ -496,7 +498,9 @@ where
             .problem
             .integrate_out
             .then(|| back(&old.g, &new.g, &new.dg, &self.gdiff));
-        let s = (self.sdiff.nrows() > 0).then(|| back(&old.s, &new.s, &new.ds, &self.sdiff));
+        let s = self
+            .has_aug
+            .then(|| back(&old.s, &new.s, &new.ds, &new.sdiff));
         let sg = (self.sgdiff.nrows() > 0).then(|| back(&old.sg, &new.sg, &new.dsg, &self.sgdiff));
         // the state can hold a state of second augmented equations that the solver does not
         // solve: it is then not changed, as in the other solvers
@@ -627,7 +631,8 @@ where
 
             // sensitivities too
             if augmented_eqn.is_some() {
-                self.sdiff
+                self.old_state
+                    .sdiff
                     .column_mut(0)
                     .axpy(h, &self.state.ds, Eqn::T::zero());
                 self.sgdiff
@@ -701,23 +706,23 @@ where
         // calculate sensitivities
         if let Some(aug_eqn) = augmented_eqn {
             (*aug_eqn).update_rhs_out_state(&self.old_state.y, &self.old_state.dy, t);
-            self.old_state.s.copy_from(&self.state.s);
-            self.sdiff.gemv_cols(
+            let new = &mut *self.old_state;
+            new.s.copy_from(&self.state.s);
+            new.sdiff.gemv_cols(
                 0,
                 i,
                 Eqn::T::one(),
                 self.tableau.stage_coeffs(i),
                 Eqn::T::one(),
-                &mut self.old_state.s,
+                &mut new.s,
             );
 
             aug_eqn
                 .rhs()
                 .call_inplace(&self.old_state.s, t, &mut self.old_state.ds);
 
-            self.sdiff
-                .column_mut(i)
-                .axpy(h, &self.old_state.ds, Eqn::T::zero());
+            let new = &mut *self.old_state;
+            new.sdiff.column_mut(i).axpy(h, &new.ds, Eqn::T::zero());
 
             // calculate sdg and store in sgdiff
             if let Some(out) = aug_eqn.out() {
@@ -882,13 +887,7 @@ where
                 &mut new.ds2,
             )
         } else {
-            (
-                &mut self.sdiff,
-                &state.s,
-                &state.ds,
-                &mut new.s,
-                &mut new.ds,
-            )
+            (&mut new.sdiff, &state.s, &state.ds, &mut new.s, &mut new.ds)
         };
 
         // solve for the augmented equations discretised using the sdirk equation, every
@@ -1002,7 +1001,7 @@ where
         if let Some(sens_error) = self.sens_error.as_mut() {
             let aug_eqn = augmented_eqn.as_ref().unwrap();
             let rtol = aug_eqn.rtol().unwrap();
-            self.sdiff.gemv_cols(
+            self.old_state.sdiff.gemv_cols(
                 0,
                 s,
                 Eqn::T::one(),
@@ -1139,6 +1138,7 @@ where
         self.old_state.last_step = Some(RkStepRecord {
             t0: self.state.t,
             h,
+            with_sens: self.has_aug,
         });
         self.old_state.t = self.state.t + h;
         self.old_state.h = new_h;
@@ -1391,7 +1391,7 @@ where
         t: Eqn::T,
         ret: &mut M::V,
     ) -> Result<(), DiffsolError> {
-        self.interpolate_aug_inplace(t, &self.old_state.s, &self.state.s, &self.sdiff, ret)
+        self.interpolate_aug_inplace(t, &self.old_state.s, &self.state.s, &self.state.sdiff, ret)
     }
 
     pub(crate) fn interpolate_sens2_inplace(
@@ -1615,15 +1615,16 @@ where
         let s = self.tableau.s();
         let b = self.tableau.b();
 
-        self.vjp_lanes = c.y.context().nbatch();
-        self.vjp_work.entry(self.vjp_lanes).or_insert_with(|| {
-            let state = |v: &Eqn::V| Eqn::V::zeros(v.len(), v.context().clone());
-            RkVjpWork {
-                y_i: state(&end.y),
-                w: state(&c.y),
-                fpt_w: state(p_bar),
-            }
-        });
+        self.vjp_work
+            .entry(c.y.context().nbatch())
+            .or_insert_with(|| {
+                let state = |v: &Eqn::V| Eqn::V::zeros(v.len(), v.context().clone());
+                RkVjpWork {
+                    y_i: state(&end.y),
+                    w: state(&c.y),
+                    fpt_w: state(p_bar),
+                }
+            });
 
         // y_bar stays as the cotangent of y0, and the increments get b_j y_bar, and dy_bar / h
         // for the last one, added to any cotangent they already carry
@@ -1645,16 +1646,21 @@ where
         i: usize,
         c: &'s mut RkState<Eqn::V, M>,
     ) -> (&'s mut Eqn::V, &'s mut Eqn::V) {
-        let work = self.vjp_work.get_mut(&self.vjp_lanes).unwrap();
+        let work = self.vjp_work.get_mut(&c.y.context().nbatch()).unwrap();
         work.w.copy_from_view(&c.diff.column(i));
         (&mut work.w, &mut c.dy)
     }
 
     /// The value `Y_i` of stage `i` of the step that ended at `end`, which the forward step
     /// evaluated f at, for [Self::vjp_stage_inputs]. It is taken relative to the end of the step
-    /// so that y0 is never formed.
-    pub(crate) fn vjp_stage_value(&mut self, i: usize, end: &RkState<Eqn::V, M>) -> &Eqn::V {
-        let work = self.vjp_work.get_mut(&self.vjp_lanes).unwrap();
+    /// so that y0 is never formed. `lanes` is the lane count of the cotangent.
+    pub(crate) fn vjp_stage_value(
+        &mut self,
+        i: usize,
+        end: &RkState<Eqn::V, M>,
+        lanes: usize,
+    ) -> &Eqn::V {
+        let work = self.vjp_work.get_mut(&lanes).unwrap();
         work.y_i.copy_from(&end.y);
         end.diff.gemv_cols(
             0,
@@ -1670,23 +1676,28 @@ where
     /// Pull the solution `w` of stage `i`'s transposed solve back through `h f(Y_i, t_i; p)`,
     /// with `Y_i` as [Self::vjp_stage_value] last computed it: to the earlier stages'
     /// increments and the start of the step through `Y_i`, and to the parameters, added to
-    /// `p_bar`.
+    /// `p_bar`. With `second`, the terms of [Self::vjp2_stage_forcing] are added.
     pub(crate) fn vjp_stage_inputs(
         &mut self,
         i: usize,
         step: RkStepRecord<Eqn::T>,
         c: &mut RkState<Eqn::V, M>,
         p_bar: &mut Eqn::V,
+        second: Option<&Vjp2Work<Eqn::V>>,
     ) {
         let one = Eqn::T::one();
         let h = step.h;
         let t_i = self.vjp_stage_time(i, step);
         let rhs = self.problem.eqn.rhs();
-        let work = self.vjp_work.get_mut(&self.vjp_lanes).unwrap();
+        let work = self.vjp_work.get_mut(&c.y.context().nbatch()).unwrap();
 
         // Y_i depends on y0 and the earlier increments with cotangent h J_i^T w, and p with
         // cotangent h f_p^T w. The ops give the negated transposes; c.dy holds -J_i^T w
         rhs.jac_transpose_mul_inplace(&work.y_i, t_i, &work.w, &mut c.dy);
+        if let Some(second) = second {
+            c.dy.axpy(one, second.y_term(), one);
+            p_bar.axpy(-h, second.p_term(), one);
+        }
         c.y.axpy(-h, &c.dy, one);
         c.diff
             .ger_cols(0, i, -h, self.tableau.stage_coeffs(i), &c.dy);
@@ -1712,6 +1723,65 @@ where
         c.t = step.t0;
         c.h = step.h;
         c.last_step = None;
+    }
+}
+
+impl<'a, Eqn, M> Rk<'a, Eqn, M>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+    M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+{
+    /// Check the inputs of [crate::StepVjp2::step_vjp2], and return the record of the step that
+    /// ended at `end` and the work vectors for the number of losses (put them back in
+    /// `vjp2_work` afterwards).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn vjp2_check_inputs(
+        &mut self,
+        end: &RkState<Eqn::V, M>,
+        (lambda, p_bar): (&RkState<Eqn::V, M>, &Eqn::V),
+        (mu, p_bar2): (&RkState<Eqn::V, M>, &Eqn::V),
+    ) -> Result<(RkStepRecord<Eqn::T>, Vjp2Work<Eqn::V>), DiffsolError> {
+        let step = self.vjp_check_inputs(end, lambda, p_bar)?;
+        self.vjp_check_inputs(end, mu, p_bar2)?;
+        check_step_vjp2_inputs(self.problem, &end.s, step.with_sens, &lambda.y, &mu.y)?;
+        let work = Vjp2Work::take(&mut self.vjp2_work, self.problem, &lambda.y)?;
+        Ok((step, work))
+    }
+
+    /// The second-order terms of stage `i`, after the stage's transposed solve for `lambda`:
+    /// calculate `-(D f_y^T) w` and `-(D f_p^T) w` in `work`, with `D` the derivative along the
+    /// stage's sensitivities `(S_i, v)`, and add the first (through `Y_i`, by `a_ii h`) to the
+    /// right-hand side of the stage's solve for `mu`.
+    pub(crate) fn vjp2_stage_forcing(
+        &self,
+        i: usize,
+        step: RkStepRecord<Eqn::T>,
+        end: &RkState<Eqn::V, M>,
+        lambda: &RkState<Eqn::V, M>,
+        mu: &mut RkState<Eqn::V, M>,
+        work: &mut Vjp2Work<Eqn::V>,
+    ) {
+        let one = Eqn::T::one();
+        let first = &self.vjp_work[&lambda.y.context().nbatch()];
+        let s_i = work.sens_mut();
+        s_i.copy_from(&end.s);
+        end.sdiff.gemv_cols(
+            0,
+            self.tableau.s(),
+            one,
+            self.vjp_stage_value_coeffs.as_col_slice(i),
+            one,
+            s_i,
+        );
+        let t_i = self.vjp_stage_time(i, step);
+        work.update(&self.problem.eqn.rhs(), &first.y_i, t_i, &first.w);
+        let a_ii = self.tableau.a(i, i);
+        if a_ii != Eqn::T::zero() {
+            mu.diff
+                .column_mut(i)
+                .axpy(-a_ii * step.h, work.y_term(), one);
+        }
     }
 }
 

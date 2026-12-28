@@ -12,10 +12,11 @@ use crate::RkState;
 use crate::Tableau;
 use crate::{
     nonlinear_solver::NonLinearSolver, op::sdirk::SdirkCallable, AugmentedOdeEquations,
-    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, Convergence, DefaultDenseMatrix,
-    DenseMatrix, JacobianUpdate, Matrix, NoLineSearch, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem,
-    OdeSolverState, Op, SensEquations, StateRef, StateRefMut, Vector,
+    AugmentedOdeEquations2, AugmentedOdeEquationsImplicit, Context, Convergence,
+    DefaultDenseMatrix, DenseMatrix, JacobianUpdate, Matrix, NoLineSearch, OdeEquationsImplicit,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
+    OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, SensEquations, StateRef, StateRefMut,
+    Vector,
 };
 use log::debug;
 use log::trace;
@@ -25,8 +26,10 @@ use super::adjoint::AdjointOdeSolverMethod;
 use super::config::SdirkConfig;
 use super::jacobian_update::{solve_with_jacobian_updates, SolverState};
 use super::method::AugmentedOdeSolverMethod;
+use super::sdirk_state::RkStepRecord;
 use super::sensitivities::SensitivitiesOdeSolverMethod;
 use super::step_ad::StepVjp;
+use super::step_ad2::StepVjp2;
 use super::OdeSolverStatistics;
 
 impl<'a, M, Eqn, LS, AugEqn, Aug2Eqn> AugmentedOdeSolverMethod<'a, Eqn, AugEqn>
@@ -940,72 +943,18 @@ where
             return Err(ode_solver_error!(StepDifferentiationNotSupported));
         };
         let step = self.rk.vjp_check_inputs(end, cotangent, p_bar)?;
-        let h = step.h;
         // differentiate with the step's own h, which is put back afterwards
-        op.set_h(h);
+        op.set_h(step.h);
 
         // a closure, so we can use `?` within and h is still put back afterwards
         let result = (|| -> Result<(), DiffsolError> {
             self.rk.vjp_start(step, end, cotangent, p_bar);
-            // whether the rhs Jacobian was last evaluated at the end of this step, when an update
-            // at the end, after a first failure, would rebuild the same matrix
-            let mut rhs_jacobian_at_end = !self.nonlinear_solver.is_jacobian_set();
-            if rhs_jacobian_at_end {
-                self.jacobian_updates_at(h, SolverState::Checkpoint, Some((&end.y, end.t)))?;
-            }
-            // the schedule's update at the end of a forward step, in reverse: at the start of the
-            // step's pull back, update the matrix if due, at the step's end, and advance the
-            // schedule
-            rhs_jacobian_at_end |= self
-                .jacobian_update
-                .check_rhs_jacobian_update(h, &SolverState::StepSuccess);
-            self.jacobian_updates_at(h, SolverState::StepSuccess, Some((&end.y, end.t)))?;
-            self.jacobian_update.step();
+            let mut rhs_jacobian_at_end = self.vjp_start_jacobian(step.h, end)?;
             // the stages of step(), in reverse
             let start = if self.rk.skip_first_stage() { 1 } else { 0 };
             for i in (start..self.rk.tableau().s()).rev() {
-                let t_i = self.rk.vjp_stage_time(i, step);
-                // set the stage up as the forward solve did, at its value Y_i = phi + gamma K_i,
-                // taken as phi with a zero increment
-                let y_i = self.rk.vjp_stage_value(i, end);
-                self.op.as_ref().unwrap().set_phi_direct(y_i);
-
-                // Each stage's transposed equation (M - gamma h J_i)^T w = k_bar is solved with
-                // the current Newton matrix as a preconditioner
-                solve_with_jacobian_updates(
-                    self,
-                    &[
-                        SolverState::FirstConvergenceFail,
-                        SolverState::SecondConvergenceFail,
-                    ],
-                    |s| {
-                        // the solve overwrites w, so keep its right-hand side in k_bar
-                        let (w, k_bar) = s.rk.vjp_stage_rhs(i, cotangent);
-                        k_bar.copy_from(w);
-                        s.nonlinear_solver.solve_jacobian_transpose_in_place(
-                            s.op.as_ref().unwrap(),
-                            &s.vjp_zero,
-                            t_i,
-                            k_bar,
-                            w,
-                            &mut s.vjp_convergence,
-                        )
-                    },
-                    |s, state| match state {
-                        SolverState::SecondConvergenceFail => {
-                            rhs_jacobian_at_end = false;
-                            let y_i = s.rk.vjp_stage_value(i, end).clone();
-                            s.refresh_jacobian_at(h, state, Some((&y_i, t_i)))
-                        }
-                        _ if rhs_jacobian_at_end => Ok(false),
-                        _ => {
-                            rhs_jacobian_at_end =
-                                s.jacobian_update.check_rhs_jacobian_update(h, &state);
-                            s.jacobian_updates_at(h, state, Some((&end.y, end.t)))
-                        }
-                    },
-                )?;
-                self.rk.vjp_stage_inputs(i, step, cotangent, p_bar);
+                self.vjp_stage_solve(i, step, end, cotangent, &mut rhs_jacobian_at_end)?;
+                self.rk.vjp_stage_inputs(i, step, cotangent, p_bar, None);
             }
             self.rk.vjp_finish(step, cotangent);
             Ok(())
@@ -1028,6 +977,138 @@ where
             return Err(ode_solver_error!(StepDifferentiationNotSupported));
         }
         self.rk.interpolate_vjp(end, t, y_bar, cotangent)
+    }
+}
+
+impl<'a, M, Eqn, AugmentedEqn, LS> Sdirk<'a, Eqn, LS, M, AugmentedEqn>
+where
+    LS: LinearSolver<Eqn::M>,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    Eqn: OdeEquationsImplicitAdjoint + 'a,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+{
+    /// Update the Newton matrix at the start of pulling back a step of size `h` that ended at
+    /// `end`. Returns whether the rhs Jacobian was evaluated at `end`, when an update there after
+    /// a first failure would rebuild the same matrix.
+    fn vjp_start_jacobian(
+        &mut self,
+        h: Eqn::T,
+        end: &RkState<Eqn::V, M>,
+    ) -> Result<bool, DiffsolError> {
+        let mut rhs_jacobian_at_end = !self.nonlinear_solver.is_jacobian_set();
+        if rhs_jacobian_at_end {
+            self.jacobian_updates_at(h, SolverState::Checkpoint, Some((&end.y, end.t)))?;
+        }
+        // the schedule's update at the end of a forward step, in reverse: at the start of the
+        // step's pull back, update the matrix if due, at the step's end, and advance the
+        // schedule
+        rhs_jacobian_at_end |= self
+            .jacobian_update
+            .check_rhs_jacobian_update(h, &SolverState::StepSuccess);
+        self.jacobian_updates_at(h, SolverState::StepSuccess, Some((&end.y, end.t)))?;
+        self.jacobian_update.step();
+        Ok(rhs_jacobian_at_end)
+    }
+
+    /// Solve stage `i`'s transposed equation `(M - gamma h J_i)^T w = k_bar` for the cotangent `c`,
+    /// with the current Newton matrix as a preconditioner.
+    fn vjp_stage_solve(
+        &mut self,
+        i: usize,
+        step: RkStepRecord<Eqn::T>,
+        end: &RkState<Eqn::V, M>,
+        c: &mut RkState<Eqn::V, M>,
+        rhs_jacobian_at_end: &mut bool,
+    ) -> Result<(), DiffsolError> {
+        let h = step.h;
+        let lanes = c.y.context().nbatch();
+        let t_i = self.rk.vjp_stage_time(i, step);
+        // set the stage up as the forward solve did, at its value Y_i = phi + gamma K_i,
+        // taken as phi with a zero increment
+        let y_i = self.rk.vjp_stage_value(i, end, lanes);
+        self.op.as_ref().unwrap().set_phi_direct(y_i);
+
+        solve_with_jacobian_updates(
+            self,
+            &[
+                SolverState::FirstConvergenceFail,
+                SolverState::SecondConvergenceFail,
+            ],
+            |s| {
+                // the solve overwrites w, so keep its right-hand side in k_bar
+                let (w, k_bar) = s.rk.vjp_stage_rhs(i, c);
+                k_bar.copy_from(w);
+                s.nonlinear_solver.solve_jacobian_transpose_in_place(
+                    s.op.as_ref().unwrap(),
+                    &s.vjp_zero,
+                    t_i,
+                    k_bar,
+                    w,
+                    &mut s.vjp_convergence,
+                )
+            },
+            |s, state| match state {
+                SolverState::SecondConvergenceFail => {
+                    *rhs_jacobian_at_end = false;
+                    let y_i = s.rk.vjp_stage_value(i, end, lanes).clone();
+                    s.refresh_jacobian_at(h, state, Some((&y_i, t_i)))
+                }
+                _ if *rhs_jacobian_at_end => Ok(false),
+                _ => {
+                    *rhs_jacobian_at_end = s.jacobian_update.check_rhs_jacobian_update(h, &state);
+                    s.jacobian_updates_at(h, state, Some((&end.y, end.t)))
+                }
+            },
+        )
+    }
+}
+
+impl<'a, M, Eqn, AugmentedEqn, LS> StepVjp2<'a, Eqn> for Sdirk<'a, Eqn, LS, M, AugmentedEqn>
+where
+    LS: LinearSolver<Eqn::M>,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    AugmentedEqn: AugmentedOdeEquationsImplicit<Eqn>,
+{
+    /// The cotangents are as for [StepVjp::step_vjp].
+    fn step_vjp2(
+        &mut self,
+        end: &Self::State,
+        lambda: &mut Self::State,
+        mu: &mut Self::State,
+        p_bar: &mut Eqn::V,
+        p_bar2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        if self.op.is_none() {
+            return Err(ode_solver_error!(StepDifferentiationNotSupported));
+        }
+        let (step, mut work) = self
+            .rk
+            .vjp2_check_inputs(end, (lambda, p_bar), (mu, p_bar2))?;
+        self.op.as_ref().unwrap().set_h(step.h);
+        // as for step_vjp, h is put back also after an error
+        let result = (|| -> Result<(), DiffsolError> {
+            self.rk.vjp_start(step, end, lambda, p_bar);
+            self.rk.vjp_start(step, end, mu, p_bar2);
+            let mut at_end = self.vjp_start_jacobian(step.h, end)?;
+            let start = if self.rk.skip_first_stage() { 1 } else { 0 };
+            for i in (start..self.rk.tableau().s()).rev() {
+                self.vjp_stage_solve(i, step, end, lambda, &mut at_end)?;
+                self.rk.vjp_stage_inputs(i, step, lambda, p_bar, None);
+                self.rk
+                    .vjp2_stage_forcing(i, step, end, lambda, mu, &mut work);
+                self.vjp_stage_solve(i, step, end, mu, &mut at_end)?;
+                self.rk.vjp_stage_inputs(i, step, mu, p_bar2, Some(&work));
+            }
+            self.rk.vjp_finish(step, lambda);
+            self.rk.vjp_finish(step, mu);
+            Ok(())
+        })();
+        self.op.as_ref().unwrap().set_h(self.rk.state().h);
+        self.rk.vjp2_work = Some(work);
+        result
     }
 }
 

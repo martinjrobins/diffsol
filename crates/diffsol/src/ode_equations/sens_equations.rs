@@ -544,6 +544,7 @@ mod tests {
         RkState {
             t: 0.0,
             diff: <Mcpu as crate::Matrix>::zeros(0, 0, ctx),
+            sdiff: <Mcpu as crate::Matrix>::zeros(0, 0, ctx),
             last_step: None,
             prev_error_norm: None,
             y,

@@ -813,7 +813,9 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
     /// Create a new state from a common state representation.
     fn new_from_common(state: StateCommon<V>) -> Self;
 
-    /// A state with the same shapes and step data as this one, and every vector zeroed.
+    /// A state with the same step data as this one, and zeros of the same shapes for `y`, `dy` and
+    /// what the solver keeps of the step for them. The other fields (the output integrals and the
+    /// augmented states), which a cotangent does not use, may be empty.
     ///
     /// Used to allocate cotangent states for [crate::StepVjp].
     fn zeros_like(&self) -> Self {

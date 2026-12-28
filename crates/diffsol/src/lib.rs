@@ -512,6 +512,7 @@ pub use ode_solver::{
     solution::Solution,
     state::OdeSolverState,
     step_ad::{DenseVjpTape, StepVjp},
+    step_ad2::StepVjp2,
     tableau::Tableau,
     tableau::{TableauMat, TableauVec},
 };

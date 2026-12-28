@@ -1059,6 +1059,7 @@ mod tests {
         let state = RkState {
             t: 0.0,
             diff: Mcpu::zeros(0, 0, *ctx),
+            sdiff: Mcpu::zeros(0, 0, *ctx),
             last_step: None,
             prev_error_norm: None,
             y: Vcpu::from_vec(vec![2.0], *ctx),
@@ -1112,6 +1113,7 @@ mod tests {
         let state = RkState {
             t: 0.0,
             diff: Mcpu::zeros(0, 0, *ctx),
+            sdiff: Mcpu::zeros(0, 0, *ctx),
             last_step: None,
             prev_error_norm: None,
             y: Vcpu::from_vec(vec![1.0, 1.0], *ctx),
@@ -1211,6 +1213,7 @@ mod tests {
         let state = RkState {
             t: 0.0,
             diff: crate::FaerMat::zeros(0, 0, *ctx),
+            sdiff: crate::FaerMat::zeros(0, 0, *ctx),
             last_step: None,
             prev_error_norm: None,
             y: FaerVec::from_vec(vec![1.0, 1.0], *ctx),

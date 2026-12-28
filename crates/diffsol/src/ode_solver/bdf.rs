@@ -13,9 +13,9 @@ use crate::ode_solver_error;
 use crate::{
     matrix::MatrixRef, nonlinear_solver::root::RootFinder, op::bdf::BdfCallable,
     AugmentedOdeEquations, BdfState, DenseMatrix, JacobianUpdate, NonLinearOp, NonLinearSolver,
-    OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverMethod,
-    OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, Scalar, SensEquations, Vector,
-    VectorRef, VectorView,
+    OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeEquationsImplicitSecondOrderAdjoint,
+    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
+    OdeSolverStopReason, Op, Scalar, SensEquations, Vector, VectorRef, VectorView,
 };
 
 use super::adjoint::AdjointOdeSolverMethod;
@@ -32,6 +32,7 @@ use super::method::{
 use super::pi_controller::pi_controller_raw;
 use super::sensitivities::SensitivitiesOdeSolverMethod;
 use super::step_ad::{check_step_vjp_inputs, StepVjp};
+use super::step_ad2::{check_step_vjp2_inputs, StepVjp2, Vjp2Work};
 use super::OdeSolverStatistics;
 use crate::{Scale, VectorViewMut};
 use std::ops::MulAssign;
@@ -157,6 +158,8 @@ pub struct Bdf<
     /// Convergence of the solves of the second augmented equations
     s2_convergence: Convergence<'a, Eqn::V>,
     vjp_convergence: Convergence<'a, Eqn::V>,
+    /// The second-order terms of [StepVjp2::step_vjp2], for the last number of losses
+    vjp2_work: Option<Vjp2Work<Eqn::V>>,
     ode_problem: &'a OdeSolverProblem<Eqn>,
     op: Option<BdfCallable<&'a Eqn>>,
     y_delta: Eqn::V,
@@ -234,6 +237,7 @@ where
             s_convergence,
             s2_convergence,
             vjp_convergence,
+            vjp2_work: None,
             s2_op,
             s2_predict: self.s2_predict.clone(),
             s2_deltas: self.s2_deltas.clone(),
@@ -500,6 +504,7 @@ where
             s_convergence,
             s2_convergence,
             vjp_convergence,
+            vjp2_work: None,
             s_op: None,
             s2_op: None,
             s2_predict: Eqn::V::zeros(0, ctx.clone()),
@@ -1917,6 +1922,7 @@ where
             h: self.state.h,
             order: self.state.order,
             from_init: self.state.h_init.is_some(),
+            with_sens: self.s_op.is_some(),
             h_end: self.state.h,
         });
         self.state.h_init = None;
@@ -2153,6 +2159,7 @@ where
         Ok(step)
     }
 
+    /// Pull the cotangent `c` back through the step `step` that ended at `end`.
     fn ad_vjp(
         &mut self,
         step: BdfStepRecord<Eqn::T>,
@@ -2160,30 +2167,45 @@ where
         c: &mut BdfState<Eqn::V, M>,
         p_bar: &mut Eqn::V,
     ) -> Result<(), DiffsolError> {
-        let BdfStepRecord {
-            h_ref,
-            h,
-            order,
-            from_init,
-            h_end,
-        } = step;
-        // differentiate with the step's own c, which step_vjp restores afterwards
-        let alpha = self.alpha[order];
-        self.op.as_mut().unwrap().set_c(h, alpha);
-        let step_c = self.op.as_ref().unwrap().c;
-        let one = Eqn::T::one();
-        let zero = Eqn::T::zero();
+        self.vjp_fold_in(step, end, c);
+        let mut rhs_jacobian_at_end = self.vjp_start_jacobian(step, end)?;
+        self.vjp_corrector_solve(end, None, c, &mut rhs_jacobian_at_end)?;
+        self.vjp_inputs(step, end, c, p_bar);
+        Ok(())
+    }
 
+    /// Fold the cotangents of the step's outputs into the right-hand side of the corrector's
+    /// transposed solve, in `c.y`.
+    fn vjp_fold_in(
+        &self,
+        step: BdfStepRecord<Eqn::T>,
+        end: &BdfState<Eqn::V, M>,
+        c: &mut BdfState<Eqn::V, M>,
+    ) {
+        let one = Eqn::T::one();
         // fold in the readouts: y = diff[:, 0] at the end, and dy = diff[:, 1] / h before the
         // rescale at the end of the step
         c.diff.column_mut(0).axpy(one, &c.y, one);
-        Self::ad_rescale(&mut c.diff, end.order, h, h_end, true);
-        c.diff.column_mut(1).axpy(one / h, &c.dy, one);
+        Self::ad_rescale(&mut c.diff, end.order, step.h, step.h_end, true);
+        c.diff.column_mut(1).axpy(one / step.h, &c.dy, one);
 
         // c.y and c.dy are now folded in, so until the readouts at the end they hold the
         // corrector's right-hand side d_bar and its solution w
-        // update of the history, then the corrector: (M - c J)ᵀ w = d_bar
-        c.diff.update_backward_diff_transpose(order, &mut c.y);
+        c.diff.update_backward_diff_transpose(step.order, &mut c.y);
+    }
+
+    /// Set the operator up for the step `step`, and update the Newton matrix at the start of
+    /// pulling the step back. Returns whether the rhs Jacobian was evaluated at the end of the
+    /// step.
+    fn vjp_start_jacobian(
+        &mut self,
+        step: BdfStepRecord<Eqn::T>,
+        end: &BdfState<Eqn::V, M>,
+    ) -> Result<bool, DiffsolError> {
+        // differentiate with the step's own c, which step_vjp restores afterwards
+        let op = self.op.as_mut().unwrap();
+        op.set_c(step.h, self.alpha[step.order]);
+        let step_c = op.c;
 
         // The solve uses the current Newton matrix as a preconditioner.
         // The matrix updates mirror the forward pass, except that the
@@ -2201,7 +2223,21 @@ where
             .check_rhs_jacobian_update(step_c, &SolverState::StepSuccess);
         self._jacobian_updates_at(step_c, SolverState::StepSuccess, Some((&end.y, end.t)))?;
         self.jacobian_update.step();
+        Ok(rhs_jacobian_at_end)
+    }
 
+    /// Solve the corrector's transposed equation `(M - c J)^T w = b` for `w`, in `c.dy`, with `b`
+    /// the right-hand side `rhs`, or `c.y` if `None`.
+    fn vjp_corrector_solve(
+        &mut self,
+        end: &BdfState<Eqn::V, M>,
+        rhs: Option<&Eqn::V>,
+        c: &mut BdfState<Eqn::V, M>,
+        rhs_jacobian_at_end: &mut bool,
+    ) -> Result<(), DiffsolError> {
+        let step_c = self.op.as_ref().unwrap().c;
+        let rhs = rhs.unwrap_or(&c.y);
+        let w = &mut c.dy;
         solve_with_jacobian_updates(
             self,
             &[
@@ -2213,19 +2249,39 @@ where
                     s.op.as_ref().unwrap(),
                     &end.y,
                     end.t,
-                    &c.y,
-                    &mut c.dy,
+                    rhs,
+                    w,
                     &mut s.vjp_convergence,
                 )
             },
             |s, state| {
-                if rhs_jacobian_at_end {
+                if *rhs_jacobian_at_end {
                     return Ok(false);
                 }
-                rhs_jacobian_at_end = s.jacobian_update.check_rhs_jacobian_update(step_c, &state);
+                *rhs_jacobian_at_end = s.jacobian_update.check_rhs_jacobian_update(step_c, &state);
                 s._jacobian_updates_at(step_c, state, Some((&end.y, end.t)))
             },
-        )?;
+        )
+    }
+
+    /// Pull the solution of [Self::vjp_corrector_solve] back to the start of the step and the
+    /// parameters.
+    fn vjp_inputs(
+        &self,
+        step: BdfStepRecord<Eqn::T>,
+        end: &BdfState<Eqn::V, M>,
+        c: &mut BdfState<Eqn::V, M>,
+        p_bar: &mut Eqn::V,
+    ) {
+        let BdfStepRecord {
+            h_ref,
+            h,
+            order,
+            from_init,
+            ..
+        } = step;
+        let one = Eqn::T::one();
+        let zero = Eqn::T::zero();
 
         // the operator's inputs: the history (through psi), the prediction and the parameters;
         // the prediction also enters through d = y - y_pred, so its cotangent starts at -d_bar
@@ -2265,8 +2321,60 @@ where
         c.last_step = None;
         c.h_init = from_init.then_some(h_ref);
         c.diff_initialised = !from_init;
+    }
+}
 
-        Ok(())
+impl<'a, M, Eqn, LS, AugmentedEqn> StepVjp2<'a, Eqn> for Bdf<'a, Eqn, LS, M, AugmentedEqn>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    AugmentedEqn: AugmentedOdeEquations<Eqn> + OdeEquationsImplicit,
+    M: DenseMatrix<T = Eqn::T, V = Eqn::V, C = Eqn::C>,
+    Eqn::V: DefaultDenseMatrix,
+    LS: LinearSolver<Eqn::M>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
+    /// The cotangents are as for [StepVjp::step_vjp].
+    fn step_vjp2(
+        &mut self,
+        end: &Self::State,
+        lambda: &mut Self::State,
+        mu: &mut Self::State,
+        p_bar: &mut Eqn::V,
+        p_bar2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        let step = self.vjp_check_inputs(end, lambda, p_bar)?;
+        self.vjp_check_inputs(end, mu, p_bar2)?;
+        check_step_vjp2_inputs(self.ode_problem, &end.s, step.with_sens, &lambda.y, &mu.y)?;
+        let mut work = Vjp2Work::take(&mut self.vjp2_work, self.ode_problem, &lambda.y)?;
+        work.sens_mut().copy_from(&end.s);
+
+        // as for step_vjp, c is put back also after an error
+        let result = (|| -> Result<(), DiffsolError> {
+            self.vjp_fold_in(step, end, lambda);
+            self.vjp_fold_in(step, end, mu);
+            let mut at_end = self.vjp_start_jacobian(step, end)?;
+            self.vjp_corrector_solve(end, None, lambda, &mut at_end)?;
+
+            // The sensitivities' corrector depends on y through its Jacobian and f_p, which adds
+            // to the cotangent of y. This is not a cotangent of the correction d, so it goes
+            // into the right-hand side of the solve, but not into mu.y
+            work.update(&self.ode_problem.eqn.rhs(), &end.y, end.t, &lambda.dy);
+            let step_c = self.op.as_ref().unwrap().c;
+            let one = Eqn::T::one();
+            let mut rhs = mu.y.clone();
+            rhs.axpy(-step_c, work.y_term(), one);
+            p_bar2.axpy(-step_c, work.p_term(), one);
+            self.vjp_corrector_solve(end, Some(&rhs), mu, &mut at_end)?;
+
+            self.vjp_inputs(step, end, lambda, p_bar);
+            self.vjp_inputs(step, end, mu, p_bar2);
+            Ok(())
+        })();
+        let alpha = self.alpha[self.state.order];
+        self.op.as_mut().unwrap().set_c(self.state.h, alpha);
+        self.vjp2_work = Some(work);
+        result
     }
 }
 

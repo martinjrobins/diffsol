@@ -3,20 +3,22 @@ use super::method::AugmentedOdeSolverMethod;
 use super::runge_kutta::Rk;
 use super::sensitivities::SensitivitiesOdeSolverMethod;
 use super::step_ad::StepVjp;
+use super::step_ad2::StepVjp2;
 use crate::error::{DiffsolError, OdeSolverError};
 use crate::ode_solver::OdeSolverStatistics;
 use crate::vector::VectorRef;
 use crate::NoAug;
 use crate::OdeEquationsImplicitAdjoint;
+use crate::OdeEquationsImplicitSecondOrderAdjoint;
 use crate::OdeEquationsImplicitSens;
 use crate::OdeSolverStopReason;
 use crate::RkState;
 use crate::SensEquations;
 use crate::Tableau;
 use crate::{
-    ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, DefaultDenseMatrix,
+    ode_solver_error, AugmentedOdeEquations, AugmentedOdeEquations2, Context, DefaultDenseMatrix,
     DenseMatrix, ExplicitRkConfig, OdeEquations, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
-    Op, StateRef, StateRefMut,
+    Op, StateRef, StateRefMut, Vector,
 };
 use log::debug;
 use num_traits::{One, ToPrimitive};
@@ -433,8 +435,9 @@ where
         // w = k_bar, as vjp_stage_rhs gives it
         for i in (1..self.rk.tableau().s()).rev() {
             self.rk.vjp_stage_rhs(i, cotangent);
-            self.rk.vjp_stage_value(i, end);
-            self.rk.vjp_stage_inputs(i, step, cotangent, p_bar);
+            self.rk
+                .vjp_stage_value(i, end, cotangent.y.context().nbatch());
+            self.rk.vjp_stage_inputs(i, step, cotangent, p_bar, None);
         }
         self.rk.vjp_finish(step, cotangent);
         Ok(())
@@ -449,6 +452,46 @@ where
     ) -> Result<(), DiffsolError> {
         self.check_step_differentiable()?;
         self.rk.interpolate_vjp(end, t, y_bar, cotangent)
+    }
+}
+
+impl<'a, Eqn, M, AugmentedEqn> StepVjp2<'a, Eqn> for ExplicitRk<'a, Eqn, M, AugmentedEqn>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
+    AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+{
+    /// The cotangents are as for [StepVjp::step_vjp].
+    fn step_vjp2(
+        &mut self,
+        end: &Self::State,
+        lambda: &mut Self::State,
+        mu: &mut Self::State,
+        p_bar: &mut Eqn::V,
+        p_bar2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        self.check_step_differentiable()?;
+        let (step, mut work) = self
+            .rk
+            .vjp2_check_inputs(end, (lambda, p_bar), (mu, p_bar2))?;
+        self.rk.vjp_start(step, end, lambda, p_bar);
+        self.rk.vjp_start(step, end, mu, p_bar2);
+        let (lanes, lanes2) = (lambda.y.context().nbatch(), mu.y.context().nbatch());
+        for i in (1..self.rk.tableau().s()).rev() {
+            self.rk.vjp_stage_rhs(i, lambda);
+            self.rk.vjp_stage_value(i, end, lanes);
+            self.rk.vjp_stage_inputs(i, step, lambda, p_bar, None);
+            self.rk
+                .vjp2_stage_forcing(i, step, end, lambda, mu, &mut work);
+            self.rk.vjp_stage_rhs(i, mu);
+            self.rk.vjp_stage_value(i, end, lanes2);
+            self.rk.vjp_stage_inputs(i, step, mu, p_bar2, Some(&work));
+        }
+        self.rk.vjp_finish(step, lambda);
+        self.rk.vjp_finish(step, mu);
+        self.rk.vjp2_work = Some(work);
+        Ok(())
     }
 }
 

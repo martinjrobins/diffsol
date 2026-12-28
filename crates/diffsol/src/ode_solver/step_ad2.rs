@@ -1,0 +1,1166 @@
+//! Second-order reverse-mode derivatives of single accepted solver steps.
+//!
+//! These differentiate the steps of a solver with forward sensitivities, in reverse, as
+//! [crate::ode_solver::step_ad] does the steps of the state alone: "discretise-then-optimise",
+//! with the step sizes and orders fixed. For `I` losses and the `K` directions `v_k` of the
+//! forward sensitivities `s_k = dy/dp v_k` (see [crate::OdeBuilder::sens_seed]), one reverse pass
+//! gives the gradient of each loss and all its Hessian-vector products `H_i v_k`.
+//!
+//! The pass carries two cotangent states, for a state of `B` lanes:
+//! - `lambda`, the cotangent of the sensitivities, with one lane for each loss: lane `b * I + i`.
+//!   The sensitivities are linearised steps, so this is also the first-order cotangent of
+//!   [StepVjp::step_vjp], and its parameter cotangent `p_bar` is the gradient;
+//! - `mu`, the cotangent of the state, with one lane for each (loss, direction): lane
+//!   `b * I * K + i * K + k`. Its parameter cotangent `p_bar2` is the Hessian-vector product.
+//!
+//! These are the lanes of [crate::Adjoint2Equations]. Allocate the states with
+//! [crate::OdeSolverState::zeros_like_with_directions], for `I` and `I * K` directions.
+//!
+//! The checkpoints must be from a solver with forward sensitivities. The solver of the reverse
+//! pass need not have them.
+//!
+//! The interpolation within a step is linear in the state at its end, with constant weights. It
+//! has no second-order terms, so there is no second-order version of [StepVjp::interpolate_vjp]:
+//! call it for `lambda` and for `mu`.
+
+use super::step_ad::{
+    check_dense_cotangent, dense_forward_pass, DenseVjpTape, InitialStateVjp, StepVjp, TapeRecord,
+};
+use crate::ode_equations::{adjoint2_equations::Adjoint2Lanes, sens2_equations::sens_directions};
+use crate::{
+    error::{DiffsolError, OdeSolverError},
+    ode_solver_error, ConstantOpSensHessianAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
+    DenseMatrix, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint, NonLinearOpHessianAdjoint,
+    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
+    OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverProblem, OdeSolverState, Op,
+    Vector, VectorViewMut,
+};
+use num_traits::{One, Zero};
+use std::ops::{AddAssign, SubAssign};
+
+/// Second-order reverse-mode derivative of a checkpointed step with forward sensitivities. See the
+/// [module docs](self) for the cotangents and their lanes.
+pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVjp<'a, Eqn> {
+    /// Pull `lambda` and `mu`, cotangent states at `end` of the sensitivities and of the state,
+    /// back through the step that ended there. `end` is a state that a solver with forward
+    /// sensitivities had straight after a step. On return they are the cotangent states at the
+    /// start of the step, and the parameter cotangents have been added to `p_bar` (with the lanes
+    /// of `lambda`) and `p_bar2` (with the lanes of `mu`), both of length `nparams`.
+    ///
+    /// `lambda` and `p_bar` change as with [StepVjp::step_vjp].
+    ///
+    /// Fails as [StepVjp::step_vjp] does for either cotangent, with
+    /// `StepDifferentiationBatchMismatch` if `mu` does not have one lane for each lane of `lambda`
+    /// and direction, and with `NoStepSensitivities` if the step did not solve the sensitivities of
+    /// this problem. On any other error, the cotangents are left partly transformed and must not
+    /// be reused. The mass matrix must not depend on the parameters.
+    fn step_vjp2(
+        &mut self,
+        end: &Self::State,
+        lambda: &mut Self::State,
+        mu: &mut Self::State,
+        p_bar: &mut Eqn::V,
+        p_bar2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError>;
+
+    /// The second-order version of [StepVjp::initial_state_vjp]: pull `lambda` and `mu`, cotangent
+    /// states at the problem's initial state `start` (with its forward sensitivities), back to the
+    /// parameters, adding the results to `p_bar` and `p_bar2`. On return the cotangents are
+    /// partly transformed and must not be reused.
+    fn initial_state_vjp2(
+        &self,
+        start: &Self::State,
+        lambda: &mut Self::State,
+        mu: &mut Self::State,
+        p_bar: &mut Eqn::V,
+        p_bar2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn::M: DefaultSolver,
+    {
+        let problem = self.problem();
+        let init = InitialStateVjp::new(problem, start)?;
+        let (lambda_y, mu_y) = (lambda.as_ref().y, mu.as_ref().y);
+        check_step_vjp2_inputs(problem, start.as_ref().s, true, lambda_y, mu_y)?;
+        let rhs = problem.eqn.rhs();
+        let (y0, t0, one) = (init.y0, init.t0, Eqn::T::one());
+        let mut work = Vjp2Work::new(problem, nlosses(problem, lambda_y), rhs.nstates())?;
+        work.sens_mut().copy_from(start.as_ref().s);
+
+        // Each second-order term is the derivative along (s, ds, v) of the first-order pull back of
+        // lambda. It goes into mu before the part of mu that depends on it is solved for.
+        if let Some(adj) = init.derivative_adjoint(lambda)? {
+            let (adj_d, adj_a) = &adj;
+            // the algebraic rows of A are f_a,y
+            work.update(&rhs, y0, t0, adj_a);
+            mu.as_mut().dy.add_assign(work.y_term());
+            init.pull_derivative(&adj, lambda, p_bar);
+
+            let adj_mu = init.derivative_adjoint(mu)?.unwrap();
+            init.pull_derivative(&adj_mu, mu, p_bar2);
+            work.update(&rhs, y0, t0, adj_d);
+            mu.as_mut().y.sub_assign(work.y_term());
+            p_bar2.sub_assign(work.p_term());
+            let adj_a = work.lanes.lambda_lanes(adj_a);
+            let s0 = work.lanes.sens_lanes(start.as_ref().s);
+            let ds0 = work.lanes.sens_lanes(start.as_ref().ds);
+            let v = work.lanes.directions();
+            let mut s = s0.clone();
+            init.add_time_derivative(mu.as_mut().y, |y, e, t, out| {
+                s.copy_from(&s0);
+                s.axpy(e, &ds0, one);
+                rhs.hess_transpose_mul_inplace(y, t, &adj_a, &s, v, out);
+            });
+            init.add_time_derivative(p_bar2, |y, e, t, out| {
+                s.copy_from(&s0);
+                s.axpy(e, &ds0, one);
+                rhs.sens_hess_transpose_mul_inplace(y, t, &adj_a, &s, v, out);
+            });
+        }
+
+        let adj = init.residual_adjoint(lambda)?;
+        init.pull_residual(&adj, lambda, p_bar);
+        work.update(&rhs, y0, t0, &adj);
+        mu.as_mut().y.sub_assign(work.y_term());
+        p_bar2.sub_assign(work.p_term());
+        let adj_mu = init.residual_adjoint(mu)?;
+        init.pull_residual(&adj_mu, mu, p_bar2);
+
+        init.pull_init(lambda, p_bar);
+        init.pull_init(mu, p_bar2);
+        let lambda_y = work.lanes.lambda_lanes(lambda.as_ref().y);
+        let mut tmp_p = work.lanes.zeros(rhs.nparams());
+        problem.eqn.init().sens_hess_transpose_mul_inplace(
+            t0,
+            &lambda_y,
+            work.lanes.directions(),
+            &mut tmp_p,
+        );
+        p_bar2.sub_assign(&tmp_p);
+        Ok(())
+    }
+
+    /// Solve forwards to the times `t_eval`, and return the losses `G_i`, their gradients
+    /// `dG_i/dp`, and their Hessian-vector products `H_i v_k` with the directions of the forward
+    /// sensitivities.
+    ///
+    /// The losses and their derivatives are given as for [StepVjp::solve_dense_vjp] (with
+    /// `ndirections` the number of losses, `nlosses`): `g` adds to the losses, and `dgdu` writes
+    /// their gradients with respect to the model output `u_j` at the time `t_j`. `d2gdu` gives the
+    /// second derivatives, as `(j, t_j, u_j, du_j, out)`. In each lane of `out` (one for each loss
+    /// `i` and direction `k`, see the [module docs](self)), it writes the Hessian of the loss with
+    /// respect to `u_j` times `du_j`, with `du_j = du/dp v_k` given in the same lane.
+    ///
+    /// The solver must have forward sensitivities. This is [Self::solve_dense_vjp2_fwd] followed
+    /// by [Self::solve_dense_vjp2_bkwd]; see them for the details.
+    #[allow(clippy::type_complexity)]
+    fn solve_dense_vjp2<G, Dg, D2g>(
+        &mut self,
+        t_eval: &[Eqn::T],
+        nlosses: usize,
+        mut g: G,
+        mut dgdu: Dg,
+        mut d2gdu: D2g,
+    ) -> Result<(Eqn::V, Eqn::V, Eqn::V), DiffsolError>
+    where
+        G: FnMut(usize, Eqn::T, &Eqn::V, &mut Eqn::V),
+        Dg: FnMut(usize, Eqn::T, &Eqn::V, &mut Eqn::V),
+        D2g: FnMut(usize, Eqn::T, &Eqn::V, &Eqn::V, &mut Eqn::V),
+        Eqn::M: DefaultSolver,
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        if nlosses == 0 {
+            return Err(ode_solver_error!(Other, "nlosses must be at least 1"));
+        }
+        let (ys, dys, tape) = self.solve_dense_vjp2_fwd(t_eval)?;
+        let state_ctx = ys.context().clone();
+        let lanes = Adjoint2Lanes::new(self.problem(), nlosses, false)?;
+        let ctx = state_ctx.clone_with_nbatch(state_ctx.nbatch() * nlosses)?;
+        let (nout, nt) = (ys.nrows(), t_eval.len());
+        let mut loss = Eqn::V::zeros(1, ctx.clone());
+        let mut dgdu_eval = ctx.dense_mat_zeros::<Eqn::V>(nout, nt);
+        let mut d2gdu_eval = lanes.context().dense_mat_zeros::<Eqn::V>(nout, nt);
+        let mut u = Eqn::V::zeros(nout, state_ctx);
+        let mut du = Eqn::V::zeros(nout, dys.context().clone());
+        let mut dgdu_j = Eqn::V::zeros(nout, ctx);
+        let (mut du_lanes, mut d2gdu_j) = (lanes.zeros(nout), lanes.zeros(nout));
+        for (j, &t) in t_eval.iter().enumerate() {
+            u.copy_from_view(&ys.column(j));
+            du.copy_from_view(&dys.column(j));
+            lanes.gather_sens(&du, &mut du_lanes);
+            g(j, t, &u, &mut loss);
+            dgdu_j.fill(Eqn::T::zero());
+            dgdu(j, t, &u, &mut dgdu_j);
+            dgdu_eval.column_mut(j).copy_from(&dgdu_j);
+            d2gdu_j.fill(Eqn::T::zero());
+            d2gdu(j, t, &u, &du_lanes, &mut d2gdu_j);
+            d2gdu_eval.column_mut(j).copy_from(&d2gdu_j);
+        }
+        let (grad, hvp) = self.solve_dense_vjp2_bkwd(&tape, &dgdu_eval, &d2gdu_eval)?;
+        Ok((loss, grad, hvp))
+    }
+
+    /// The forward half of [Self::solve_dense_vjp2]: as [StepVjp::solve_dense_vjp_fwd], for a
+    /// solver with forward sensitivities. Returns the dense solution `u`, its directional
+    /// derivatives `du/dp v_k`, and the tape.
+    ///
+    /// Both are `[nout, nt]` matrices: the solution has the lanes of the state, and the
+    /// derivatives have lane `b * K + k` for direction `k` of batch `b`. The tape can also be used
+    /// for [StepVjp::solve_dense_vjp_bkwd].
+    #[allow(clippy::type_complexity)]
+    fn solve_dense_vjp2_fwd(
+        &mut self,
+        t_eval: &[Eqn::T],
+    ) -> Result<
+        (
+            <Eqn::V as DefaultDenseMatrix>::M,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            DenseVjpTape<Eqn::V, Self::State>,
+        ),
+        DiffsolError,
+    >
+    where
+        Eqn::V: DefaultDenseMatrix,
+        Self: Sized,
+    {
+        let problem = self.problem();
+        let eqn = &problem.eqn;
+        check_sens(problem, self.state().s, true)?;
+        let nout = eqn.out().map(|o| o.nout()).unwrap_or(eqn.rhs().nstates());
+        let v = sens_directions(problem)?;
+        let (ctx, sens_ctx) = (self.state().y.context().clone(), v.context().clone());
+        let nt = t_eval.len();
+        let mut ys = ctx.dense_mat_zeros::<Eqn::V>(nout, nt);
+        let mut dys = sens_ctx.dense_mat_zeros::<Eqn::V>(nout, nt);
+        let mut u = Eqn::V::zeros(nout, ctx);
+        let mut du = Eqn::V::zeros(nout, sens_ctx.clone());
+        let mut g_p_v = Eqn::V::zeros(nout, sens_ctx);
+        let mut records = Vec::with_capacity(nt);
+        let (start, checkpoints) = dense_forward_pass(self, t_eval, true, |j, t, y, s, nsteps| {
+            let s = s.unwrap();
+            match eqn.out() {
+                Some(out) => {
+                    out.call_inplace(y, t, &mut u);
+                    out.jac_mul_inplace(y, t, s, &mut du);
+                    out.sens_mul_inplace(y, t, &v, &mut g_p_v);
+                    du.add_assign(&g_p_v);
+                }
+                None => {
+                    u.copy_from(y);
+                    du.copy_from(s);
+                }
+            }
+            ys.column_mut(j).copy_from(&u);
+            dys.column_mut(j).copy_from(&du);
+            records.push(TapeRecord {
+                nsteps,
+                y: eqn.out().map(|_| y.clone()),
+                s: eqn.out().map(|_| s.clone()),
+            });
+        })?;
+        let tape = DenseVjpTape {
+            starts_at_t0: start.as_ref().t == problem.t0,
+            start,
+            checkpoints,
+            t_eval: t_eval.to_vec(),
+            records,
+        };
+        Ok((ys, dys, tape))
+    }
+
+    /// The backward half of [Self::solve_dense_vjp2]: return the gradients `dG_i/dp` and the
+    /// Hessian-vector products `H_i v_k` of the losses of the solution of
+    /// [Self::solve_dense_vjp2_fwd].
+    ///
+    /// Column `j` of the `[nout, nt]` matrix `dgdu_eval` is the gradient of the losses with respect
+    /// to `u(t_j)`, with lane `b * I + i` for loss `i` of batch `b`, as for
+    /// [StepVjp::solve_dense_vjp_bkwd]. Column `j` of `d2gdu_eval` is the change of this gradient
+    /// along direction `k`, the Hessian of loss `i` with respect to `u(t_j)` times
+    /// `du(t_j)/dp v_k`, in lane `b * I * K + i * K + k`. The losses must be sums over the times.
+    /// The gradients and the products (of length `nparams`) have the same lanes.
+    ///
+    /// The derivative is that of [StepVjp::solve_dense_vjp_bkwd], with the same requirements on
+    /// the solver, which does not need forward sensitivities.
+    fn solve_dense_vjp2_bkwd(
+        &mut self,
+        tape: &DenseVjpTape<Eqn::V, Self::State>,
+        dgdu_eval: &<Eqn::V as DefaultDenseMatrix>::M,
+        d2gdu_eval: &<Eqn::V as DefaultDenseMatrix>::M,
+    ) -> Result<(Eqn::V, Eqn::V), DiffsolError>
+    where
+        Eqn::M: DefaultSolver,
+        Eqn::V: DefaultDenseMatrix,
+    {
+        let problem = self.problem();
+        let eqn = &problem.eqn;
+        let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
+        let nout = eqn.out().map(|o| o.nout()).unwrap_or(nstates);
+        let nt = tape.t_eval.len();
+        let state_lanes = tape.start.as_ref().y.context().nbatch();
+        check_sens(problem, tape.start.as_ref().s, true)?;
+        let nlosses = check_dense_cotangent("dgdu_eval", dgdu_eval, nout, nt, state_lanes)?;
+        let (ctx, ctx2) = (dgdu_eval.context().clone(), d2gdu_eval.context().clone());
+        let ndirections = problem.nsens_directions();
+        check_dense_cotangent("d2gdu_eval", d2gdu_eval, nout, nt, state_lanes)?;
+        if ctx2.nbatch() != ctx.nbatch() * ndirections {
+            return Err(ode_solver_error!(
+                Other,
+                format!(
+                    "d2gdu_eval should have {} lanes (one for each lane of dgdu_eval and direction), got {}",
+                    ctx.nbatch() * ndirections,
+                    ctx2.nbatch()
+                )
+            ));
+        }
+
+        let mut lambda = tape.end().zeros_like_with_directions(nlosses)?;
+        let mut mu = tape
+            .end()
+            .zeros_like_with_directions(nlosses * ndirections)?;
+        let mut p_bar = Eqn::V::zeros(nparams, ctx.clone());
+        let mut p_bar2 = Eqn::V::zeros(nparams, ctx2.clone());
+        let mut dgdu = Eqn::V::zeros(nout, ctx.clone());
+        let mut d2gdu = Eqn::V::zeros(nout, ctx2.clone());
+        let (mut y_bar, mut y_bar2) = (
+            Eqn::V::zeros(nstates, ctx.clone()),
+            Eqn::V::zeros(nstates, ctx2.clone()),
+        );
+        let (mut tmp_p, mut tmp_p2) = (p_bar.clone(), p_bar2.clone());
+        let mut out_work = match eqn.out() {
+            Some(_) => Some(Vjp2Work::new(problem, nlosses, nout)?),
+            None => None,
+        };
+        // the cotangents (y_bar, y_bar2) of (s, y) at t_j, and of the parameters
+        let mut pull_output = |j: usize,
+                               p_bar: &mut Eqn::V,
+                               p_bar2: &mut Eqn::V,
+                               y_bar: &mut Eqn::V,
+                               y_bar2: &mut Eqn::V|
+         -> Result<(), DiffsolError> {
+            dgdu.copy_from_view(&dgdu_eval.column(j));
+            d2gdu.copy_from_view(&d2gdu_eval.column(j));
+            let (Some(out), Some(work)) = (eqn.out(), out_work.as_mut()) else {
+                y_bar.copy_from(&dgdu);
+                y_bar2.copy_from(&d2gdu);
+                return Ok(());
+            };
+            let record = &tape.records[j];
+            let (Some(y), Some(s)) = (record.y.as_ref(), record.s.as_ref()) else {
+                return Err(ode_solver_error!(
+                    Other,
+                    "the tape has no forward sensitivities: make it with solve_dense_vjp2_fwd"
+                ));
+            };
+            let t = tape.t_eval[j];
+            // the out operators give the negated transposes
+            let minus_one = -Eqn::T::one();
+            out.jac_transpose_mul_inplace(y, t, &dgdu, y_bar);
+            *y_bar *= crate::scale(minus_one);
+            out.sens_transpose_mul_inplace(y, t, &dgdu, &mut tmp_p);
+            p_bar.sub_assign(&tmp_p);
+            out.jac_transpose_mul_inplace(y, t, &d2gdu, y_bar2);
+            out.sens_transpose_mul_inplace(y, t, &d2gdu, &mut tmp_p2);
+            work.sens_mut().copy_from(s);
+            work.update(&out, y, t, &dgdu);
+            y_bar2.add_assign(work.y_term());
+            *y_bar2 *= crate::scale(minus_one);
+            p_bar2.sub_assign(&tmp_p2);
+            p_bar2.sub_assign(work.p_term());
+            Ok(())
+        };
+
+        let mut remaining = nt;
+        for (k, checkpoint) in tape.checkpoints.iter().enumerate().rev() {
+            while remaining > 0 && tape.records[remaining - 1].nsteps == k + 1 {
+                remaining -= 1;
+                let t = tape.t_eval[remaining];
+                pull_output(remaining, &mut p_bar, &mut p_bar2, &mut y_bar, &mut y_bar2)?;
+                self.interpolate_vjp(checkpoint, t, &y_bar, &mut lambda)?;
+                self.interpolate_vjp(checkpoint, t, &y_bar2, &mut mu)?;
+            }
+            self.step_vjp2(checkpoint, &mut lambda, &mut mu, &mut p_bar, &mut p_bar2)?;
+        }
+        for j in 0..remaining {
+            pull_output(j, &mut p_bar, &mut p_bar2, &mut y_bar, &mut y_bar2)?;
+            lambda.as_mut().y.add_assign(&y_bar);
+            mu.as_mut().y.add_assign(&y_bar2);
+        }
+
+        if tape.starts_at_t0 {
+            self.initial_state_vjp2(&tape.start, &mut lambda, &mut mu, &mut p_bar, &mut p_bar2)?;
+        }
+        Ok((p_bar, p_bar2))
+    }
+}
+
+/// The second-order terms of an operator `f(y, p)` for one evaluation point, with the work vectors
+/// for them: the derivative of its adjoint products `-f_y^T w` and `-f_p^T w` along the forward
+/// sensitivities `(s_k, v_k)`, in the lanes of `mu`.
+pub(crate) struct Vjp2Work<V: Vector> {
+    lanes: Adjoint2Lanes<V>,
+    /// `s_k`, one lane per (batch, direction)
+    s_dir: V,
+    /// `s_k` and `w_i` of each lane of `mu`
+    s: V,
+    w: V,
+    /// `-(f_yy[s_k] + f_yp[v_k])^T w_i` and `-(f_py[s_k] + f_pp[v_k])^T w_i`
+    y_term: V,
+    p_term: V,
+}
+
+impl<V: Vector> Vjp2Work<V> {
+    /// For `nlosses` losses and an operator with `nout` outputs.
+    fn new<Eqn>(
+        problem: &OdeSolverProblem<Eqn>,
+        nlosses: usize,
+        nout: usize,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<V = V, T = V::T, C = V::C>,
+    {
+        let lanes = Adjoint2Lanes::new(problem, nlosses, false)?;
+        let (nstates, nparams) = (problem.eqn.rhs().nstates(), problem.eqn.rhs().nparams());
+        Ok(Self {
+            s_dir: V::zeros(nstates, lanes.sens_directions().context().clone()),
+            s: lanes.zeros(nstates),
+            w: lanes.zeros(nout),
+            y_term: lanes.zeros(nstates),
+            p_term: lanes.zeros(nparams),
+            lanes,
+        })
+    }
+
+    /// The work vectors for the right-hand side operator and the cotangent `lambda_y`: those in
+    /// `cache`, which is left empty, if they fit.
+    pub(crate) fn take<Eqn>(
+        cache: &mut Option<Self>,
+        problem: &OdeSolverProblem<Eqn>,
+        lambda_y: &V,
+    ) -> Result<Self, DiffsolError>
+    where
+        Eqn: OdeEquations<V = V, T = V::T, C = V::C>,
+    {
+        let nlosses = nlosses(problem, lambda_y);
+        match cache.take() {
+            Some(work) if work.lanes.nchannels() == nlosses => Ok(work),
+            _ => Self::new(problem, nlosses, problem.eqn.rhs().nstates()),
+        }
+    }
+
+    /// The forward sensitivities at the evaluation point (one lane per (batch, direction)), to set
+    /// before [Self::update].
+    pub(crate) fn sens_mut(&mut self) -> &mut V {
+        &mut self.s_dir
+    }
+
+    /// Calculate the terms of `op` at `(y, t)`, for `w` with the lanes of `lambda`.
+    pub(crate) fn update<O>(&mut self, op: &O, y: &V, t: V::T, w: &V)
+    where
+        O: NonLinearOpHessianAdjoint<V = V, T = V::T> + NonLinearOpSensHessianAdjoint,
+    {
+        self.lanes.gather_sens(&self.s_dir, &mut self.s);
+        self.lanes.gather_lambda(w, &mut self.w);
+        let v = self.lanes.directions();
+        op.hess_transpose_mul_inplace(y, t, &self.w, &self.s, v, &mut self.y_term);
+        op.sens_hess_transpose_mul_inplace(y, t, &self.w, &self.s, v, &mut self.p_term);
+    }
+
+    /// `-(f_yy[s_k] + f_yp[v_k])^T w_i`
+    pub(crate) fn y_term(&self) -> &V {
+        &self.y_term
+    }
+
+    /// `-(f_py[s_k] + f_pp[v_k])^T w_i`
+    pub(crate) fn p_term(&self) -> &V {
+        &self.p_term
+    }
+}
+
+/// The number of losses of a cotangent `lambda_y`.
+fn nlosses<Eqn: OdeEquations>(problem: &OdeSolverProblem<Eqn>, lambda_y: &Eqn::V) -> usize {
+    lambda_y.context().nbatch() / problem.context().nbatch()
+}
+
+/// Check that `s`, from a state after a step that solved the sensitivities if `with_sens`, holds
+/// the forward sensitivities of `problem`.
+fn check_sens<Eqn: OdeEquations>(
+    problem: &OdeSolverProblem<Eqn>,
+    s: &Eqn::V,
+    with_sens: bool,
+) -> Result<(), DiffsolError> {
+    let lanes = problem.context().nbatch() * problem.nsens_directions();
+    if !with_sens || s.len() != problem.eqn.rhs().nstates() || s.context().nbatch() != lanes {
+        return Err(ode_solver_error!(NoStepSensitivities));
+    }
+    Ok(())
+}
+
+/// The checks of [StepVjp2::step_vjp2] on top of those of [StepVjp::step_vjp] for each cotangent:
+/// [check_sens], and that `mu_y` has a lane for each lane of `lambda_y` and direction.
+pub(crate) fn check_step_vjp2_inputs<Eqn: OdeEquations>(
+    problem: &OdeSolverProblem<Eqn>,
+    s: &Eqn::V,
+    with_sens: bool,
+    lambda_y: &Eqn::V,
+    mu_y: &Eqn::V,
+) -> Result<(), DiffsolError> {
+    check_sens(problem, s, with_sens)?;
+    let expected = lambda_y.context().nbatch() * problem.nsens_directions();
+    let found = mu_y.context().nbatch();
+    if found != expected {
+        return Err(DiffsolError::from(
+            OdeSolverError::StepDifferentiationBatchMismatch {
+                what: "y of the second-order cotangent",
+                found,
+                expected: expected.to_string(),
+                state_lanes: problem.context().nbatch(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The reference is the second-order forward sensitivities, which differentiate the same steps.
+
+    use crate::{
+        error::{DiffsolError, OdeSolverError},
+        ode_equations::test_models::{
+            ad_test_model::{ad_test_problem, AdTestEqn},
+            hessian_models::{
+                model_problem, model_problem_batched, HessModel, Logistic, LogisticDaeReset,
+                Robertson,
+            },
+        },
+        Context, DefaultSolver, DenseMatrix, MatrixCommon, NalgebraLU, NalgebraMat, NalgebraVec,
+        OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem,
+        OdeSolverState, OdeSolverStopReason, Op, Scalar, Sensitivities2OdeSolverMethod, StepVjp,
+        StepVjp2, Vector, VectorView,
+    };
+
+    const P: [f64; 3] = [1.5, 3.0, 1.0];
+    const T_FINAL: f64 = 5.0;
+    const RTOL: f64 = 1e-6;
+
+    fn lane<V: Vector>(v: &V, k: usize) -> V {
+        v.get_batch(k).into_owned()
+    }
+
+    #[track_caller]
+    fn assert_close(actual: &[f64], expected: &[f64], rtol: f64, what: &str) {
+        assert_eq!(actual.len(), expected.len());
+        let scale = expected.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        assert!(scale > 0.0, "{what}: the reference is zero");
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() <= rtol * scale,
+                "{what}: {actual:?} != {expected:?}"
+            );
+        }
+    }
+
+    /// A vector of `n` elements and `nlanes` lanes, with different values everywhere.
+    fn values<V: Vector<T = f64>>(n: usize, nlanes: usize, seed: f64) -> V {
+        let ctx = V::C::default().clone_with_nbatch(nlanes).unwrap();
+        let data = (0..n * nlanes)
+            .map(|i| (seed + 1.7 * i as f64).sin())
+            .collect();
+        V::from_vec(data, ctx)
+    }
+
+    /// Zeros like `end`, with `y` and `dy` set.
+    fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
+        let mut c = end
+            .zeros_like_with_directions(y.context().nbatch())
+            .unwrap();
+        c.as_mut().y.copy_from(y);
+        c.as_mut().dy.copy_from(dy);
+        c
+    }
+
+    fn solve_to_stop<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+        solver: &mut S,
+    ) -> Vec<S::State> {
+        let mut checkpoints = Vec::new();
+        loop {
+            let reason = solver.step().unwrap();
+            checkpoints.push(solver.state_clone());
+            if let OdeSolverStopReason::TstopReached = reason {
+                return checkpoints;
+            }
+        }
+    }
+
+    /// For the pairs `(k, l)`, the derivative of `<lambda, w_kl> + <mu_k, s_l> + <p_bar2_k, v_l>`
+    /// of cotangents at `state`, with unit directions.
+    fn pair_products<V: Vector<T = f64>, S: OdeSolverState<V>>(
+        state: &S,
+        lambda: &S,
+        mu: &S,
+        p_bar2: &V,
+        pairs: &[(usize, usize)],
+    ) -> Vec<f64> {
+        let (x, lambda, mu) = (state.as_ref(), lambda.as_ref(), mu.as_ref());
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(p, &(k, l))| {
+                lambda.y.dot(&lane(x.s2, p))
+                    + lambda.dy.dot(&lane(x.ds2, p))
+                    + lane(mu.y, k).dot(&lane(x.s, l))
+                    + lane(mu.dy, k).dot(&lane(x.ds, l))
+                    + lane(p_bar2, k).get_index(l)
+            })
+            .collect()
+    }
+
+    /// `initial_state_vjp2` against the initial second-order sensitivities `start`.
+    fn check_initial_state<'a, Eqn, S>(solver: &S, start: &S::State, rtol: f64)
+    where
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64> + 'a,
+        Eqn::M: DefaultSolver,
+        S: StepVjp2<'a, Eqn>,
+    {
+        let problem = solver.problem();
+        let pairs = problem.sens2_pairs();
+        let (n, np) = (start.as_ref().y.len(), problem.eqn.rhs().nparams());
+        // y and dy on their own, as they have different scales
+        let zero = Eqn::V::zeros(n, problem.context().clone());
+        for (c_y, c_dy) in [(values(n, 1, 0.3), zero.clone()), (zero, values(n, 1, 0.9))] {
+            let mut lambda = cotangent(start, &c_y, &c_dy);
+            let mut mu = start.zeros_like_with_directions(np).unwrap();
+            let mut p_bar = Eqn::V::zeros(np, problem.context().clone());
+            let mut p_bar2 = Eqn::V::zeros(np, mu.as_ref().y.context().clone());
+            let forward = pair_products(start, &lambda, &mu, &p_bar2, &pairs);
+            solver
+                .initial_state_vjp2(start, &mut lambda, &mut mu, &mut p_bar, &mut p_bar2)
+                .unwrap();
+            let backward: Vec<f64> = pairs
+                .iter()
+                .map(|&(k, l)| lane(&p_bar2, k).get_index(l))
+                .collect();
+            if forward.iter().all(|x| x.abs() < 1e-12) {
+                assert!(backward.iter().all(|x| x.abs() < 1e-6), "{backward:?}");
+            } else {
+                assert_close(&backward, &forward, rtol, "initial state");
+            }
+        }
+    }
+
+    macro_rules! step_ad2_tests {
+        (
+            $mod_name:ident,
+            M = $M:ty,
+            State = $State:ty,
+            new = { $($new:tt)* },
+            new_sens = { $($new_sens:tt)* },
+            new_sens2 = { $($new_sens2:tt)* },
+            forms = $forms:expr,
+            rtol = $rtol:expr $(,)?
+        ) => {
+            mod $mod_name {
+                use super::*;
+                type V = <$M as MatrixCommon>::V;
+                type E = AdTestEqn<$M>;
+
+                fn problem(dae: bool) -> OdeSolverProblem<E> {
+                    let mut problem = ad_test_problem::<$M>(P, dae, RTOL);
+                    problem.atol = V::from_element(3, 1e-10, Default::default());
+                    problem
+                }
+
+                fn solver(
+                    p: &OdeSolverProblem<E>,
+                ) -> impl OdeSolverMethod<'_, E, State = $State> + StepVjp2<'_, E> {
+                    p.$($new)*().unwrap()
+                }
+
+                fn sens_solver(
+                    p: &OdeSolverProblem<E>,
+                ) -> impl OdeSolverMethod<'_, E, State = $State> + StepVjp2<'_, E> {
+                    p.$($new_sens)*().unwrap()
+                }
+
+                #[test]
+                fn matches_second_order_sensitivities() {
+                    for &dae in $forms {
+                        let problem = problem(dae);
+                        let pairs = problem.sens2_pairs();
+                        let mut forward = problem.$($new_sens2)*().unwrap();
+                        forward.set_stop_time(T_FINAL).unwrap();
+                        let start = forward.state_clone();
+                        let (mut checkpoints, mut mids) = (Vec::new(), Vec::new());
+                        let mut t0 = start.as_ref().t;
+                        loop {
+                            let reason = forward.step().unwrap();
+                            checkpoints.push(forward.state_clone());
+                            let t = t0 + 0.37 * (forward.state().t - t0);
+                            let ctx = |v: &V| v.context().clone();
+                            let mut s2 = V::zeros(3, ctx(forward.state().s2));
+                            forward.interpolate_sens2_inplace(t, &mut s2).unwrap();
+                            mids.push((t, s2));
+                            t0 = forward.state().t;
+                            if let OdeSolverStopReason::TstopReached = reason {
+                                break;
+                            }
+                        }
+                        let mut solver = solver(&problem);
+                        let (c_y, c_dy): (V, V) = (values(3, 1, 0.3), values(3, 1, 0.9));
+                        let n = checkpoints.len();
+                        for end in (1..n).step_by(n.div_ceil(6)).chain([n]) {
+                            let last = &checkpoints[end - 1];
+                            for interpolated in [false, true] {
+                                let mut mu = last.zeros_like_with_directions(3).unwrap();
+                                let mut p_bar = V::zeros(3, Default::default());
+                                let mut p_bar2 = V::zeros(3, mu.as_ref().y.context().clone());
+                                let (mut lambda, expected) = if interpolated {
+                                    let (t, s2) = &mids[end - 1];
+                                    let mut c = last.zeros_like();
+                                    solver.interpolate_vjp(last, *t, &c_y, &mut c).unwrap();
+                                    let e = (0..pairs.len()).map(|p| c_y.dot(&lane(s2, p)));
+                                    (c, e.collect::<Vec<_>>())
+                                } else {
+                                    let c = cotangent(last, &c_y, &c_dy);
+                                    let e = pair_products(last, &c, &mu, &p_bar2, &pairs);
+                                    (c, e)
+                                };
+                                for checkpoint in checkpoints[..end].iter().rev() {
+                                    solver
+                                        .step_vjp2(
+                                            checkpoint,
+                                            &mut lambda,
+                                            &mut mu,
+                                            &mut p_bar,
+                                            &mut p_bar2,
+                                        )
+                                        .unwrap();
+                                }
+                                let actual = pair_products(&start, &lambda, &mu, &p_bar2, &pairs);
+                                let what = format!("dae {dae}, {end} steps, {interpolated}");
+                                assert_close(&actual, &expected, $rtol, &what);
+                            }
+                        }
+                        check_initial_state(&solver, &start, 1e-5);
+                    }
+                }
+
+                /// `lambda` changes as with `step_vjp`, and the forward solve is not affected.
+                #[test]
+                fn first_order_part_and_next_steps() {
+                    for &dae in $forms {
+                        let problem = problem(dae);
+                        let (mut plain, mut solver) =
+                            (sens_solver(&problem), sens_solver(&problem));
+                        let mut other = self::solver(&problem);
+                        let (c_y, c_dy): (V, V) = (values(3, 2, 0.3), values(3, 2, 0.9));
+                        for _ in 0..20 {
+                            plain.step().unwrap();
+                            solver.step().unwrap();
+                            let end = solver.state_clone();
+                            let mut lambda = cotangent(&end, &c_y, &c_dy);
+                            let mut first = lambda.clone();
+                            let mut mu = end.zeros_like_with_directions(6).unwrap();
+                            let mut p_bar = V::zeros(3, c_y.context().clone());
+                            let mut p_first = p_bar.clone();
+                            let mut p_bar2 = V::zeros(3, mu.as_ref().y.context().clone());
+                            solver
+                                .step_vjp2(&end, &mut lambda, &mut mu, &mut p_bar, &mut p_bar2)
+                                .unwrap();
+                            other.step_vjp(&end, &mut first, &mut p_first).unwrap();
+                            // y is zero for BDF, which keeps this cotangent in the history
+                            let get = |p: &V, c: &$State| {
+                                [p.clone_as_vec(), c.as_ref().y.clone_as_vec()].concat()
+                            };
+                            let (actual, expected) = (get(&p_bar, &lambda), get(&p_first, &first));
+                            assert_close(&actual, &expected, 1e-5, "p_bar and lambda");
+                        }
+                        let (y, y_plain) = (solver.state().y, plain.state().y);
+                        assert_close(&y.clone_as_vec(), &y_plain.clone_as_vec(), 1e-5, "y");
+                    }
+                }
+
+                /// Two losses and three directions in one pass, against one pass for each (loss,
+                /// direction).
+                #[test]
+                fn lanes() {
+                    let c: V = values(3, 2, 0.3);
+                    let c2: V = values(3, 6, 0.9);
+                    let seed: V = values(3, 3, 0.5);
+                    let run = |seed: V, c: V, c2: V| {
+                        let mut problem = problem(false);
+                        problem.sens_seed = Some(seed);
+                        let mut forward = sens_solver(&problem);
+                        forward.set_stop_time(1.0).unwrap();
+                        let checkpoints = solve_to_stop(&mut forward);
+                        let mut solver = solver(&problem);
+                        let end = checkpoints.last().unwrap();
+                        let mut lambda = cotangent(end, &c, &c);
+                        let mut mu = cotangent(end, &c2, &c2);
+                        let mut p_bar = V::zeros(3, c.context().clone());
+                        let mut p_bar2 = V::zeros(3, c2.context().clone());
+                        for checkpoint in checkpoints.iter().rev() {
+                            solver
+                                .step_vjp2(
+                                    checkpoint,
+                                    &mut lambda,
+                                    &mut mu,
+                                    &mut p_bar,
+                                    &mut p_bar2,
+                                )
+                                .unwrap();
+                        }
+                        (p_bar, p_bar2)
+                    };
+                    let (p_bar, p_bar2) = run(seed.clone(), c.clone(), c2.clone());
+                    for i in 0..2 {
+                        for k in 0..3 {
+                            let m = i * 3 + k;
+                            let (p, p2) = run(lane(&seed, k), lane(&c, i), lane(&c2, m));
+                            let get = |v: &V, k: usize| lane(v, k).clone_as_vec();
+                            assert_close(&get(&p_bar, i), &get(&p, 0), 1e-4, "p_bar");
+                            assert_close(&get(&p_bar2, m), &get(&p2, 0), 1e-4, "p_bar2");
+                        }
+                    }
+                }
+
+                #[test]
+                fn bad_inputs() {
+                    let problem = problem(false);
+                    let call = |end: &$State, nmu: usize| {
+                        let mut mu = end.zeros_like_with_directions(nmu).unwrap();
+                        let mut p_bar2 = V::zeros(3, mu.as_ref().y.context().clone());
+                        solver(&problem).step_vjp2(
+                            end,
+                            &mut end.zeros_like(),
+                            &mut mu,
+                            &mut V::zeros(3, Default::default()),
+                            &mut p_bar2,
+                        )
+                    };
+                    let mut with_sens = sens_solver(&problem);
+                    let start = with_sens.state_clone();
+                    with_sens.step().unwrap();
+                    let end = with_sens.state_clone();
+                    // zero cotangents are fine
+                    call(&end, 3).unwrap();
+                    assert!(matches!(
+                        call(&end, 2),
+                        Err(DiffsolError::OdeSolverError(
+                            OdeSolverError::StepDifferentiationBatchMismatch { .. }
+                        ))
+                    ));
+                    assert!(matches!(
+                        call(&start, 3),
+                        Err(DiffsolError::OdeSolverError(
+                            OdeSolverError::NoStepToDifferentiate
+                        ))
+                    ));
+                    // a solver without sensitivities, also if its state has some
+                    let mut plain = solver(&problem);
+                    plain.step().unwrap();
+                    let mut stale = solver(&problem);
+                    stale.set_state(end);
+                    stale.step().unwrap();
+                    for end in [plain.state_clone(), stale.state_clone()] {
+                        assert!(matches!(
+                            call(&end, 3),
+                            Err(DiffsolError::OdeSolverError(
+                                OdeSolverError::NoStepSensitivities
+                            ))
+                        ));
+                    }
+                }
+            }
+        };
+    }
+
+    step_ad2_tests!(
+        bdf_dense,
+        M = NalgebraMat<f64>,
+        State = crate::BdfState<NalgebraVec<f64>>,
+        new = { bdf::<NalgebraLU<f64>> },
+        new_sens = { bdf_sens::<NalgebraLU<f64>> },
+        new_sens2 = { bdf_sens2::<NalgebraLU<f64>> },
+        forms = &[false, true],
+        rtol = 1e-3,
+    );
+    step_ad2_tests!(
+        bdf_sparse,
+        M = crate::FaerSparseMat<f64>,
+        State = crate::BdfState<crate::FaerVec<f64>>,
+        new = { bdf::<crate::FaerSparseLU<f64>> },
+        new_sens = { bdf_sens::<crate::FaerSparseLU<f64>> },
+        new_sens2 = { bdf_sens2::<crate::FaerSparseLU<f64>> },
+        forms = &[false, true],
+        rtol = 1e-3,
+    );
+    step_ad2_tests!(
+        tr_bdf2_dense,
+        M = NalgebraMat<f64>,
+        State = crate::RkState<NalgebraVec<f64>>,
+        new = { tr_bdf2::<NalgebraLU<f64>> },
+        new_sens = { tr_bdf2_sens::<NalgebraLU<f64>> },
+        new_sens2 = { tr_bdf2_sens2::<NalgebraLU<f64>> },
+        forms = &[false, true],
+        rtol = 1e-3,
+    );
+    step_ad2_tests!(
+        tr_bdf2_sparse,
+        M = crate::FaerSparseMat<f64>,
+        State = crate::RkState<crate::FaerVec<f64>>,
+        new = { tr_bdf2::<crate::FaerSparseLU<f64>> },
+        new_sens = { tr_bdf2_sens::<crate::FaerSparseLU<f64>> },
+        new_sens2 = { tr_bdf2_sens2::<crate::FaerSparseLU<f64>> },
+        forms = &[false, true],
+        rtol = 1e-3,
+    );
+    step_ad2_tests!(
+        esdirk34_dense,
+        M = NalgebraMat<f64>,
+        State = crate::RkState<NalgebraVec<f64>>,
+        new = { esdirk34::<NalgebraLU<f64>> },
+        new_sens = { esdirk34_sens::<NalgebraLU<f64>> },
+        new_sens2 = { esdirk34_sens2::<NalgebraLU<f64>> },
+        forms = &[false, true],
+        rtol = 1e-3,
+    );
+    step_ad2_tests!(
+        tsit45_dense,
+        M = NalgebraMat<f64>,
+        State = crate::RkState<NalgebraVec<f64>>,
+        new = { tsit45 },
+        new_sens = { tsit45_sens },
+        new_sens2 = { tsit45_sens2 },
+        forms = &[false],
+        rtol = 1e-9,
+    );
+
+    type M = NalgebraMat<f64>;
+    type V = NalgebraVec<f64>;
+    type LS = NalgebraLU<f64>;
+
+    /// A DAE whose algebraic equation is nonlinear in the state and the parameters.
+    #[test]
+    fn initial_state_nonlinear_algebraic() {
+        let problem = model_problem::<LogisticDaeReset, M>(&LOGISTIC_DAE_P, 1e-8, 1e-10);
+        let start = problem.bdf_sens2::<LS>().unwrap().state_clone();
+        check_initial_state(&problem.bdf::<LS>().unwrap(), &start, 1e-5);
+    }
+
+    const LOGISTIC_P: [f64; 3] = [1.3, 2.0, 0.4];
+    const LOGISTIC_DAE_P: [f64; 3] = [1.3, 2.0, 0.4];
+
+    /// The weight of the losses in lane `m` of `lambda`, and the losses `w u^2 / 2` and `w u^3 / 3`
+    /// for even and odd lanes: their derivative `order` times.
+    fn loss(m: usize, u: f64, order: usize) -> f64 {
+        let w = 1.0 + 0.5 * m as f64;
+        w * match (m % 2, order) {
+            (0, 0) => 0.5 * u * u,
+            (0, 1) => u,
+            (0, _) => 1.0,
+            (_, 0) => u * u * u / 3.0,
+            (_, 1) => u * u,
+            (_, _) => 2.0 * u,
+        }
+    }
+
+    fn add_loss(_: usize, _: f64, u: &V, g: &mut V) {
+        g.for_each_batch_host([u], |g, [u], m| {
+            g[0] += u.iter().map(|&u| loss(m, u, 0)).sum::<f64>()
+        });
+    }
+
+    fn loss_gradient(_: usize, _: f64, u: &V, d: &mut V) {
+        d.for_each_batch_host([u], |d, [u], m| {
+            for (d, &u) in d.iter_mut().zip(u) {
+                *d = loss(m, u, 1);
+            }
+        });
+    }
+
+    /// `solve_dense_vjp2` for two losses (different in each batch) against the Hessian from the
+    /// second-order forward sensitivities of the same steps.
+    macro_rules! dense_tests {
+        ($($name:ident: $problem:expr, t = $t_eval:expr, seed = $seed:expr,
+            { $($new:tt)* }, { $($new_sens:tt)* }, { $($new_sens2:tt)* };)*) => {$(
+            #[test]
+            fn $name() {
+                let t_eval = $t_eval;
+                let mut problem = $problem;
+                problem.ode_options.nonlinear_solver_tolerance = 1e-6;
+                let nbatch = problem.context().nbatch();
+                let v: Vec<Vec<f64>> = match $seed {
+                    true => vec![vec![0.3, -0.7, 1.1], vec![0.9, 0.2, -0.4]],
+                    false => (0..3)
+                        .map(|k| (0..3).map(|l| if k == l { 1.0 } else { 0.0 }).collect())
+                        .collect(),
+                };
+                let nk = v.len();
+                if $seed {
+                    let ctx = problem.context().clone_with_nbatch(nbatch * nk).unwrap();
+                    problem.sens_seed = Some(V::from_vec(v.concat().repeat(nbatch), ctx));
+                }
+                let (value, grad, hvp) = problem
+                    .$($new_sens)*()
+                    .unwrap()
+                    .solve_dense_vjp2(&t_eval, 2, add_loss, loss_gradient, |_, _, u, du, d| {
+                        d.for_each_batch_host([u, du], |d, [u, du], m| {
+                            for ((d, &u), &du) in d.iter_mut().zip(u).zip(du) {
+                                *d = loss(m / nk, u, 2) * du;
+                            }
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(hvp.context().nbatch(), 2 * nbatch * nk);
+                let (first_value, first_grad) = problem
+                    .$($new)*()
+                    .unwrap()
+                    .solve_dense_vjp(&t_eval, 2, add_loss, loss_gradient)
+                    .unwrap();
+                let (ys, us, us2, _) = problem
+                    .$($new_sens2)*()
+                    .unwrap()
+                    .solve_dense_second_order_sensitivities(&t_eval)
+                    .unwrap();
+                let get = |v: &V, m: usize| lane(v, m).clone_as_vec();
+                for m in 0..2 * nbatch {
+                    assert_close(&get(&value, m), &get(&first_value, m), 1e-6, "loss");
+                    assert_close(&get(&grad, m), &get(&first_grad, m), 1e-3, "gradient");
+                    let column = |a: &M, j: usize| get(&a.column(j).into_owned(), m / 2);
+                    let (mut actual, mut expected) = (vec![], vec![]);
+                    for (p, (k, l)) in problem.sens2_pairs().into_iter().enumerate() {
+                        let mut e = 0.0;
+                        for j in 0..t_eval.len() {
+                            let (u, u2) = (column(&ys, j), column(&us2[p], j));
+                            let (u_k, u_l) = (column(&us[k], j), column(&us[l], j));
+                            for r in 0..u.len() {
+                                e += loss(m, u[r], 2) * u_k[r] * u_l[r] + loss(m, u[r], 1) * u2[r];
+                            }
+                        }
+                        // the Hessian is symmetric
+                        for (k, l) in [(k, l), (l, k)] {
+                            let h = get(&hvp, m * nk + k);
+                            actual.push(h.iter().zip(&v[l]).map(|(h, v)| h * v).sum::<f64>());
+                            expected.push(e);
+                        }
+                    }
+                    assert_close(&actual, &expected, 1e-3, &format!("Hessian, lane {m}"));
+                }
+            }
+        )*};
+    }
+
+    /// [Logistic] with the output `(r y)^2`, which depends on the parameters.
+    struct LogisticOutP;
+
+    impl HessModel for LogisticOutP {
+        const N: usize = 1;
+        const NP: usize = 3;
+        const NOUT: usize = 1;
+
+        fn rhs<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+            Logistic::rhs(x, p, y)
+        }
+        fn rhs_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+            Logistic::rhs_jac(x, p, v, y)
+        }
+        fn rhs_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+            Logistic::rhs_sens(x, p, v, y)
+        }
+        #[rustfmt::skip]
+        fn rhs_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+            Logistic::rhs_hess(x, p, a, va, b, vb, y)
+        }
+        fn init<T: Scalar>(p: &[T], y: &mut [T]) {
+            Logistic::init(p, y)
+        }
+        fn init_sens<T: Scalar>(p: &[T], v: &[T], y: &mut [T]) {
+            Logistic::init_sens(p, v, y)
+        }
+        fn init_hess<T: Scalar>(p: &[T], v1: &[T], v2: &[T], y: &mut [T]) {
+            Logistic::init_hess(p, v1, v2, y)
+        }
+        fn out<T: Scalar>(x: &[T], p: &[T], y: &mut [T]) {
+            y[0] = p[0] * p[0] * x[0] * x[0];
+        }
+        fn out_jac<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+            let two = T::one() + T::one();
+            y[0] = two * p[0] * p[0] * x[0] * v[0];
+        }
+        fn out_sens<T: Scalar>(x: &[T], p: &[T], v: &[T], y: &mut [T]) {
+            let two = T::one() + T::one();
+            y[0] = two * p[0] * x[0] * x[0] * v[0];
+        }
+        #[rustfmt::skip]
+        fn out_hess<T: Scalar>(x: &[T], p: &[T], a: &[T], va: &[T], b: &[T], vb: &[T], y: &mut [T]) {
+            let two = T::one() + T::one();
+            let (x, r) = (x[0], p[0]);
+            y[0] = two * r * r * a[0] * b[0]
+                + two * two * r * x * (a[0] * vb[0] + b[0] * va[0])
+                + two * x * x * va[0] * vb[0];
+        }
+    }
+
+    const T_EVAL: [f64; 4] = [0.0, 0.33, 1.0, 2.0];
+    const ROBERTSON_P: [f64; 3] = [0.04, 1.0e4, 3.0e7];
+
+    dense_tests! {
+        dense_logistic_bdf: model_problem_batched::<Logistic, M>(&LOGISTIC_P, 1e-6, 1e-8, 2),
+            t = T_EVAL, seed = false,
+            { bdf::<LS> }, { bdf_sens::<LS> }, { bdf_sens2::<LS> };
+        dense_logistic_tr_bdf2: model_problem_batched::<Logistic, M>(&LOGISTIC_P, 1e-6, 1e-8, 2),
+            t = T_EVAL, seed = true,
+            { tr_bdf2::<LS> }, { tr_bdf2_sens::<LS> }, { tr_bdf2_sens2::<LS> };
+        dense_logistic_tsit45: model_problem_batched::<Logistic, M>(&LOGISTIC_P, 1e-6, 1e-8, 2),
+            t = T_EVAL, seed = true,
+            { tsit45 }, { tsit45_sens }, { tsit45_sens2 };
+        dense_output_with_parameters: model_problem_batched::<LogisticOutP, M>(&LOGISTIC_P, 1e-6, 1e-8, 2),
+            t = T_EVAL, seed = false,
+            { bdf::<LS> }, { bdf_sens::<LS> }, { bdf_sens2::<LS> };
+        dense_ad_test_dae_bdf: ad_test_problem::<M>(P, true, 1e-6),
+            t = T_EVAL, seed = false,
+            { bdf::<LS> }, { bdf_sens::<LS> }, { bdf_sens2::<LS> };
+        dense_ad_test_dae_esdirk34: ad_test_problem::<M>(P, true, 1e-6),
+            t = T_EVAL, seed = true,
+            { esdirk34::<LS> }, { esdirk34_sens::<LS> }, { esdirk34_sens2::<LS> };
+        dense_robertson_ode_bdf: model_problem::<Robertson<false>, M>(&ROBERTSON_P, 1e-6, 1e-8),
+            t = [0.4, 4.0, 40.0], seed = false,
+            { bdf::<LS> }, { bdf_sens::<LS> }, { bdf_sens2::<LS> };
+        dense_robertson_dae_bdf: model_problem::<Robertson<true>, M>(&ROBERTSON_P, 1e-6, 1e-8),
+            t = [0.4, 4.0, 40.0], seed = false,
+            { bdf::<LS> }, { bdf_sens::<LS> }, { bdf_sens2::<LS> };
+        dense_robertson_dae_tr_bdf2: model_problem::<Robertson<true>, M>(&ROBERTSON_P, 1e-6, 1e-8),
+            t = [0.4, 4.0, 40.0], seed = false,
+            { tr_bdf2::<LS> }, { tr_bdf2_sens::<LS> }, { tr_bdf2_sens2::<LS> };
+    }
+
+    #[test]
+    fn dense_rejects_bad_inputs() {
+        let problem = model_problem::<Logistic, M>(&LOGISTIC_P, 1e-6, 1e-8);
+        let t_eval = [0.5, 1.0];
+        // no forward sensitivities
+        assert!(problem
+            .bdf::<LS>()
+            .unwrap()
+            .solve_dense_vjp2_fwd(&t_eval)
+            .is_err());
+        let (ys, dys, tape) = problem
+            .bdf_sens::<LS>()
+            .unwrap()
+            .solve_dense_vjp2_fwd(&t_eval)
+            .unwrap();
+        let mut solver = problem.bdf::<LS>().unwrap();
+        solver.solve_dense_vjp2_bkwd(&tape, &ys, &dys).unwrap();
+        // the lanes of the second derivatives
+        assert!(solver.solve_dense_vjp2_bkwd(&tape, &ys, &ys).is_err());
+        // a first-order tape
+        let (_, tape) = problem
+            .bdf_sens::<LS>()
+            .unwrap()
+            .solve_dense_vjp_fwd(&t_eval)
+            .unwrap();
+        assert!(solver.solve_dense_vjp2_bkwd(&tape, &ys, &dys).is_err());
+    }
+}

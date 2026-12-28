@@ -16,6 +16,8 @@ pub(crate) struct RkStepRecord<T> {
     /// Step size of the accepted attempt. Unlike the state's `h`, the step size the next step
     /// starts with, a later `set_stop_time` does not change it.
     pub(crate) h: T,
+    /// Whether the step also solved the augmented state `s`, whose increments are in `sdiff`.
+    pub(crate) with_sens: bool,
 }
 
 /// State container for the Runge-Kutta solvers. For the common state API use `as_ref` and `as_mut` methods.
@@ -29,6 +31,8 @@ where
     M: DenseMatrix<T = V::T, V = V>,
 {
     pub(crate) diff: M,
+    /// The stage increments of `s`, if the solver solves for it.
+    pub(crate) sdiff: M,
     pub(crate) y: V,
     pub(crate) dy: V,
     pub(crate) g: V,
@@ -59,7 +63,8 @@ where
     pub(crate) fn new_empty(ctx: V::C) -> Self {
         let default_v = V::zeros(0, ctx.clone());
         Self {
-            diff: M::zeros(0, 0, ctx),
+            diff: M::zeros(0, 0, ctx.clone()),
+            sdiff: M::zeros(0, 0, ctx),
             y: default_v.clone(),
             dy: default_v.clone(),
             g: default_v.clone(),
@@ -79,16 +84,17 @@ where
         }
     }
 
-    /// Make `diff` hold `nstages` stage increments of the state, forgetting the last step if it
-    /// did not.
+    /// Make `diff` and `sdiff` hold `nstages` stage increments of `y` and `s`, forgetting the
+    /// last step if they did not.
     pub(crate) fn set_nstages(&mut self, nstages: usize) {
-        let nstates = self.y.len();
-        if self.diff.nrows() != nstates
-            || self.diff.ncols() != nstages
-            || self.diff.context().nbatch() != self.y.context().nbatch()
-        {
-            self.diff = M::zeros(nstates, nstages, self.y.context().clone());
-            self.last_step = None;
+        for (diff, v) in [(&mut self.diff, &self.y), (&mut self.sdiff, &self.s)] {
+            if diff.nrows() != v.len()
+                || diff.ncols() != nstages
+                || diff.context().nbatch() != v.context().nbatch()
+            {
+                *diff = M::zeros(v.len(), nstages, v.context().clone());
+                self.last_step = None;
+            }
         }
     }
 }
@@ -116,6 +122,7 @@ where
     fn new_from_common(state: StateCommon<V>) -> Self {
         let diff = M::zeros(0, 0, state.y.context().clone());
         Self {
+            sdiff: diff.clone(),
             diff,
             y: state.y,
             dy: state.dy,
@@ -196,28 +203,18 @@ where
         }
     }
 
-    /// Builds the new state directly, rather than cloning this one only to replace every vector
-    /// and matrix, and keeps the step data.
     fn zeros_like_with_directions(&self, ndirections: usize) -> Result<Self, DiffsolError> {
-        let v = |v: &V| zeros_with_directions(v, ndirections);
+        let y = zeros_with_directions(&self.y, ndirections)?;
+        let empty = Self::new_empty(y.context().clone());
         Ok(Self {
             diff: zeros_mat_with_directions(&self.diff, ndirections)?,
-            y: v(&self.y)?,
-            dy: v(&self.dy)?,
-            g: v(&self.g)?,
-            dg: v(&self.dg)?,
-            s: v(&self.s)?,
-            ds: v(&self.ds)?,
-            sg: v(&self.sg)?,
-            dsg: v(&self.dsg)?,
-            s2: v(&self.s2)?,
-            ds2: v(&self.ds2)?,
-            sg2: v(&self.sg2)?,
-            dsg2: v(&self.dsg2)?,
+            y,
+            dy: zeros_with_directions(&self.dy, ndirections)?,
             t: self.t,
             h: self.h,
             last_step: self.last_step,
             prev_error_norm: self.prev_error_norm,
+            ..empty
         })
     }
 }
