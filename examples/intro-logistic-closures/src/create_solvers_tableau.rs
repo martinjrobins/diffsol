@@ -1,4 +1,4 @@
-use crate::{problem_implicit, LS, M};
+use crate::{problem_implicit, LS};
 use diffsol::Tableau;
 
 pub fn create_solvers_tableau() {
@@ -7,10 +7,10 @@ pub fn create_solvers_tableau() {
     // Create a SDIRK solver with a pre-defined tableau
     let tableau = Tableau::tr_bdf2();
     let state = problem.rk_state(&tableau).unwrap();
-    let _solver = problem.sdirk_solver::<LS, M>(state, tableau);
+    let _solver = problem.sdirk_solver::<LS>(state, tableau);
 
     // Create an ERK solver with a pre-defined tableau
     let tableau = Tableau::tsit45();
     let state = problem.rk_state(&tableau).unwrap();
-    let _solver = problem.explicit_rk_solver::<M>(state, tableau);
+    let _solver = problem.explicit_rk_solver(state, tableau);
 }

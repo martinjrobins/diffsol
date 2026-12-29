@@ -14,7 +14,7 @@ Each solver's state struct implements the [`OdeSolverState`](https://docs.rs/dif
 
 For example, say that you wish to bypass the initialisation of the state as you already have the algebraic constraints and so don't need to solve for them. You can use the `new_without_initialise` method on the `OdeSolverState` trait to create a new state without initialising it. This state assumes that the mass matrix is the identity: `dy = f(y, t)`, and the algebraic constraints are not solved. You can then use the `as_mut` method to get a mutable reference to the state and set the values manually.
 
-If you change the state (for example, with `as_mut` or the `state_mut` method of a solver), call the [`set_consistent`](https://docs.rs/diffsol/latest/diffsol/ode_solver/state/struct.StateRefMut.html#method.set_consistent) method of `StateRefMut` to calculate `dy` again from the new `y`. For sensitivities, call `set_consistent_augmented` after `set_consistent`.
+If you change the state (for example, with `as_mut` or the `state_mut` method of a solver), call the [`set_consistent`](https://docs.rs/diffsol/latest/diffsol/ode_solver/state/struct.StateRefMut.html#method.set_consistent) method of `StateRefMut` to calculate `dy` again from the new `y`. For sensitivities, call `set_consistent_augmented` after `set_consistent`. You must also do this if you change the problem (for example, its parameters) and continue from the same state. In code for any solver, use the `set_consistent` method of [`OdeMethod`](https://docs.rs/diffsol/latest/diffsol/ode_solver/ode_method/trait.OdeMethod.html), or `set_consistent_sens` of `OdeMethodSens`.
 
 ```rust,ignore
 {{#include ../../../examples/intro-logistic-closures/src/create_solvers_uninit.rs}}

@@ -17,3 +17,17 @@ For example:
 {{#include ../../../examples/intro-logistic-closures/src/create_solvers.rs}}
 ```
 
+## Code for any solver
+
+The methods above are different for each solver. To write code that creates a solver of any type, use the [`OdeMethod`](https://docs.rs/diffsol/latest/diffsol/ode_solver/ode_method/trait.OdeMethod.html) trait. Its implementations describe a solver method, and create the states and solvers for it:
+- `BdfMethod::<LS>::new()` for `Bdf`.
+- `SdirkMethod::<LS, _>::tr_bdf2()`, `SdirkMethod::<LS, _>::esdirk34()`, or `SdirkMethod::<LS, _>::new(tableau)` for `Sdirk`.
+- `ExplicitRkMethod::tsit45()` or `ExplicitRkMethod::new(tableau)` for `ExplicitRk`.
+
+A description does not borrow the problem, so you can change the problem between two solvers. For example, this function changes the parameters in the middle of a solve:
+
+```rust,ignore
+{{#include ../../../examples/intro-logistic-closures/src/create_solvers_generic.rs}}
+```
+
+For sensitivities, use the traits `OdeMethodSens`, `OdeMethodSens2`, `OdeMethodAdjoint`, `OdeMethodAdjoint2`, `OdeMethodVjp` and `OdeMethodVjp2`. Each one needs only the equation traits for its own type of solver.

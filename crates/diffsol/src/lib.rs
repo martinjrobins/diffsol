@@ -73,6 +73,9 @@
 //! ([OdeSolverProblem::bdf_solver], [OdeSolverProblem::tr_bdf2_solver], [OdeSolverProblem::esdirk34_solver],
 //! [OdeSolverProblem::tsit45]).
 //!
+//! To create a solver in code that is generic over the solver method, use the [OdeMethod] trait and its
+//! implementations [BdfMethod], [SdirkMethod] and [ExplicitRkMethod].
+//!
 //! See the [OdeSolverMethod] trait for a more detailed description of the available methods on
 //! each solver. Possible workflows are:
 //!    - Use the high-level functions [OdeSolverMethod::solve] or
@@ -510,6 +513,10 @@ pub use ode_solver::{
     method::OdeSolverMethod,
     method::OdeSolverStopReason,
     no_checkpointing_solver::NoCheckpointingSolver,
+    ode_method::{
+        BdfMethod, ExplicitRkMethod, OdeMethod, OdeMethodAdjoint, OdeMethodAdjoint2, OdeMethodSens,
+        OdeMethodSens2, OdeMethodVjp, OdeMethodVjp2, SdirkMethod,
+    },
     problem::{InitialConditionSolverOptions, OdeSolverOptions, OdeSolverProblem},
     sdirk::Sdirk,
     sdirk_state::RkState,
