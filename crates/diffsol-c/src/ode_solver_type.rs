@@ -94,14 +94,15 @@ where
 
 /// Handle the root at which a forward solve returned `state`: apply the reset, or truncate `soln`
 /// if the problem has none. Returns whether to continue the solve from `state`.
-fn continue_after_root<M, Eqn, S>(
+fn continue_after_root<M, LS, Eqn, S>(
     problem: &mut OdeSolverProblem<Eqn>,
     soln: &mut Solution<M::V>,
     state: &mut S,
 ) -> Result<bool, DiffsolError>
 where
-    M: Matrix<T: Scalar> + DefaultSolver,
+    M: Matrix<T: Scalar>,
     M::V: DefaultDenseMatrix,
+    LS: LinearSolver<M>,
     Eqn: OdeEquationsImplicit<M = M, T = M::T, V = M::V, C = M::C>,
     S: OdeSolverState<M::V>,
 {
@@ -109,7 +110,7 @@ where
         return Ok(false);
     }
     // the reset is for the new model
-    state.as_mut().apply_reset_with_mass::<M::LS, _>(problem)?;
+    state.as_mut().apply_reset_with_mass::<LS, _>(problem)?;
     Ok(true)
 }
 
@@ -136,7 +137,7 @@ where
     let mut solver = Tag::solver::<LS>(problem)?;
     while !soln.is_complete() {
         let mut state = solver.solve_soln(&mut soln)?.into_state();
-        if !continue_after_root(problem, &mut soln, &mut state)? {
+        if !continue_after_root::<_, LS, _, _>(problem, &mut soln, &mut state)? {
             break;
         }
         solver = Tag::solver_with_state::<LS>(problem, state)?;
@@ -174,7 +175,7 @@ where
         problem.eqn.set_model_index(root_idx);
         state
             .as_mut()
-            .apply_reset_event_with_sens_mass::<M::LS, _>(problem, event)?;
+            .apply_reset_event_with_sens_mass::<LS, _>(problem, event)?;
         solver = Tag::solver_sens_with_state::<LS>(problem, state)?;
     }
     Ok(soln)
@@ -200,7 +201,7 @@ where
         let mut state = solver
             .solve_soln_with_checkpointing(&mut soln, &mut checkpointing, None)?
             .into_state();
-        if !continue_after_root(problem, &mut soln, &mut state)? {
+        if !continue_after_root::<_, LS, _, _>(problem, &mut soln, &mut state)? {
             break;
         }
         solver = Tag::solver_with_state::<LS>(problem, state)?;

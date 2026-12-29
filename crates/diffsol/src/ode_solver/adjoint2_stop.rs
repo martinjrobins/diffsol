@@ -3,11 +3,11 @@
 use crate::{
     error::DiffsolError,
     ode_equations::adjoint2_equations::Adjoint2Lanes,
-    ode_solver::adjoint2::{output_derivative, JumpLs, Jumps2},
+    ode_solver::adjoint2::{output_derivative, Jumps2},
     ode_solver::root_event::{
         channel_output, dot, flow_derivative, transpose_derivative, RootEvent2,
     },
-    Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
+    Adjoint2OdeSolverMethod, DefaultDenseMatrix, DenseMatrix,
     OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Vector,
 };
 
@@ -38,14 +38,13 @@ use crate::{
 pub(crate) fn apply_stop2_with_adjoint<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
     root_idx: usize,
-    mut data: Option<(&mut Jumps2<Eqn>, usize)>,
+    mut data: Option<(&mut Jumps2<Eqn, AdjointSolver::LS>, usize)>,
     dgdu_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
     d2gdu2_eval: &[&<Eqn::V as DefaultDenseMatrix>::M],
 ) -> Result<(), DiffsolError>
 where
     Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
     Eqn::V: DefaultDenseMatrix,
-    Eqn::M: DefaultSolver,
     Solver: OdeSolverMethod<'a, Eqn>,
     AdjointSolver: Adjoint2OdeSolverMethod<'a, Eqn, Solver>,
 {
@@ -64,7 +63,7 @@ where
         .map(|&(_, col)| dgdu_eval.iter().map(move |dgdu| dgdu.column(col)));
     let jump = {
         let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
-        state.state_mut_adjoint_terminal_root_mass_nu::<JumpLs<Eqn>, _, _>(
+        state.state_mut_adjoint_terminal_root_mass_nu::<AdjointSolver::LS, _, _>(
             problem,
             adjoint_eqn,
             root_idx,
@@ -86,12 +85,12 @@ where
     }
     {
         let (mut state, adjoint_eqn, _) = solver.state_and_adjoint_eqns_mut();
-        state.set_consistent_augmented::<JumpLs<Eqn>, _, _>(problem, adjoint_eqn)?;
+        state.set_consistent_augmented::<AdjointSolver::LS, _, _>(problem, adjoint_eqn)?;
     }
 
     // all the values in the lanes of μ
     let lanes = solver.adjoint2_eqn().lanes();
-    let event = RootEvent2::new::<JumpLs<Eqn>, _>(
+    let event = RootEvent2::new::<AdjointSolver::LS, _>(
         problem,
         lanes,
         root_idx,

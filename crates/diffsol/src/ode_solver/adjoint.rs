@@ -2,7 +2,7 @@ use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, scale, AdjointEquations, AugmentedOdeEquations,
     AugmentedOdeEquationsImplicit, AugmentedOdeSolverMethod, CheckpointingPath, Context,
-    DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearOp, LinearSolver, Matrix, MatrixCommon,
+    DefaultDenseMatrix, DenseMatrix, LinearOp, LinearSolver, Matrix, MatrixCommon,
     NonLinearOpAdjoint, NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSensAdjoint,
     NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
     OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Op, Scalar, StateRef, Vector,
@@ -24,49 +24,20 @@ where
     Solver: OdeSolverMethod<'a, Eqn>,
 {
     /// Apply the problem reset correction to the adjoint state at a checkpoint
-    /// path boundary (see [crate::StateRefMut::apply_reset_with_adjoint]), then make `ds` and
-    /// `dsg` consistent with the solver's adjoint equations at the new `s`.
+    /// path boundary, then make `ds` and `dsg` consistent with the solver's adjoint equations at the
+    /// new `s`, for a problem with or without a mass matrix (see
+    /// [crate::StateRefMut::apply_reset_with_adjoint_mass]).
     fn apply_reset_with_adjoint(
         &mut self,
         root_idx: usize,
         fwd_state_minus: StateRef<'_, Eqn::V>,
         fwd_state_plus: StateRef<'_, Eqn::V>,
     ) -> Result<(), DiffsolError> {
-        let integrate_out = self.problem().integrate_out;
-        let (mut state, adj_eqn) = self
-            .state_and_augmented_eqn_mut()
-            .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
-        state.apply_reset_with_adjoint(
-            adj_eqn.eqn(),
-            root_idx,
-            fwd_state_minus,
-            fwd_state_plus,
-            integrate_out,
-        )?;
-        // the reset changes s; with no mass matrix the consistent ds is the adjoint rhs at the
-        // new s
-        state.set_consistent_augmented_without_mass(adj_eqn);
-        Ok(())
-    }
-
-    /// [Self::apply_reset_with_adjoint] for a problem with or without a mass matrix, and with
-    /// or without algebraic states (see [crate::StateRefMut::apply_reset_with_adjoint_mass]).
-    /// The linear solver `LS` factorises the blocks of the mass matrix and of the adjoint
-    /// Jacobian, and makes the state consistent.
-    fn apply_reset_with_adjoint_mass<LS>(
-        &mut self,
-        root_idx: usize,
-        fwd_state_minus: StateRef<'_, Eqn::V>,
-        fwd_state_plus: StateRef<'_, Eqn::V>,
-    ) -> Result<(), DiffsolError>
-    where
-        LS: LinearSolver<Eqn::M>,
-    {
         let problem = self.problem();
         let (mut state, adj_eqn) = self
             .state_and_augmented_eqn_mut()
             .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
-        state.apply_reset_with_adjoint_mass::<LS, _, _>(
+        state.apply_reset_with_adjoint_mass::<Self::LS, _, _>(
             problem,
             adj_eqn,
             root_idx,
@@ -174,7 +145,6 @@ where
     ) -> Result<(Self::State, CheckpointingPath<Eqn, Solver::State>), DiffsolError>
     where
         Eqn::V: DefaultDenseMatrix,
-        Eqn::M: DefaultSolver,
     {
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
         let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
@@ -187,8 +157,7 @@ where
                 let scale = cost_gradient_scale(&aug_ctx, dgdu_eval, stop_col);
                 self.set_adjoint_atol(scale_atol(&problem.atol, &scale));
             }
-            let integrate_delta_g =
-                IntegrateDeltaG::<_, <Eqn::M as DefaultSolver>::LS>::new(&self, aug_ctx)?;
+            let integrate_delta_g = IntegrateDeltaG::<_, Self::LS>::new(&self, aug_ctx)?;
             Some(integrate_delta_g)
         } else {
             None
@@ -244,10 +213,7 @@ where
                         let problem = solver.problem();
                         let (mut state, adjoint_eqn) =
                             solver.state_and_augmented_eqn_mut().unwrap();
-                        state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
-                            problem,
-                            adjoint_eqn,
-                        )
+                        state.set_consistent_augmented::<Self::LS, _, _>(problem, adjoint_eqn)
                     }
                     None => Ok(()),
                 },
@@ -274,8 +240,7 @@ where
                             "Missing reset root metadata between checkpointing segments"
                         )
                     })?;
-                // with no mass matrix this is the same as [Self::apply_reset_with_adjoint]
-                self.apply_reset_with_adjoint_mass::<<Eqn::M as DefaultSolver>::LS>(
+                self.apply_reset_with_adjoint(
                     root_idx,
                     fwd_state_minus.as_ref(),
                     fwd_state_plus.as_ref(),

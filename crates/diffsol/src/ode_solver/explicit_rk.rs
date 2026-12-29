@@ -222,6 +222,7 @@ where
 {
     type State = RkState<Eqn::V, M>;
     type Config = ExplicitRkConfig<Eqn::T>;
+    type LS = crate::NoLinearSolver;
 
     fn config(&self) -> &ExplicitRkConfig<Eqn::T> {
         &self.config
@@ -249,20 +250,6 @@ where
 
     fn order(&self) -> usize {
         self.rk.order()
-    }
-
-    fn apply_reset_with_sens(&mut self, root_idx: usize) -> Result<(), DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        if self.aug2.is_some() {
-            return Err(ode_solver_error!(
-                Other,
-                crate::ode_solver::sensitivities_reset::RESET_NEEDS_SENS2
-            ));
-        }
-        let problem = self.problem();
-        self.state_mut().apply_reset_with_sens(problem, root_idx)
     }
 
     fn set_state(&mut self, state: Self::State) {

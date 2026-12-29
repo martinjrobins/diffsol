@@ -250,6 +250,9 @@
 //! | Adjoint, first order | [StateRefMut::adjoint_reset_plus], new equations | [StateRefMut::apply_adjoint_reset_mass], old equations |
 //! | Adjoint, second order | [StateRefMut::adjoint2_reset_plus], new equations | [StateRefMut::apply_adjoint2_reset], old equations |
 //!
+//! The functions whose name ends in `_mass`, and the second-order ones, also need a linear solver
+//! type. In generic code, use that of the solver, [OdeSolverMethod::LS].
+//!
 //! The backward pass goes from the last segment to the first, so its first stage uses the
 //! equations after the reset. For the checkpoints of the forward solve, use
 //! [OdeSolverMethod::solve_soln_with_checkpointing], or
@@ -439,7 +442,7 @@ pub mod sundials_sys;
 
 pub use diffsol_la::LinearOp as LaLinearOp;
 pub use linear_solver::LinearSolver;
-pub use linear_solver::{FaerLU, FaerSparseLU, NalgebraLU};
+pub use linear_solver::{FaerLU, FaerSparseLU, NalgebraLU, NoLinearSolver};
 
 pub use diffsol_la::{Context, FaerContext, NalgebraContext};
 
