@@ -16,18 +16,15 @@ use crate::{
     ode_solver::adjoint_stop::adjoint_stop,
     ode_solver::root_event::RootEvent2,
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
-    AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
-    DenseMatrix, ExplicitRk, LinearSolver, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
+    AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DenseMatrix,
+    ExplicitRk, LinearSolver, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
     NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint,
     NonLinearOpSensHessianAdjoint, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod,
     OdeSolverProblem, OdeSolverState, Op, Sdirk, StateRefMut, Vector, VectorIndex, VectorRef,
 };
 
-/// The linear solver of the reset jumps of the backward pass.
-pub(crate) type JumpLs<Eqn> = <<Eqn as Op>::M as DefaultSolver>::LS;
-
 /// The data jumps of the backward pass.
-pub(crate) type Jumps2<Eqn> = IntegrateDeltaG2<<Eqn as Op>::M, JumpLs<Eqn>>;
+pub(crate) type Jumps2<Eqn, LS> = IntegrateDeltaG2<<Eqn as Op>::M, LS>;
 
 /// A solver of the first-order adjoint equations ([`AdjointEquations`]) and the second-order
 /// adjoint equations ([`Adjoint2Equations`]) backwards in time, for Hessian-vector products of a
@@ -106,7 +103,6 @@ where
     ) -> Result<(Self::State, CheckpointingPath<Eqn, Solver::State>), DiffsolError>
     where
         Eqn::V: DefaultDenseMatrix,
-        Eqn::M: DefaultSolver,
     {
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
         validate_adjoint2_inputs(&self, t_eval, dgdu_eval, d2gdu2_eval)?;
@@ -134,9 +130,7 @@ where
                 let scale = cost_gradient_scale(&aug_ctx, dgdu_eval, stop_col);
                 self.set_adjoint_atol(scale_atol(&problem.atol, &scale));
             }
-            Some(IntegrateDeltaG2::<_, <Eqn::M as DefaultSolver>::LS>::new(
-                &self, aug_ctx,
-            )?)
+            Some(IntegrateDeltaG2::<_, Self::LS>::new(&self, aug_ctx)?)
         } else {
             None
         };
@@ -168,14 +162,8 @@ where
                         let problem = solver.problem();
                         let (mut state, adjoint_eqn, adjoint2_eqn) =
                             solver.state_and_adjoint_eqns_mut();
-                        state.set_consistent_augmented::<<Eqn::M as DefaultSolver>::LS, _, _>(
-                            problem,
-                            adjoint_eqn,
-                        )?;
-                        state.set_consistent_augmented2::<<Eqn::M as DefaultSolver>::LS, _, _>(
-                            problem,
-                            adjoint2_eqn,
-                        )
+                        state.set_consistent_augmented::<Self::LS, _, _>(problem, adjoint_eqn)?;
+                        state.set_consistent_augmented2::<Self::LS, _, _>(problem, adjoint2_eqn)
                     }
                     None => Ok(()),
                 },
@@ -197,12 +185,12 @@ where
                     })?;
                 let problem = self.problem();
                 let (mut state, adjoint_eqn, adjoint2_eqn) = self.state_and_adjoint_eqns_mut();
-                let plus = state.adjoint2_reset_plus::<JumpLs<Eqn>, _>(
+                let plus = state.adjoint2_reset_plus::<Self::LS, _>(
                     problem,
                     &fwd_state_minus.as_ref(),
                     &fwd_state_plus.as_ref(),
                 )?;
-                state.apply_adjoint2_reset::<JumpLs<Eqn>, _, _>(
+                state.apply_adjoint2_reset::<Self::LS, _, _>(
                     problem,
                     adjoint_eqn,
                     adjoint2_eqn,

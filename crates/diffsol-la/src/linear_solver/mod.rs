@@ -1,4 +1,7 @@
-use crate::{error::LaError, LinearOp, Matrix, MatrixLinearOp};
+use crate::{
+    error::{LaError, LinearSolverError},
+    LinearOp, Matrix, MatrixLinearOp,
+};
 
 #[cfg(feature = "nalgebra")]
 pub mod nalgebra;
@@ -69,6 +72,36 @@ pub trait LinearSolver<M: Matrix>: Default {
     fn solve_transpose_in_place(&self, b: &mut M::V) -> Result<(), LaError>;
 }
 
+/// A linear solver for code that needs a type but solves no linear system, such as an explicit ODE
+/// solver, which has no mass matrix. The factorisation and the solves return an error.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoLinearSolver;
+
+impl NoLinearSolver {
+    fn error() -> LaError {
+        LinearSolverError::Other("NoLinearSolver cannot solve a linear system".to_string()).into()
+    }
+}
+
+impl<M: Matrix> LinearSolver<M> for NoLinearSolver {
+    fn set_linearisation<C: LinearOp<V = M::V, T = M::T, M = M, C = M::C>>(
+        &mut self,
+        _op: &C,
+    ) -> Result<(), LaError> {
+        Err(Self::error())
+    }
+
+    fn set_sparsity<C: LinearOp<V = M::V, T = M::T, M = M, C = M::C>>(&mut self, _op: &C) {}
+
+    fn solve_in_place(&self, _b: &mut M::V) -> Result<(), LaError> {
+        Err(Self::error())
+    }
+
+    fn solve_transpose_in_place(&self, _b: &mut M::V) -> Result<(), LaError> {
+        Err(Self::error())
+    }
+}
+
 /// Solve `a x = b` (or `a^T x = b` if `transpose`) in place in `b` with a new linear solver of
 /// type `LS` (see [LinearSolver::set_matrix]). `b` can have more batch lanes than `a`: the
 /// factorisation is broadcast over them.
@@ -125,8 +158,19 @@ pub(crate) use generate_lu_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::LinearSolver;
-    use crate::{Context, IndexType, LinearOp, Matrix, Vector};
+    use super::{LinearSolver, NoLinearSolver};
+    use crate::{Context, IndexType, LinearOp, Matrix, NalgebraMat, Vector};
+
+    #[test]
+    fn no_linear_solver_returns_errors() {
+        type M = NalgebraMat<f64>;
+        let mut solver = NoLinearSolver;
+        let a = diagonal_op::<M>(1.0).matrix;
+        let mut b = <M as crate::MatrixCommon>::V::zeros(2, Default::default());
+        assert!(solver.set_matrix(&a).is_err());
+        assert!(LinearSolver::<M>::solve_in_place(&solver, &mut b).is_err());
+        assert!(LinearSolver::<M>::solve_transpose_in_place(&solver, &mut b).is_err());
+    }
 
     /// A simple diagonal [LinearOp] used for testing the linear solvers.
     pub struct DiagonalOp<M: Matrix> {

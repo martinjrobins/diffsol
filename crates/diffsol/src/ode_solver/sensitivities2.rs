@@ -11,10 +11,9 @@ use crate::{
     ode_solver::sensitivities::{dense_loop, write_channels},
     ode_solver::solution::{Solution, SolutionMode},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, Bdf, Context,
-    DefaultDenseMatrix, DefaultSolver, DenseMatrix, ExplicitRk, LinearSolver, MatrixCommon,
-    NonLinearOp, NonLinearOpJacobian, OdeEquationsImplicitHessian, OdeSolverProblem,
-    OdeSolverStopReason, Op, Sdirk, Sens2Equations, SensEquations, Vector, VectorRef,
-    VectorViewMut,
+    DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver, MatrixCommon, NonLinearOp,
+    NonLinearOpJacobian, OdeEquationsImplicitHessian, OdeSolverProblem, OdeSolverStopReason, Op,
+    Sdirk, Sens2Equations, SensEquations, Vector, VectorRef, VectorViewMut,
 };
 
 /// The dense output of a solve with second-order sensitivities: the solution, the first-order
@@ -64,7 +63,6 @@ where
     ) -> Result<DenseSecondOrderSensitivities<Eqn::V, Eqn::T>, DiffsolError>
     where
         Eqn::V: DefaultDenseMatrix,
-        Eqn::M: DefaultSolver,
         Self: Sized,
     {
         let t0 = self.state().t;
@@ -106,7 +104,7 @@ where
 
         if let OdeSolverStopReason::RootFound(_, root_idx) = stop_reason {
             if col < t_eval.len() {
-                out.write_stop::<<Eqn::M as DefaultSolver>::LS>(
+                out.write_stop::<Self::LS>(
                     self.sens2_eqn().lanes(),
                     &self.state(),
                     root_idx,

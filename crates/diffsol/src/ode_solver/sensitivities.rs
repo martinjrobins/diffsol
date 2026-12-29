@@ -8,9 +8,9 @@ use crate::{
     ode_solver::sensitivities_stop::write_stop_sens_out,
     ode_solver::solution::{Solution, SolutionMode},
     ode_solver_error, AugmentedOdeEquations, AugmentedOdeSolverMethod, CheckpointingPath, Context,
-    DefaultDenseMatrix, DefaultSolver, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian,
-    OdeEquations, OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverStopReason, Op,
-    SensEquations, Vector, VectorViewMut,
+    DefaultDenseMatrix, DenseMatrix, MatrixCommon, NonLinearOp, NonLinearOpJacobian, OdeEquations,
+    OdeEquationsImplicitSens, OdeSolverMethod, OdeSolverStopReason, Op, SensEquations, Vector,
+    VectorViewMut,
 };
 
 pub trait SensitivitiesOdeSolverMethod<'a, Eqn>:
@@ -129,7 +129,6 @@ where
     where
         Eqn: OdeEquationsImplicitSens,
         Eqn::V: DefaultDenseMatrix,
-        Eqn::M: DefaultSolver,
         Self: Sized,
     {
         if self.problem().integrate_out {

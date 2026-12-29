@@ -87,13 +87,14 @@ use crate::ode_solver::solution::{Solution, SolutionMode};
 use crate::ode_solver::state::consistent_derivative_matrix;
 use crate::{
     error::{DiffsolError, OdeSolverError},
-    ode_solver_error, scale, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
-    DenseMatrix, LinearOp, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpJacobian,
+    ode_solver_error, scale, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DenseMatrix,
+    LinearOp, LinearSolver, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpJacobian,
     NonLinearOpSensAdjoint, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverMethod,
     OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
 };
 use num_traits::{One, Zero};
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::ops::{AddAssign, Range, SubAssign};
 
 /// What [StepVjp::solve_dense_vjp_fwd] (or the stages of [StepVjp::solve_soln_vjp]) keeps for
@@ -423,7 +424,6 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     where
         G: FnMut(usize, Eqn::T, &Eqn::V, &mut Eqn::V),
         Dg: FnMut(usize, Eqn::T, &Eqn::V, &mut Eqn::V),
-        Eqn::M: DefaultSolver,
         Eqn::V: DefaultDenseMatrix,
         Self: Sized,
     {
@@ -592,7 +592,6 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         dgdu_eval: &<Eqn::V as DefaultDenseMatrix>::M,
     ) -> Result<Eqn::V, DiffsolError>
     where
-        Eqn::M: DefaultSolver,
         Eqn::V: DefaultDenseMatrix,
     {
         let mut pass = VjpPass::new(self.problem(), tape, dgdu_eval)?;
@@ -617,7 +616,6 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         pass: &mut VjpPass<'_, Eqn::V, Self::State>,
     ) -> Result<(), DiffsolError>
     where
-        Eqn::M: DefaultSolver,
         Eqn::V: DefaultDenseMatrix,
     {
         let Some(segment) = pass.next_segment() else {
@@ -641,11 +639,17 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 let plus = pass.plus.take().ok_or_else(|| {
                     ode_solver_error!(Other, "a backward pass cannot continue after an error")
                 })?;
-                y_bar = reset_vjp_minus(problem, root_idx, minus, plus, &mut pass.p_bar)?;
+                y_bar = reset_vjp_minus::<Self::LS, _, _>(
+                    problem,
+                    root_idx,
+                    minus,
+                    plus,
+                    &mut pass.p_bar,
+                )?;
             } else {
                 pass.pull_column(eqn, &mut dgdu_i, &mut y_bar);
                 let p_bar = &mut pass.p_bar;
-                stop_vjp(problem, root_idx, minus, &dgdu_i, &mut y_bar, p_bar)?;
+                stop_vjp::<Self::LS, _, _>(problem, root_idx, minus, &dgdu_i, &mut y_bar, p_bar)?;
             }
             self.interpolate_vjp(end, minus.as_ref().t, &y_bar, &mut cot)?;
         }
@@ -662,7 +666,7 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         if let Some(event) = tape.reset_before(segment) {
             let plus = event.plus.as_ref().expect("a segment follows a reset");
             let p_bar = &mut pass.p_bar;
-            pass.plus = Some(reset_vjp_plus(
+            pass.plus = Some(reset_vjp_plus::<Self::LS, _, _>(
                 problem,
                 &event.minus,
                 plus,
@@ -701,13 +705,10 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         start: &Self::State,
         cotangent: &mut Self::State,
         p_bar: &mut Eqn::V,
-    ) -> Result<(), DiffsolError>
-    where
-        Eqn::M: DefaultSolver,
-    {
+    ) -> Result<(), DiffsolError> {
         let problem = self.problem();
         check_initial_time(problem, start)?;
-        let init = ConsistentStateVjp::new(problem, start);
+        let init = ConsistentStateVjp::<_, Self::LS>::new(problem, start);
         init.pull_consistent(cotangent, p_bar)?;
         init.pull_init(cotangent, p_bar);
         Ok(())
@@ -908,7 +909,7 @@ where
 /// The part of the pull back through a reset that uses the equations after it: `cot`, the cotangent
 /// state at the start of the first step after the reset, is pulled back through the consistent
 /// initialisation at `plus`, then to the values for [reset_vjp_minus]. `cot` must not be reused.
-fn reset_vjp_plus<Eqn, S>(
+fn reset_vjp_plus<LS, Eqn, S>(
     problem: &OdeSolverProblem<Eqn>,
     minus: &S,
     plus: &S,
@@ -917,10 +918,10 @@ fn reset_vjp_plus<Eqn, S>(
 ) -> Result<AdjointResetPlus<Eqn::V>, DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint,
-    Eqn::M: DefaultSolver,
+    LS: LinearSolver<Eqn::M>,
     S: OdeSolverState<Eqn::V>,
 {
-    ConsistentStateVjp::new(problem, plus).pull_consistent(cot, p_bar)?;
+    ConsistentStateVjp::<_, LS>::new(problem, plus).pull_consistent(cot, p_bar)?;
     // the cotangent pairs with the sensitivities themselves, so it is `μ = Mᵀλ` and not `λ`
     let mu = cot.as_ref().y;
     let (minus, plus) = (minus.as_ref(), plus.as_ref());
@@ -929,7 +930,7 @@ where
 
 /// The part of the pull back through a reset that uses the equations before it. Returns the
 /// cotangent of the value interpolated at the root.
-fn reset_vjp_minus<Eqn, S>(
+fn reset_vjp_minus<LS, Eqn, S>(
     problem: &OdeSolverProblem<Eqn>,
     root_idx: usize,
     minus: &S,
@@ -938,18 +939,18 @@ fn reset_vjp_minus<Eqn, S>(
 ) -> Result<Eqn::V, DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint,
-    Eqn::M: DefaultSolver,
+    LS: LinearSolver<Eqn::M>,
     S: OdeSolverState<Eqn::V>,
 {
     let (mut y_bar, _) = plus.into_jump(&problem.eqn, root_idx, minus.as_ref(), false, p_bar)?;
-    ConsistentStateVjp::new(problem, minus).pull_algebraic(&mut y_bar, p_bar)?;
+    ConsistentStateVjp::<_, LS>::new(problem, minus).pull_algebraic(&mut y_bar, p_bar)?;
     Ok(y_bar)
 }
 
 /// Pull `y_bar`, the cotangent of the state at a stop, back to the value interpolated at the root, and
 /// add the change of the stop time. `dgdu` is the gradient of the losses with respect to the output
 /// there.
-fn stop_vjp<Eqn, S>(
+fn stop_vjp<LS, Eqn, S>(
     problem: &OdeSolverProblem<Eqn>,
     root_idx: usize,
     minus: &S,
@@ -959,7 +960,7 @@ fn stop_vjp<Eqn, S>(
 ) -> Result<(), DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint,
-    Eqn::M: DefaultSolver,
+    LS: LinearSolver<Eqn::M>,
     S: OdeSolverState<Eqn::V>,
 {
     let (eqn, state, lanes) = (&problem.eqn, minus.as_ref(), dgdu.context());
@@ -967,7 +968,7 @@ where
         y_bar.add_assign(&corr.lambda);
         p_bar.add_assign(&corr.q);
     }
-    ConsistentStateVjp::new(problem, minus).pull_algebraic(y_bar, p_bar)
+    ConsistentStateVjp::<_, LS>::new(problem, minus).pull_algebraic(y_bar, p_bar)
 }
 
 /// Check that `eval`, the cotangent `name` of a dense solution, is `nout x nt` and has a whole
@@ -1020,13 +1021,15 @@ pub(crate) fn check_initial_time<Eqn: OdeEquations, S: OdeSolverState<Eqn::V>>(
 /// ([Self::derivative_adjoint], [Self::pull_derivative]), and the residual `f(y) - M dy`
 /// ([Self::residual_adjoint], [Self::pull_residual]). [Self::pull_consistent] does both. At the
 /// initial state, the init operator ([Self::pull_init]) follows.
-/// [crate::StepVjp2::initial_state_vjp2] adds the second-order terms between them.
-pub(crate) struct ConsistentStateVjp<'e, Eqn: OdeEquations> {
+/// [crate::StepVjp2::initial_state_vjp2] adds the second-order terms between them. `LS` solves the
+/// linear systems.
+pub(crate) struct ConsistentStateVjp<'e, Eqn: OdeEquations, LS> {
     pub(crate) eqn: &'e Eqn,
     pub(crate) y0: &'e Eqn::V,
     pub(crate) dy0: &'e Eqn::V,
     pub(crate) t0: Eqn::T,
     mass: Option<ConsistentMass<Eqn::M>>,
+    _ls: PhantomData<LS>,
 }
 
 /// The mass matrix, its algebraic and differential indices, and with algebraic states the rhs
@@ -1038,10 +1041,10 @@ struct ConsistentMass<M: Matrix> {
     jac: Option<M>,
 }
 
-impl<'e, Eqn> ConsistentStateVjp<'e, Eqn>
+impl<'e, Eqn, LS> ConsistentStateVjp<'e, Eqn, LS>
 where
     Eqn: OdeEquationsImplicitAdjoint,
-    Eqn::M: DefaultSolver,
+    LS: LinearSolver<Eqn::M>,
 {
     /// `state` must be consistent.
     pub(crate) fn new<S: OdeSolverState<Eqn::V>>(
@@ -1067,6 +1070,7 @@ where
             dy0: state.dy,
             t0: state.t,
             mass,
+            _ls: PhantomData,
         }
     }
 
@@ -1116,7 +1120,7 @@ where
         };
         let a = consistent_derivative_matrix(&m.mass, jac, &m.algebraic);
         let mut mu = c.as_ref().dy.clone();
-        solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&a, &mut mu, true)?;
+        solve_with_matrix::<LS, _>(&a, &mut mu, true)?;
         let mut mu_d = mu.clone();
         mu_d.assign_at_indices(&m.algebraic, Eqn::T::zero());
         let mut mu_a = mu;
@@ -1182,7 +1186,7 @@ where
         // M dy = f(y), so lambda = M^{-T} dy_bar
         let mut lambda = c.dy.clone();
         if let Some(m) = self.mass.as_ref() {
-            solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&m.mass, &mut lambda, true)?;
+            solve_with_matrix::<LS, _>(&m.mass, &mut lambda, true)?;
         }
         Ok(lambda)
     }
@@ -1198,7 +1202,7 @@ where
         lambda_a.gather(y_bar, &m.algebraic);
         lambda_a *= scale(-Eqn::T::one());
         let [_, _, _, (f_aa, _)] = jac.split(&m.algebraic);
-        solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&f_aa, &mut lambda_a, true)?;
+        solve_with_matrix::<LS, _>(&f_aa, &mut lambda_a, true)?;
         let mut lambda = Eqn::V::zeros(y_bar.len(), y_bar.context().clone());
         lambda_a.scatter(&m.algebraic, &mut lambda);
         Ok(Some(lambda))
@@ -3030,8 +3034,10 @@ mod tests {
             let c_dy = V::rand(D::N, 1.9, Default::default());
             let mut cot = cotangent(&plus, &c_y, &c_dy);
             let mut p_bar = V::zeros(D::NP, Default::default());
-            let after = reset_vjp_plus(problem, &minus, &plus, &mut cot, &mut p_bar).unwrap();
-            let w = reset_vjp_minus(problem, root_idx, &minus, after, &mut p_bar).unwrap();
+            let after =
+                reset_vjp_plus::<LS, _, _>(problem, &minus, &plus, &mut cot, &mut p_bar).unwrap();
+            let w =
+                reset_vjp_minus::<LS, _, _>(problem, root_idx, &minus, after, &mut p_bar).unwrap();
 
             let lane_dot = |v: &V, s: &V, j: usize| v.dot(&s.get_batch(j).into_owned());
             let (forward, backward): (Vec<f64>, Vec<f64>) = (0..D::NP)
@@ -3631,11 +3637,12 @@ mod tests {
 
             let mut p_bar = V::zeros(P.len(), Default::default());
             let mut cot = plus.zeros_like();
-            let after = reset_vjp_plus(&reset, &minus, plus, &mut cot, &mut p_bar).unwrap();
+            let after =
+                reset_vjp_plus::<LS, _, _>(&reset, &minus, plus, &mut cot, &mut p_bar).unwrap();
             let stop = problem::<LogisticRoot>(&P);
             for result in [
-                reset_vjp_minus(&reset, 0, &minus, after, &mut p_bar).map(|_| ()),
-                stop_vjp(&stop, 0, &minus, &one, &mut one.clone(), &mut p_bar),
+                reset_vjp_minus::<LS, _, _>(&reset, 0, &minus, after, &mut p_bar).map(|_| ()),
+                stop_vjp::<LS, _, _>(&stop, 0, &minus, &one, &mut one.clone(), &mut p_bar),
             ] {
                 let err = result.err().unwrap().to_string();
                 assert!(err.contains("along flow is zero"), "{err}");

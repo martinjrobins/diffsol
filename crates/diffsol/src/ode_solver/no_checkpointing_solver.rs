@@ -63,6 +63,7 @@ where
 {
     type State = State;
     type Config = NoCheckpointingSolverConfig<Eqn::T>;
+    type LS = crate::NoLinearSolver;
 
     fn problem(&self) -> &'a OdeSolverProblem<Eqn> {
         panic!("checkpoint replay solver is unavailable")

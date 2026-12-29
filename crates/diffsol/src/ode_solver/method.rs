@@ -5,13 +5,14 @@ use num_traits::abs;
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_equations::OdeEquationsImplicitSens,
+    ode_solver::sensitivities_reset::RESET_NEEDS_SENS2,
     ode_solver::solution::{SolutionMode, INITIAL_NCOLS},
     ode_solver_error,
     scalar::Scalar,
     AugmentedOdeEquations, Checkpointing, CheckpointingPath, Context, DefaultDenseMatrix,
-    DenseMatrix, HermiteInterpolator, MatrixCommon, NonLinearOp, OdeEquations, OdeSolverConfig,
-    OdeSolverProblem, OdeSolverState, Op, SegmentEnd, SegmentStart, Solution, StateRef,
-    StateRefMut, Vector, VectorViewMut,
+    DenseMatrix, HermiteInterpolator, LinearSolver, MatrixCommon, NonLinearOp, OdeEquations,
+    OdeSolverConfig, OdeSolverProblem, OdeSolverState, Op, SegmentEnd, SegmentStart, Solution,
+    StateRef, StateRefMut, Vector, VectorViewMut,
 };
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum OdeSolverStopReason<T: Scalar> {
@@ -146,6 +147,11 @@ where
 
     /// The configuration type used by the solver
     type Config: OdeSolverConfig<Eqn::T>;
+
+    /// The linear solver type used by the solver. The resets, the stops and the backward passes also
+    /// use it, for the consistent states and the jumps of a problem with a mass matrix. An explicit
+    /// solver, which cannot have a mass matrix, uses [crate::NoLinearSolver].
+    type LS: LinearSolver<Eqn::M>;
 
     /// Get the current problem
     fn problem(&self) -> &'a OdeSolverProblem<Eqn>;
@@ -318,8 +324,12 @@ where
     where
         Eqn: OdeEquationsImplicitSens,
     {
+        if !self.state().s2.is_empty() {
+            return Err(ode_solver_error!(Other, RESET_NEEDS_SENS2));
+        }
         let problem = self.problem();
-        self.state_mut().apply_reset_with_sens(problem, root_idx)
+        self.state_mut()
+            .apply_reset_with_sens_mass::<Self::LS, _>(problem, root_idx)
     }
 
     /// Apply the problem's configured reset operator to the current state and propagate the
@@ -334,7 +344,8 @@ where
         Eqn: crate::OdeEquationsImplicitHessian,
     {
         let problem = self.problem();
-        self.state_mut().apply_reset_with_sens2(problem, root_idx)
+        self.state_mut()
+            .apply_reset_with_sens2_mass::<Self::LS, _>(problem, root_idx)
     }
 
     /// Get the current order of accuracy of the solver (e.g. explict euler method is first-order)

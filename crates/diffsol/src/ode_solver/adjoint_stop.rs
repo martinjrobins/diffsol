@@ -5,7 +5,7 @@ use crate::{
     ode_solver::adjoint::{scatter_channels, AdjointJump, AdjointMassProjection},
     ode_solver::root_event::{channel_output, dot, root_flow_denominator, running_cost},
     ode_solver_error, AdjointOdeSolverMethod, AugmentedOdeEquationsImplicit, Context,
-    DefaultDenseMatrix, DefaultSolver, DenseMatrix, LinearSolver, NonLinearOp, NonLinearOpAdjoint,
+    DefaultDenseMatrix, DenseMatrix, LinearSolver, NonLinearOp, NonLinearOpAdjoint,
     NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsAdjoint, OdeEquationsImplicitAdjoint,
     OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, Scalar, SegmentEnd, StateRef,
     StateRefMut, Vector,
@@ -55,7 +55,6 @@ pub(crate) fn apply_stop_time_correction<'a, Eqn, Solver, S>(
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
     Eqn::V: DefaultDenseMatrix,
-    Eqn::M: DefaultSolver,
     Solver: OdeSolverMethod<'a, Eqn>,
     S: AdjointOdeSolverMethod<'a, Eqn, Solver>,
 {
@@ -71,7 +70,7 @@ where
     let (mut state, adj_eqn) = solver
         .state_and_augmented_eqn_mut()
         .ok_or_else(|| ode_solver_error!(Other, "No augmented equations"))?;
-    state.state_mut_adjoint_terminal_root_mass::<<Eqn::M as DefaultSolver>::LS, _, _>(
+    state.state_mut_adjoint_terminal_root_mass::<S::LS, _, _>(
         problem,
         adj_eqn,
         root_idx,
