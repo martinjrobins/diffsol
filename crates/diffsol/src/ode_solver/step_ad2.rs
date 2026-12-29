@@ -89,55 +89,16 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         let (lambda_y, mu_y) = (lambda.as_ref().y, mu.as_ref().y);
         check_step_vjp2_inputs(problem, start.as_ref().s, true, lambda_y, mu_y)?;
         let rhs = problem.eqn.rhs();
-        let (y0, t0, one) = (init.y0, init.t0, Eqn::T::one());
         let mut work = Vjp2Work::new(problem, nlosses(problem, lambda_y))?;
-        work.sens_mut().copy_from(start.as_ref().s);
-
-        // Each second-order term is the derivative along (s, ds, v) of the first-order pull back of
-        // lambda. It goes into mu before the part of mu that depends on it is solved for.
-        if let Some(adj) = init.derivative_adjoint(lambda)? {
-            let (adj_d, adj_a) = &adj;
-            // the algebraic rows of A are f_a,y
-            work.update(&rhs, y0, t0, adj_a);
-            mu.as_mut().dy.add_assign(work.y_term());
-            init.pull_derivative(&adj, lambda, p_bar);
-
-            let adj_mu = init.derivative_adjoint(mu)?.unwrap();
-            init.pull_derivative(&adj_mu, mu, p_bar2);
-            work.update(&rhs, y0, t0, adj_d);
-            mu.as_mut().y.sub_assign(work.y_term());
-            p_bar2.sub_assign(work.p_term());
-            let adj_a = work.lanes.lambda_lanes(adj_a);
-            let s0 = work.lanes.sens_lanes(start.as_ref().s);
-            let ds0 = work.lanes.sens_lanes(start.as_ref().ds);
-            let v = work.lanes.directions();
-            let mut s = s0.clone();
-            init.add_time_derivative(mu.as_mut().y, |y, e, t, out| {
-                s.copy_from(&s0);
-                s.axpy(e, &ds0, one);
-                rhs.hess_transpose_mul_inplace(y, t, &adj_a, &s, v, out);
-            });
-            init.add_time_derivative(p_bar2, |y, e, t, out| {
-                s.copy_from(&s0);
-                s.axpy(e, &ds0, one);
-                rhs.sens_hess_transpose_mul_inplace(y, t, &adj_a, &s, v, out);
-            });
-        }
-
-        let adj = init.residual_adjoint(lambda)?;
-        init.pull_residual(&adj, lambda.as_mut().y, p_bar);
-        work.update(&rhs, y0, t0, &adj);
-        mu.as_mut().y.sub_assign(work.y_term());
-        p_bar2.sub_assign(work.p_term());
-        let adj_mu = init.residual_adjoint(mu)?;
-        init.pull_residual(&adj_mu, mu.as_mut().y, p_bar2);
+        let (cotangents, p_bars) = ((&mut *lambda, &mut *mu), (&mut *p_bar, &mut *p_bar2));
+        pull_consistent2(problem, &init, start, &mut work, cotangents, p_bars)?;
 
         init.pull_init(lambda, p_bar);
         init.pull_init(mu, p_bar2);
         let lambda_y = work.lanes.lambda_lanes(lambda.as_ref().y);
         let mut tmp_p = work.lanes.zeros(rhs.nparams());
         problem.eqn.init().sens_hess_transpose_mul_inplace(
-            t0,
+            init.t0,
             &lambda_y,
             work.lanes.directions(),
             &mut tmp_p,
@@ -375,6 +336,68 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         }
         Ok((p_bar, p_bar2))
     }
+}
+
+/// The second-order version of [ConsistentStateVjp::pull_consistent] at `state` (that of `init`,
+/// with its forward sensitivities): pull `lambda` and `mu` back to the state before the consistent
+/// initialisation, and to the parameters. `work` must fit the lanes of `lambda`.
+fn pull_consistent2<Eqn, S>(
+    problem: &OdeSolverProblem<Eqn>,
+    init: &ConsistentStateVjp<'_, Eqn>,
+    state: &S,
+    work: &mut Vjp2Work<Eqn::V>,
+    (lambda, mu): (&mut S, &mut S),
+    (p_bar, p_bar2): (&mut Eqn::V, &mut Eqn::V),
+) -> Result<(), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+    Eqn::M: DefaultSolver,
+    S: OdeSolverState<Eqn::V>,
+{
+    let state = state.as_ref();
+    let rhs = problem.eqn.rhs();
+    let (y0, t0, one) = (init.y0, init.t0, Eqn::T::one());
+    work.sens_mut().copy_from(state.s);
+
+    // Each second-order term is the derivative along (s, ds, v) of the first-order pull back of
+    // lambda. It goes into mu before the part of mu that depends on it is solved for.
+    if let Some(adj) = init.derivative_adjoint(lambda)? {
+        let (adj_d, adj_a) = &adj;
+        // the algebraic rows of A are f_a,y
+        work.update(&rhs, y0, t0, adj_a);
+        mu.as_mut().dy.add_assign(work.y_term());
+        init.pull_derivative(&adj, lambda, p_bar);
+
+        let adj_mu = init.derivative_adjoint(mu)?.unwrap();
+        init.pull_derivative(&adj_mu, mu, p_bar2);
+        work.update(&rhs, y0, t0, adj_d);
+        mu.as_mut().y.sub_assign(work.y_term());
+        p_bar2.sub_assign(work.p_term());
+        let adj_a = work.lanes.lambda_lanes(adj_a);
+        let s0 = work.lanes.sens_lanes(state.s);
+        let ds0 = work.lanes.sens_lanes(state.ds);
+        let v = work.lanes.directions();
+        let mut s = s0.clone();
+        init.add_time_derivative(mu.as_mut().y, |y, e, t, out| {
+            s.copy_from(&s0);
+            s.axpy(e, &ds0, one);
+            rhs.hess_transpose_mul_inplace(y, t, &adj_a, &s, v, out);
+        });
+        init.add_time_derivative(p_bar2, |y, e, t, out| {
+            s.copy_from(&s0);
+            s.axpy(e, &ds0, one);
+            rhs.sens_hess_transpose_mul_inplace(y, t, &adj_a, &s, v, out);
+        });
+    }
+
+    let adj = init.residual_adjoint(lambda)?;
+    init.pull_residual(&adj, lambda.as_mut().y, p_bar);
+    work.update(&rhs, y0, t0, &adj);
+    mu.as_mut().y.sub_assign(work.y_term());
+    p_bar2.sub_assign(work.p_term());
+    let adj_mu = init.residual_adjoint(mu)?;
+    init.pull_residual(&adj_mu, mu.as_mut().y, p_bar2);
+    Ok(())
 }
 
 /// The second-order terms of the right-hand side `f(y, p)` for one evaluation point, with the work vectors

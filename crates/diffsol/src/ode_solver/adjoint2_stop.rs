@@ -2,11 +2,15 @@
 
 use crate::{
     error::DiffsolError,
+    ode_equations::adjoint2_equations::Adjoint2Lanes,
     ode_solver::adjoint2::{output_derivative, JumpLs, Jumps2},
-    ode_solver::root_event::{channel_output, dot, flow_derivative, RootEvent2},
-    Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
+    ode_solver::root_event::{
+        channel_output, dot, flow_derivative, transpose_derivative, RootEvent2,
+    },
+    scale, Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
     OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Vector,
 };
+use num_traits::One;
 
 /// Apply the first- and the second-order corrections for a forward solve that stopped at root
 /// `root_idx` (with no reset), at the time `τ` of the solver, together with the jumps of the data
@@ -88,7 +92,6 @@ where
 
     // all the values in the lanes of μ
     let lanes = solver.adjoint2_eqn().lanes();
-    let v = lanes.directions();
     let event = RootEvent2::new::<JumpLs<Eqn>, _>(
         problem,
         lanes,
@@ -96,41 +99,72 @@ where
         &fwd,
         "second-order stop-time adjoint correction",
     )?;
-    let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
-    let mut w = lanes.zeros(nstates);
-    let mut ddq = lanes.zeros(nparams);
-    // D_k C, that is D_k (α d) without the derivative of d
-    let mut dc = lanes.zeros(1);
     let dg = output_derivative(eqn, lanes, t, y, &event.xi, Some(&event.tau));
+    // (D_k C, w, dq)
+    let mut second = match data {
+        Some((jumps, col)) => {
+            jumps.dg_mu.copy_from(&dg);
+            jumps.loss_derivatives(lanes, col, dgdu_eval, d2gdu2_eval);
+            stop_data_jump(eqn, lanes, &event, (t, y, f), (&jumps.dgdu_mu, &jumps.w_mu))
+        }
+        None => (
+            lanes.zeros(1),
+            lanes.zeros(eqn.rhs().nstates()),
+            lanes.zeros(eqn.rhs().nparams()),
+        ),
+    };
     if integrate_out {
         let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
-        dc.for_each_batch([&dg], |dc, [dg], lane| {
-            dc[0] = channel_output(dg, (lane / nk) % nchannels);
+        second.0.for_each_batch([&dg], |dc, [dg], lane| {
+            dc[0] += channel_output(dg, (lane / nk) % nchannels);
         });
     }
-    if let Some((jumps, col)) = data {
-        jumps.dg_mu.copy_from(&dg);
-        jumps.s_mu.copy_from(&event.xi);
-        jumps.loss_derivatives(lanes, col, dgdu_eval, d2gdu2_eval);
-        jumps.data_jump(eqn, lanes, t, Some(&event.tau));
-        w += &jumps.inc_mu;
-        ddq -= &jumps.inc_p;
-        // D2_i Dg_k and dgdu_i
-        let (d2_dg, dgdu) = (&jumps.w_mu, &jumps.dgdu_mu);
-        // ġ (one lane per batch) and D_k ġ
-        let (gdot, dgdot) = match eqn.out() {
-            Some(out) => (
-                flow_derivative(&out, t, y, f),
-                event.flow_derivative(&out, (t, y, v)),
-            ),
-            // with no output function the output is the state
-            None => (f.clone(), event.df.clone()),
-        };
-        dc.for_each_batch(
-            [d2_dg, &gdot, dgdu, &dgdot],
-            |dc, [d2_dg, gdot, dgdu, dgdot], _| dc[0] += dot(d2_dg, gdot) + dot(dgdu, dgdot),
-        );
-    }
     let (mut state, _, adjoint2_eqn) = solver.state_and_adjoint_eqns_mut();
-    state.finish_adjoint2_jump(problem, adjoint2_eqn, &event, (t, y), jump, (dc, w, ddq))
+    state.finish_adjoint2_jump(problem, adjoint2_eqn, &event, (t, y), jump, second)
+}
+
+/// The data terms of the second-order jump at a stop (see [apply_stop2_with_adjoint]), without the
+/// terms of the root: `D_k C`, and the jumps `w` of `Mᵀμ` and `dq` of `sg2`,
+///
+/// ```text
+/// w  = g_y^T D2_i Dg_k + Ĥ_g[ξ_k]^T dgdu_i
+/// dq = g_p^T D2_i Dg_k + Ĥᵖ_g[ξ_k]^T dgdu_i
+/// ```
+///
+/// `y` and `f` are the state at the stop and its time derivative, and `dgdu` and `d2_dg` are
+/// `dgdu_i` and `D2_i Dg_k` in the lanes of `μ`.
+pub(crate) fn stop_data_jump<Eqn>(
+    eqn: &Eqn,
+    lanes: &Adjoint2Lanes<Eqn::V>,
+    event: &RootEvent2<Eqn::V>,
+    (t, y, f): (Eqn::T, &Eqn::V, &Eqn::V),
+    (dgdu, d2_dg): (&Eqn::V, &Eqn::V),
+) -> (Eqn::V, Eqn::V, Eqn::V)
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+{
+    let v = lanes.directions();
+    // ġ (one lane per batch), D_k ġ and the jumps
+    let (gdot, dgdot, w, dq) = match eqn.out() {
+        Some(out) => {
+            let xi = (&event.xi, v, Some(&event.tau));
+            let (mut w, mut dq) = transpose_derivative(&out, (t, y), xi, (dgdu, d2_dg));
+            // the sign rule: the adjoint methods return the negative transpose
+            w *= scale(-Eqn::T::one());
+            dq *= scale(-Eqn::T::one());
+            let gdot = flow_derivative(&out, t, y, f);
+            (gdot, event.flow_derivative(&out, (t, y, v)), w, dq)
+        }
+        // with no output function the output is the state
+        None => {
+            let dq = lanes.zeros(eqn.rhs().nparams());
+            (f.clone(), event.df.clone(), d2_dg.clone(), dq)
+        }
+    };
+    let mut dc = lanes.zeros(1);
+    dc.for_each_batch(
+        [d2_dg, &gdot, dgdu, &dgdot],
+        |dc, [d2_dg, gdot, dgdu, dgdot], _| dc[0] = dot(d2_dg, gdot) + dot(dgdu, dgdot),
+    );
+    (dc, w, dq)
 }

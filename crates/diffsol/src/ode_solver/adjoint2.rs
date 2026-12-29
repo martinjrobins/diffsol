@@ -8,9 +8,6 @@ use crate::{
     error::DiffsolError,
     matrix::MatrixRef,
     ode_equations::adjoint2_equations::Adjoint2Lanes,
-    ode_equations::sens2_equations::{
-        hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul,
-    },
     ode_solver::adjoint::{
         cost_gradient_scale, scale_atol, scatter_channels, solve_adjoint_backwards_segment,
         validate_adjoint_backwards_inputs, AdjointJump, IntegrateDeltaG, ProjectionScratch,
@@ -21,9 +18,9 @@ use crate::{
     ode_solver_error, scale, Adjoint2Equations, AdjointEquations, AdjointOdeSolverMethod,
     AugmentedOdeEquations, Bdf, CheckpointingPath, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, ExplicitRk, LinearSolver, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op,
-    Sdirk, StateRefMut, Vector, VectorIndex, VectorRef,
+    NonLinearOpHessianAdjoint, NonLinearOpJacobian, NonLinearOpSens, NonLinearOpSensAdjoint,
+    NonLinearOpSensHessianAdjoint, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod,
+    OdeSolverProblem, OdeSolverState, Op, Sdirk, StateRefMut, Vector, VectorIndex, VectorRef,
 };
 
 /// The linear solver of the reset jumps of the backward pass.
@@ -315,16 +312,16 @@ pub(crate) struct IntegrateDeltaG2<M: Matrix, LS: LinearSolver<M>> {
     chan: M::V,
     /// in the lanes of `μ`: `s_k`, `dg_jk`, `dgdu_ij`, `D2_ij dg_jk`, one column of `D2_ij`, and
     /// one entry of `dg_jk`
-    pub(crate) s_mu: M::V,
+    s_mu: M::V,
     pub(crate) dg_mu: M::V,
     pub(crate) dgdu_mu: M::V,
     pub(crate) w_mu: M::V,
     col_mu: M::V,
     a_mu: M::V,
     /// the jumps of `μ` and `dq` (and temporaries), in the lanes of `μ`
-    pub(crate) inc_mu: M::V,
+    inc_mu: M::V,
     tmp_mu: M::V,
-    pub(crate) inc_p: M::V,
+    inc_p: M::V,
     tmp_p: M::V,
 }
 
@@ -410,23 +407,17 @@ where
     }
 
     /// Set the jump of `Mᵀμ` in `inc_mu`, and the negative jump of `dq` in `inc_p`, for the
-    /// direction `(u, v_k)` with `u` in `s_mu`, and also `a` in time if the data is at a time that
-    /// changes with `p` (`None` if it does not):
+    /// direction `(u, v_k)` with `u` in `s_mu`:
     ///
     /// ```text
-    /// inc_mu = g_y^T w + (g_yy[u] + g_yp[v_k] + a g_yt)^T dgdu
-    /// inc_p  = -(g_p^T w + (g_py[u] + g_pp[v_k] + a g_pt)^T dgdu)
+    /// inc_mu = g_y^T w + (g_yy[u] + g_yp[v_k])^T dgdu
+    /// inc_p  = -(g_p^T w + (g_py[u] + g_pp[v_k])^T dgdu)
     /// ```
     ///
     /// with `dgdu` and `w` from [Self::loss_derivatives], at the forward state of the first-order
     /// jump. With no output function `inc_mu = w`, and `inc_p` stays 0.
-    pub(crate) fn data_jump<Eqn>(
-        &mut self,
-        eqn: &Eqn,
-        lanes: &Adjoint2Lanes<M::V>,
-        t: M::T,
-        a: Option<&M::V>,
-    ) where
+    fn data_jump<Eqn>(&mut self, eqn: &Eqn, lanes: &Adjoint2Lanes<M::V>, t: M::T)
+    where
         Eqn: OdeEquationsImplicitSecondOrderAdjoint<M = M, V = M::V, T = M::T, C = M::C>,
     {
         let Some(out) = eqn.out() else {
@@ -436,8 +427,8 @@ where
         let x = self.first.forward_state();
         let (dgdu, u, v) = (&self.dgdu_mu, &self.s_mu, lanes.directions());
         let (h, hp) = (&mut self.tmp_mu, &mut self.tmp_p);
-        hess_with_time_transpose_mul(&out, x, t, dgdu, (u, v, a), h);
-        sens_hess_with_time_transpose_mul(&out, x, t, dgdu, (u, v, a), hp);
+        out.hess_transpose_mul_inplace(x, t, dgdu, u, v, h);
+        out.sens_hess_transpose_mul_inplace(x, t, dgdu, u, v, hp);
         // the sign rule: the adjoint methods return the negative transpose
         out.jac_transpose_mul_inplace(x, t, &self.w_mu, &mut self.inc_mu);
         self.inc_mu.add_assign(&*h);
@@ -487,7 +478,7 @@ where
             lanes.gather_sens(&self.s_dir, &mut self.s_mu);
 
             self.loss_derivatives(lanes, j, dgdu_eval, d2gdu2_eval);
-            self.data_jump(eqn, lanes, t, None);
+            self.data_jump(eqn, lanes, t);
 
             // the impulse ν of the first-order jump on λ_a, in the lanes of μ
             match self.first.algebraic_multiplier() {
@@ -639,22 +630,17 @@ impl<V: Vector> StateRefMut<'_, V> {
         let (ldot, qdot) =
             first_order_adjoint_rhs(eqn, algebraic, t, y, self.s, problem.integrate_out);
 
-        // all the values in the lanes of μ
         let lanes = adjoint2_eqn.lanes();
         let v = lanes.directions();
-        let (ldot, qdot) = (lanes.lambda_lanes(&ldot), lanes.lambda_lanes(&qdot));
-        let alpha = lanes.lambda_lanes(&alpha);
         let nu = nu.map(|nu| lanes.lambda_lanes(&nu));
 
-        // RootEvent2::new has checked that there is a root function
-        let root = eqn.root().expect("a root operator");
-        let dalpha = event.alpha_derivative(&root, (t, y, v), &da, &alpha);
-        event.add_root_terms(
-            &root,
-            (t, y, v),
-            (&alpha, &dalpha),
+        event.finish_jump(
+            eqn,
+            lanes,
+            (t, y),
+            &alpha,
             (&ldot, &qdot),
-            (&mut w, &mut ddq),
+            (&da, &mut w, &mut ddq),
         );
 
         let mut scratch = projection.scratch(lanes.context().clone());

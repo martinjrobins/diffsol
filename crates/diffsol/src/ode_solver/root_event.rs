@@ -399,13 +399,7 @@ impl<V: Vector> RootEvent2<V> {
 
     /// `D_k α = (da - α D_k d) / d` in the entry of the root of a root basis vector, for `α` in
     /// `alpha` and `da = D_k (α d)` without the derivative of `d`.
-    pub(crate) fn alpha_derivative<R>(
-        &self,
-        root: &R,
-        (t, y, v): (V::T, &V, &V),
-        da: &V,
-        alpha: &V,
-    ) -> V
+    fn alpha_derivative<R>(&self, root: &R, (t, y, v): (V::T, &V, &V), da: &V, alpha: &V) -> V
     where
         R: NonLinearOpHessian<V = V, T = V::T, C = V::C>,
     {
@@ -431,7 +425,7 @@ impl<V: Vector> RootEvent2<V> {
     ///
     /// `alpha` and `dalpha` are root basis vectors, and `ldot = Mᵀλ̇` and `qdot` are from
     /// [crate::ode_solver::adjoint2::first_order_adjoint_rhs], all in the lanes of `μ`.
-    pub(crate) fn add_root_terms<R>(
+    fn add_root_terms<R>(
         &self,
         root: &R,
         (t, y, v): (V::T, &V, &V),
@@ -451,5 +445,30 @@ impl<V: Vector> RootEvent2<V> {
         neg_tau.mul_assign(scale(-one));
         w.batched_axpy(&neg_tau, ldot, one);
         dq.batched_axpy(&neg_tau, qdot, one);
+    }
+    /// Add the terms of the root and of the time shift to the jumps `w` of `Mᵀμ` and `dq` of
+    /// `sg2`, before the projection at an event with algebraic states. `da` is `D_k (α d)` without
+    /// the derivative of `d`.
+    ///
+    /// `alpha` is the root basis vector of the first-order jump, and `(ldot, qdot)` are `Mᵀλ̇` and
+    /// `q̇` for the `λ` after it, in the lanes of `λ`. `eqn` are the equations before the event.
+    pub(crate) fn finish_jump<Eqn>(
+        &self,
+        eqn: &Eqn,
+        lanes: &Adjoint2Lanes<V>,
+        (t, y): (V::T, &V),
+        alpha: &V,
+        (ldot, qdot): (&V, &V),
+        (da, w, dq): (&V, &mut V, &mut V),
+    ) where
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<V = V, T = V::T, C = V::C>,
+    {
+        let v = lanes.directions();
+        let (ldot, qdot) = (lanes.lambda_lanes(ldot), lanes.lambda_lanes(qdot));
+        let alpha = lanes.lambda_lanes(alpha);
+        // Self::new has checked that there is a root function
+        let root = eqn.root().expect("a root operator");
+        let dalpha = self.alpha_derivative(&root, (t, y, v), da, &alpha);
+        self.add_root_terms(&root, (t, y, v), (&alpha, &dalpha), (&ldot, &qdot), (w, dq));
     }
 }
