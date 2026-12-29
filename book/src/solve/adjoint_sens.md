@@ -148,6 +148,14 @@ If you want to calculate \\(dg_i/du\\) yourself, or use one forward solve for mo
 
 The [spring-mass fitting example](../primer/spring_mass_fitting.md) uses these two methods, and compares them with the continuous adjoint. For full control, `step_vjp` and `interpolate_vjp` differentiate one step and one interpolation.
 
+### Hessian-vector products
+
+The [`StepVjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/trait.StepVjp2.html) trait differentiates a forward solve with [forward sensitivities](./forward_sens.md) in reverse. One backwards pass gives the gradient of each cost function, and the product \\(H v_k\\) of its Hessian with each direction \\(v_k\\) of the forward sensitivities (each parameter, or the directions of `sens_seed`). The problem must implement `OdeEquationsImplicitSecondOrderAdjoint`.
+
+The [`solve_dense_vjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/trait.StepVjp2.html#method.solve_dense_vjp2) method does the full calculation, with a solver that has forward sensitivities (for example from `bdf_sens`). Its arguments are those of `solve_dense_vjp`, and one more closure `d2gdu` with arguments `(i, t_i, u_i, du_i, out)`. This closure writes \\((d^2g_i/du_i^2) \\, du_i\\), where `du_i` is the derivative of the output in direction \\(v_k\\). The method returns the cost functions, their gradients and the Hessian-vector products, with one batch lane for each cost function and direction. The two halves are `solve_dense_vjp2_fwd` and `solve_dense_vjp2_bkwd`, and `step_vjp2` differentiates one step.
+
+### Limits
+
 The discrete adjoint has these limits:
 
 - The forward solve must not stop at a root, and the problem must not set `integrate_out`. A cost function that is the integral of the output is not available.

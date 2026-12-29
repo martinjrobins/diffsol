@@ -3,11 +3,13 @@ use super::method::AugmentedOdeSolverMethod;
 use super::runge_kutta::Rk;
 use super::sensitivities::SensitivitiesOdeSolverMethod;
 use super::step_ad::StepVjp;
+use super::step_ad2::StepVjp2;
 use crate::error::{DiffsolError, OdeSolverError};
 use crate::ode_solver::OdeSolverStatistics;
 use crate::vector::VectorRef;
 use crate::NoAug;
 use crate::OdeEquationsImplicitAdjoint;
+use crate::OdeEquationsImplicitSecondOrderAdjoint;
 use crate::OdeEquationsImplicitSens;
 use crate::OdeSolverStopReason;
 use crate::RkState;
@@ -428,7 +430,7 @@ where
     ) -> Result<(), DiffsolError> {
         self.check_step_differentiable()?;
         let step = self.rk.vjp_check_inputs(end, cotangent, p_bar)?;
-        self.rk.vjp_start(step, end, cotangent, p_bar);
+        self.rk.vjp_start(step, cotangent, p_bar);
         // the stages of step(), in reverse: each is explicit, so its transposed solve is
         // w = k_bar, as vjp_stage_rhs gives it
         for i in (1..self.rk.tableau().s()).rev() {
@@ -449,6 +451,48 @@ where
     ) -> Result<(), DiffsolError> {
         self.check_step_differentiable()?;
         self.rk.interpolate_vjp(end, t, y_bar, cotangent)
+    }
+}
+
+impl<'a, Eqn, M, AugmentedEqn> StepVjp2<'a, Eqn> for ExplicitRk<'a, Eqn, M, AugmentedEqn>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a,
+    M: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
+    AugmentedEqn: AugmentedOdeEquations<Eqn>,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+{
+    fn solves_augmented(&self) -> bool {
+        self.augmented_eqn.is_some()
+    }
+
+    /// The cotangents are as for [StepVjp::step_vjp].
+    fn step_vjp2(
+        &mut self,
+        end: &Self::State,
+        lambda: &mut Self::State,
+        mu: &mut Self::State,
+        p_bar: &mut Eqn::V,
+        p_bar2: &mut Eqn::V,
+    ) -> Result<(), DiffsolError> {
+        self.check_step_differentiable()?;
+        let (step, mut work) = self
+            .rk
+            .vjp2_check_inputs(end, (lambda, p_bar), (mu, p_bar2))?;
+        self.rk.vjp_start(step, lambda, p_bar);
+        self.rk.vjp_start(step, mu, p_bar2);
+        for i in (1..self.rk.tableau().s()).rev() {
+            self.rk.vjp_stage_value(i, end);
+            self.rk.vjp_stage_rhs(i, lambda);
+            self.rk.vjp_stage_inputs(i, step, lambda, p_bar);
+            self.rk
+                .vjp2_stage_forcing(i, step, end, lambda, (&mut *mu, &mut *p_bar2), &mut work);
+            self.rk.vjp_stage_rhs(i, mu);
+            self.rk.vjp_stage_inputs(i, step, mu, p_bar2);
+        }
+        self.rk.vjp_finish(step, lambda);
+        self.rk.vjp_finish(step, mu);
+        self.rk.vjp2_work = Some(work);
+        Ok(())
     }
 }
 

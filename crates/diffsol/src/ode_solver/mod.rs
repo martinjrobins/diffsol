@@ -31,6 +31,7 @@ pub mod solution;
 mod staged_resets_tests;
 pub mod state;
 pub mod step_ad;
+pub mod step_ad2;
 pub mod tableau;
 
 use serde::Serialize;

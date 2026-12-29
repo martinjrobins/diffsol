@@ -609,6 +609,12 @@ where
         }
     }
 
+    /// Whether `s` has the shape of the forward sensitivities of this problem.
+    pub(crate) fn is_sens_shape(&self, s: &Eqn::V) -> bool {
+        s.len() == self.eqn.rhs().nstates()
+            && s.context().nbatch() == self.context().nbatch() * self.nsens_directions()
+    }
+
     /// The pairs of sensitivity directions for the second-order forward sensitivities:
     /// [`Self::sens_pairs`], or every pair `(k, l)` with `k <= l` if it is `None`.
     pub fn sens2_pairs(&self) -> Vec<(usize, usize)> {

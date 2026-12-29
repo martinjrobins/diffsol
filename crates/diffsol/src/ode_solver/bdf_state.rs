@@ -23,6 +23,8 @@ pub(crate) struct BdfStepRecord<T> {
     pub(crate) h_end: T,
     /// Whether the step started from a first-order initialisation of `diff` from `(y, dy)`.
     pub(crate) from_init: bool,
+    /// Whether the step also solved the augmented state `s`.
+    pub(crate) with_aug: bool,
 }
 
 /// State container for the BDF integrator. For the common state API use `as_ref` and `as_mut` methods.
@@ -302,43 +304,22 @@ where
         }
     }
 
-    /// Builds the new state directly, rather than cloning this one only to replace every vector
-    /// and matrix, and keeps the step data and the history flags.
     fn zeros_like_with_directions(&self, ndirections: usize) -> Result<Self, DiffsolError> {
-        let v = |v: &V| zeros_with_directions(v, ndirections);
-        let m = |m: &M| zeros_mat_with_directions(m, ndirections);
+        let y = zeros_with_directions(&self.y, ndirections)?;
+        let empty = Self::new_empty(y.context().clone());
         Ok(Self {
             order: self.order,
-            diff: m(&self.diff)?,
-            sdiff: m(&self.sdiff)?,
-            gdiff: m(&self.gdiff)?,
-            sgdiff: m(&self.sgdiff)?,
-            s2diff: m(&self.s2diff)?,
-            sg2diff: m(&self.sg2diff)?,
-            y: v(&self.y)?,
-            dy: v(&self.dy)?,
-            g: v(&self.g)?,
-            dg: v(&self.dg)?,
-            s: v(&self.s)?,
-            ds: v(&self.ds)?,
-            sg: v(&self.sg)?,
-            dsg: v(&self.dsg)?,
-            s2: v(&self.s2)?,
-            ds2: v(&self.ds2)?,
-            sg2: v(&self.sg2)?,
-            dsg2: v(&self.dsg2)?,
+            diff: zeros_mat_with_directions(&self.diff, ndirections)?,
+            y,
+            dy: zeros_with_directions(&self.dy, ndirections)?,
             t: self.t,
             h: self.h,
             diff_initialised: self.diff_initialised,
-            sdiff_initialised: self.sdiff_initialised,
-            gdiff_initialised: self.gdiff_initialised,
-            sgdiff_initialised: self.sgdiff_initialised,
-            s2diff_initialised: self.s2diff_initialised,
-            sg2diff_initialised: self.sg2diff_initialised,
             last_step: self.last_step,
             h_init: self.h_init,
             n_equal_steps: self.n_equal_steps,
             prev_error_norm: self.prev_error_norm,
+            ..empty
         })
     }
 

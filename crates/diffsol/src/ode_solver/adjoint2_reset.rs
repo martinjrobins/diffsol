@@ -49,8 +49,7 @@ fn check_forward_sens<Eqn: OdeEquations>(
     problem: &OdeSolverProblem<Eqn>,
     fwd: &StateRef<'_, Eqn::V>,
 ) -> Result<(), DiffsolError> {
-    let nlanes = problem.context().nbatch() * problem.nsens_directions();
-    if fwd.s.len() != fwd.y.len() || fwd.s.context().nbatch() != nlanes {
+    if !problem.is_sens_shape(fwd.s) {
         return Err(ode_solver_error!(
             Other,
             "The checkpoints do not hold the forward sensitivities at the reset"

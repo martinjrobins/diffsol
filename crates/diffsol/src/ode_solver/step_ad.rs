@@ -38,16 +38,19 @@
 //! steps to be those of a run without them, as long as no sensitivity solve fails. For a
 //! Jacobian-vector product in chosen directions, instead of one sensitivity for each parameter, give
 //! the directions with [crate::OdeBuilder::sens_seed].
+//!
+//! For second derivatives, see [crate::StepVjp2].
 
 use crate::linear_solver::solve_with_matrix;
 use crate::ode_equations::one_sided_time_derivative;
 use crate::ode_solver::state::consistent_derivative_matrix;
 use crate::{
     error::{DiffsolError, OdeSolverError},
-    ode_solver_error, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
+    ode_solver_error, scale, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, LinearOp, Matrix, MatrixCommon, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsImplicitAdjoint, OdeSolverMethod,
-    OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
+    NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquations, OdeEquationsImplicitAdjoint,
+    OdeSolverMethod, OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, Vector,
+    VectorIndex, VectorViewMut,
 };
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, SubAssign};
@@ -59,13 +62,24 @@ use std::ops::{AddAssign, SubAssign};
 /// `S` is the state type of the solver that made it, which must also do the backward pass.
 #[derive(Clone)]
 pub struct DenseVjpTape<V: Vector, S> {
-    start: S,
-    checkpoints: Vec<S>,
-    t_eval: Vec<V::T>,
-    /// for each time of `t_eval`: (the number of checkpoints when it was reached, y(t_i) if the
-    /// model has an output function)
-    records: Vec<(usize, Option<V>)>,
-    starts_at_t0: bool,
+    pub(crate) start: S,
+    pub(crate) checkpoints: Vec<S>,
+    pub(crate) t_eval: Vec<V::T>,
+    /// for each time of `t_eval`
+    pub(crate) records: Vec<TapeRecord<V>>,
+    pub(crate) starts_at_t0: bool,
+}
+
+/// What a [DenseVjpTape] keeps for a time `t_i`.
+#[derive(Clone)]
+pub(crate) struct TapeRecord<V> {
+    /// the number of checkpoints when `t_i` was reached
+    pub(crate) nsteps: usize,
+    /// `y(t_i)`, if the model has an output function
+    pub(crate) y: Option<V>,
+    /// the forward sensitivities at `t_i`, if the model has an output function and the tape is
+    /// from [crate::StepVjp2::solve_dense_vjp2_fwd]
+    pub(crate) s: Option<V>,
 }
 
 impl<V: Vector, S> DenseVjpTape<V, S> {
@@ -228,85 +242,19 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         Eqn::V: DefaultDenseMatrix,
         Self: Sized,
     {
-        if t_eval.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(ode_solver_error!(
-                Other,
-                "t_eval should be in increasing order"
-            ));
-        }
-        let start = self.state_clone();
-        let start_t = start.as_ref().t;
-        if t_eval.first().is_some_and(|t| *t < start_t) {
-            return Err(ode_solver_error!(
-                Other,
-                "t_eval should not start before the solver's current time"
-            ));
-        }
-
         let problem = self.problem();
-        if problem.integrate_out {
-            return Err(ode_solver_error!(
-                Other,
-                "solve_dense_vjp does not support integrating the output"
-            ));
-        }
-        let starts_at_t0 = start_t == problem.t0;
         let eqn = &problem.eqn;
-        let nstates = eqn.rhs().nstates();
-        let nout = eqn.out().map(|o| o.nout()).unwrap_or(nstates);
-        let state_ctx = start.as_ref().y.context().clone();
-
-        // a checkpoint after every step, and u(t_i), interpolated within the step that reached it
-        let mut checkpoints = Vec::new();
-        let mut records = Vec::with_capacity(t_eval.len());
+        let nout = eqn.nout();
+        let state_ctx = self.state().y.context().clone();
         let mut ys = state_ctx.dense_mat_zeros::<Eqn::V>(nout, t_eval.len());
-        let mut u = Eqn::V::zeros(nout, state_ctx.clone());
-        let mut eval = |i: usize, t: Eqn::T, y: &Eqn::V, n: usize| {
+        let mut u = Eqn::V::zeros(nout, state_ctx);
+        let tape = dense_forward_pass(self, t_eval, false, |i, t, y, _s| {
             match eqn.out() {
                 Some(out) => out.call_inplace(y, t, &mut u),
                 None => u.copy_from(y),
             }
             ys.column_mut(i).copy_from(&u);
-            records.push((n, eqn.out().map(|_| y.clone())));
-        };
-        let mut col = 0;
-        while col < t_eval.len() && t_eval[col] <= start_t {
-            eval(col, t_eval[col], start.as_ref().y, 0);
-            col += 1;
-        }
-        if col < t_eval.len() {
-            // stop only at the last time, to take the steps of solve_dense
-            self.set_stop_time(t_eval[t_eval.len() - 1])?;
-            let mut y = Eqn::V::zeros(nstates, state_ctx.clone());
-            loop {
-                let reason = self.step()?;
-                if let OdeSolverStopReason::RootFound(..) = reason {
-                    return Err(ode_solver_error!(
-                        Other,
-                        "solve_dense_vjp does not support roots"
-                    ));
-                }
-                checkpoints.push(self.state_clone());
-                // the times this step reached, as solve_dense writes them out
-                while col < t_eval.len() && t_eval[col] <= self.state().t {
-                    let t = t_eval[col];
-                    self.interpolate_inplace(t, &mut y)?;
-                    eval(col, t, &y, checkpoints.len());
-                    col += 1;
-                }
-                if let OdeSolverStopReason::TstopReached = reason {
-                    assert!(col == t_eval.len(), "Solver reached stop time before consuming all t_eval points, this should not happen");
-                    break;
-                }
-            }
-        }
-        let tape = DenseVjpTape {
-            start,
-            checkpoints,
-            t_eval: t_eval.to_vec(),
-            records,
-            starts_at_t0,
-        };
+        })?;
         Ok((ys, tape))
     }
 
@@ -349,30 +297,11 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         let problem = self.problem();
         let eqn = &problem.eqn;
         let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
-        let nout = eqn.out().map(|o| o.nout()).unwrap_or(nstates);
-        if dgdu_eval.nrows() != nout || dgdu_eval.ncols() != tape.t_eval.len() {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "dgdu_eval should have {nout} rows and {} columns, got {} rows and {} columns",
-                    tape.t_eval.len(),
-                    dgdu_eval.nrows(),
-                    dgdu_eval.ncols()
-                )
-            ));
-        }
+        let nout = eqn.nout();
         let state_lanes = tape.start.as_ref().y.context().nbatch();
+        let ndirections =
+            check_dense_cotangent("dgdu_eval", dgdu_eval, nout, tape.t_eval.len(), state_lanes)?;
         let ctx = dgdu_eval.context().clone();
-        let lanes = ctx.nbatch();
-        if lanes == 0 || !lanes.is_multiple_of(state_lanes) {
-            return Err(ode_solver_error!(
-                Other,
-                format!(
-                    "dgdu_eval should have a multiple of {state_lanes} lanes (the lanes of the state), got {lanes}"
-                )
-            ));
-        }
-        let ndirections = lanes / state_lanes;
 
         // pull the cotangent back through the steps, adding dg_i/dy through the interpolation
         // of y(t_i) to the step that reached t_i
@@ -405,16 +334,16 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         let mut p_bar_steps = Eqn::V::zeros(nparams, ctx.clone());
         let mut dgdu_i = Eqn::V::zeros(nout, ctx.clone());
         for (k, checkpoint) in tape.checkpoints.iter().enumerate().rev() {
-            while let Some((i, ((_, y_i), t))) = records.next_if(|(_, ((n, _), _))| *n == k + 1) {
+            while let Some((i, (record, t))) = records.next_if(|(_, (r, _))| r.nsteps == k + 1) {
                 dgdu_i.copy_from_view(&dgdu_eval.column(i));
-                dgdy(*t, y_i, &dgdu_i, &mut y_bar);
+                dgdy(*t, &record.y, &dgdu_i, &mut y_bar);
                 self.interpolate_vjp(checkpoint, *t, &y_bar, &mut cot)?;
             }
             self.step_vjp(checkpoint, &mut cot, &mut p_bar_steps)?;
         }
-        for (i, ((_, y_i), t)) in records {
+        for (i, (record, t)) in records {
             dgdu_i.copy_from_view(&dgdu_eval.column(i));
-            dgdy(*t, y_i, &dgdu_i, &mut y_bar);
+            dgdy(*t, &record.y, &dgdu_i, &mut y_bar);
             cot.as_mut().y.add_assign(&y_bar);
         }
         p_bar.add_assign(&p_bar_steps);
@@ -448,136 +377,335 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     where
         Eqn::M: DefaultSolver,
     {
-        let problem = self.problem();
-        if start.as_ref().t != problem.t0 {
+        let init = InitialStateVjp::new(self.problem(), start)?;
+        if let Some(mu) = init.derivative_adjoint(cotangent)? {
+            init.pull_derivative(&mu, cotangent, p_bar);
+        }
+        let lambda = init.residual_adjoint(cotangent)?;
+        init.pull_residual(&lambda, cotangent, p_bar);
+        init.pull_init(cotangent, p_bar);
+        Ok(())
+    }
+}
+
+/// Take the steps of [StepVjp::solve_dense_vjp_fwd] and return their tape, with
+/// `on_time(i, t_i, y, s)` called for each time `t_i` of `t_eval`. `s` holds the forward
+/// sensitivities at `t_i` if `with_sens`.
+pub(crate) fn dense_forward_pass<'a, Eqn, S>(
+    solver: &mut S,
+    t_eval: &[Eqn::T],
+    with_sens: bool,
+    mut on_time: impl FnMut(usize, Eqn::T, &Eqn::V, Option<&Eqn::V>),
+) -> Result<DenseVjpTape<Eqn::V, S::State>, DiffsolError>
+where
+    Eqn: OdeEquationsImplicitAdjoint + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    if t_eval.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(ode_solver_error!(
+            Other,
+            "t_eval should be in increasing order"
+        ));
+    }
+    let start = solver.state_clone();
+    let start_t = start.as_ref().t;
+    if t_eval.first().is_some_and(|t| *t < start_t) {
+        return Err(ode_solver_error!(
+            Other,
+            "t_eval should not start before the solver's current time"
+        ));
+    }
+    if solver.problem().integrate_out {
+        return Err(ode_solver_error!(
+            Other,
+            "the discrete adjoint does not support integrating the output"
+        ));
+    }
+
+    let has_out = solver.problem().eqn.out().is_some();
+    let mut records = Vec::with_capacity(t_eval.len());
+    let mut on_time = |i: usize, y: &Eqn::V, s: Option<&Eqn::V>, nsteps: usize| {
+        on_time(i, t_eval[i], y, s);
+        records.push(TapeRecord {
+            nsteps,
+            y: has_out.then(|| y.clone()),
+            s: s.filter(|_| has_out).cloned(),
+        });
+    };
+    let mut checkpoints = Vec::new();
+    let mut col = 0;
+    while col < t_eval.len() && t_eval[col] <= start_t {
+        let state = start.as_ref();
+        on_time(col, state.y, with_sens.then_some(state.s), 0);
+        col += 1;
+    }
+    if col < t_eval.len() {
+        // stop only at the last time, to take the steps of solve_dense
+        solver.set_stop_time(t_eval[t_eval.len() - 1])?;
+        let mut y = start.as_ref().y.clone();
+        let mut s = with_sens.then(|| start.as_ref().s.clone());
+        loop {
+            let reason = solver.step()?;
+            if let OdeSolverStopReason::RootFound(..) = reason {
+                return Err(ode_solver_error!(
+                    Other,
+                    "the discrete adjoint does not support roots"
+                ));
+            }
+            checkpoints.push(solver.state_clone());
+            // the times this step reached, as solve_dense writes them out
+            while col < t_eval.len() && t_eval[col] <= solver.state().t {
+                let t = t_eval[col];
+                solver.interpolate_inplace(t, &mut y)?;
+                if let Some(s) = s.as_mut() {
+                    solver.interpolate_sens_inplace(t, s)?;
+                }
+                on_time(col, &y, s.as_ref(), checkpoints.len());
+                col += 1;
+            }
+            if let OdeSolverStopReason::TstopReached = reason {
+                assert!(col == t_eval.len(), "Solver reached stop time before consuming all t_eval points, this should not happen");
+                break;
+            }
+        }
+    }
+    Ok(DenseVjpTape {
+        starts_at_t0: start_t == solver.problem().t0,
+        start,
+        checkpoints,
+        t_eval: t_eval.to_vec(),
+        records,
+    })
+}
+
+/// Check that `eval`, the cotangent `name` of a dense solution, is `nout x nt` and has a whole
+/// number of lanes for each of the `base_lanes` lanes it belongs to, and return that number.
+pub(crate) fn check_dense_cotangent<M: Matrix>(
+    name: &str,
+    eval: &M,
+    nout: usize,
+    nt: usize,
+    base_lanes: usize,
+) -> Result<usize, DiffsolError> {
+    if eval.nrows() != nout || eval.ncols() != nt {
+        return Err(ode_solver_error!(
+            Other,
+            format!(
+                "{name} should have {nout} rows and {nt} columns, got {} rows and {} columns",
+                eval.nrows(),
+                eval.ncols()
+            )
+        ));
+    }
+    let lanes = eval.context().nbatch();
+    if lanes == 0 || !lanes.is_multiple_of(base_lanes) {
+        return Err(ode_solver_error!(
+            Other,
+            format!(
+                "{name} should have a multiple of {base_lanes} lanes (the lanes of the state), got {lanes}"
+            )
+        ));
+    }
+    Ok(lanes / base_lanes)
+}
+
+/// The parts of [StepVjp::initial_state_vjp], in the order they are used: the time derivative of
+/// a state with algebraic parts ([Self::derivative_adjoint], [Self::pull_derivative]), the
+/// residual `f(y) - M dy` ([Self::residual_adjoint], [Self::pull_residual]), and the init operator
+/// ([Self::pull_init]). [crate::StepVjp2::initial_state_vjp2] adds the second-order terms between
+/// them.
+pub(crate) struct InitialStateVjp<'e, Eqn: OdeEquations> {
+    eqn: &'e Eqn,
+    pub(crate) y0: &'e Eqn::V,
+    pub(crate) dy0: &'e Eqn::V,
+    pub(crate) t0: Eqn::T,
+    mass: Option<InitialMass<Eqn::M>>,
+}
+
+/// The mass matrix, its algebraic and differential indices, and with algebraic states the rhs
+/// Jacobian at the initial state.
+struct InitialMass<M: Matrix> {
+    mass: M,
+    algebraic: <M::V as Vector>::Index,
+    differential: <M::V as Vector>::Index,
+    jac: Option<M>,
+}
+
+impl<'e, Eqn> InitialStateVjp<'e, Eqn>
+where
+    Eqn: OdeEquationsImplicitAdjoint,
+    Eqn::M: DefaultSolver,
+{
+    /// Fails if `start` is not at the problem's initial time.
+    pub(crate) fn new<S: OdeSolverState<Eqn::V>>(
+        problem: &'e OdeSolverProblem<Eqn>,
+        start: &'e S,
+    ) -> Result<Self, DiffsolError> {
+        let start = start.as_ref();
+        if start.t != problem.t0 {
             return Err(ode_solver_error!(
                 Other,
-                "initial_state_vjp needs the state at the problem's initial time"
+                "the derivative of the initial state needs the state at the problem's initial time"
             ));
         }
         let eqn = &problem.eqn;
-        let (y0, t0) = (start.as_ref().y, start.as_ref().t);
-        let ctx = cotangent.as_ref().y.context().clone();
-        let rhs = eqn.rhs();
-        let mut tmp_nstates = Eqn::V::zeros(rhs.nstates(), ctx.clone());
-        let mut tmp_nparams = Eqn::V::zeros(rhs.nparams(), ctx.clone());
-
-        let algebraic = eqn.mass().map(|mass| {
-            let mass = mass.matrix(t0);
+        let mass = eqn.mass().map(|mass| {
+            let mass = mass.matrix(start.t);
             let (algebraic, differential) = mass.partition_indices_by_zero_diagonal();
-            (mass, algebraic, differential)
+            let jac = (!algebraic.is_empty()).then(|| eqn.rhs().jacobian(start.y, start.t));
+            InitialMass {
+                jac,
+                mass,
+                algebraic,
+                differential,
+            }
         });
-        if let Some((mass, algebraic, differential)) = algebraic
-            .as_ref()
-            .filter(|(_, algebraic, _)| !algebraic.is_empty())
-        {
-            // with algebraic states, the consistent initialisation solves A dy = b, with
-            //   A = [M_dd 0; f_ad f_aa] and b = (f_d(y); -f_a,t(y))
-            // (see StateRefMut::set_consistent). With mu = A^{-T} dy_bar and the residual
-            // r(y, p) = b - A dy at constant dy, the cotangents are y_bar += r_y^T mu and
-            // p_bar += r_p^T mu, where
-            //   r_d = f_d - M_dd dy_d: r_y^T mu_d = f_y^T mu_d (mu_d is mu with zero algebraic
-            //     rows), and the same for p with f_p
-            //   r_a = -(f_a,y dy + f_a,t): r_y^T mu_a = -d/de [f_y(y + e dy, t + e)^T mu_a],
-            //     because the second derivatives are symmetric, and the same for p with f_p
-            // dy_bar is then used up: the algebraic y below is found with dy_bar = 0
-            let one = Eqn::T::one();
-            let jac = rhs.jacobian(y0, t0);
-            let a = consistent_derivative_matrix(mass, &jac, algebraic);
-            let mut mu = cotangent.as_ref().dy.clone();
-            solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&a, &mut mu, true)?;
-            let mut mu_d = mu.clone();
-            mu_d.assign_at_indices(algebraic, Eqn::T::zero());
-            let mut mu_a = mu;
-            mu_a.assign_at_indices(differential, Eqn::T::zero());
-
-            // the rhs operators give -f_y^T mu_d and -f_p^T mu_d
-            rhs.jac_transpose_mul_inplace(y0, t0, &mu_d, &mut tmp_nstates);
-            rhs.sens_transpose_mul_inplace(y0, t0, &mu_d, &mut tmp_nparams);
-            cotangent.as_mut().y.sub_assign(&tmp_nstates);
-            p_bar.sub_assign(&tmp_nparams);
-
-            // -d/de [f_y^T mu_a] is the derivative of the rhs operators along (dy, 1)
-            let dy0 = start.as_ref().dy;
-            let mut y_eps = y0.clone();
-            let mut d_y = Eqn::V::zeros(rhs.nstates(), ctx.clone());
-            one_sided_time_derivative(t0, one, &mut d_y, &mut tmp_nstates, |c, out| {
-                y_eps.copy_from(y0);
-                y_eps.axpy(c, dy0, one);
-                rhs.jac_transpose_mul_inplace(&y_eps, t0 + c, &mu_a, out);
-            });
-            let mut d_p = Eqn::V::zeros(rhs.nparams(), ctx.clone());
-            one_sided_time_derivative(t0, one, &mut d_p, &mut tmp_nparams, |c, out| {
-                y_eps.copy_from(y0);
-                y_eps.axpy(c, dy0, one);
-                rhs.sens_transpose_mul_inplace(&y_eps, t0 + c, &mu_a, out);
-            });
-            cotangent.as_mut().y.add_assign(&d_y);
-            p_bar.add_assign(&d_p);
-            cotangent.as_mut().dy.fill(Eqn::T::zero());
-        }
-
-        // lambda, the cotangent of the residual f(y) - M dy of the initialisation
-        let lambda = match algebraic {
-            Some((mass, algebraic, _)) if algebraic.is_empty() => {
-                // M dy = f(y), so lambda = M^{-T} dy_bar
-                let mut lambda = cotangent.as_ref().dy.clone();
-                solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&mass, &mut lambda, true)?;
-                lambda
-            }
-            Some((mass, algebraic, differential)) => {
-                // the consistent initialisation solves for w = (dy_d, y_a) from
-                //   R(w) = (f_d(y) - M_dd dy_d, f_a(y)) = 0
-                // (dy_bar is 0 here: the cotangent of dy is used up above), so with
-                // J_w^T lambda = -w_bar, where
-                //   J_w^T = [-M_dd^T, 0; f_dv^T, f_av^T]:
-                //   lambda_d = M_dd^{-T} dy_bar_d
-                //   lambda_a = -f_av^{-T} (y_bar_a + f_dv^T lambda_d)
-                let mut lambda_d = Eqn::V::zeros(differential.len(), ctx.clone());
-                lambda_d.gather(cotangent.as_ref().dy, &differential);
-                let [(m_dd, _), _, _, _] = mass.split(&algebraic);
-                solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&m_dd, &mut lambda_d, true)?;
-
-                // -f_dv^T lambda_d, in the algebraic rows of -f_y^T (lambda_d, 0)
-                let mut lambda = Eqn::V::zeros(rhs.nstates(), ctx.clone());
-                lambda_d.scatter(&differential, &mut lambda);
-                rhs.jac_transpose_mul_inplace(y0, t0, &lambda, &mut tmp_nstates);
-                let mut lambda_a = Eqn::V::zeros(algebraic.len(), ctx.clone());
-                lambda_a.gather(&tmp_nstates, &algebraic);
-                let mut y_bar_a = Eqn::V::zeros(algebraic.len(), ctx.clone());
-                y_bar_a.gather(cotangent.as_ref().y, &algebraic);
-                lambda_a.sub_assign(&y_bar_a);
-                let [_, _, _, (f_av, _)] = rhs.jacobian(y0, t0).split(&algebraic);
-                solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&f_av, &mut lambda_a, true)?;
-                lambda_a.scatter(&algebraic, &mut lambda);
-                // y_a is solved for, so its initial value does not matter
-                cotangent
-                    .as_mut()
-                    .y
-                    .assign_at_indices(&algebraic, Eqn::T::zero());
-                lambda
-            }
-            // dy = f(y)
-            _ => cotangent.as_ref().dy.clone(),
-        };
-        // the rhs operators give -f_y^T lambda and -f_p^T lambda
-        rhs.jac_transpose_mul_inplace(y0, t0, &lambda, &mut tmp_nstates);
-        rhs.sens_transpose_mul_inplace(y0, t0, &lambda, &mut tmp_nparams);
-        p_bar.sub_assign(&tmp_nparams);
-        let cot_y = cotangent.as_mut().y;
-        cot_y.sub_assign(&tmp_nstates);
-        if let Some(algebraic) = eqn
-            .mass()
-            .map(|m| m.matrix(t0).partition_indices_by_zero_diagonal().0)
-        {
-            cot_y.assign_at_indices(&algebraic, Eqn::T::zero());
-        }
-        // the init operator gives -y0_p^T v
-        eqn.init()
-            .sens_transpose_mul_inplace(t0, cot_y, &mut tmp_nparams);
-        p_bar.sub_assign(&tmp_nparams);
-        Ok(())
+        Ok(Self {
+            eqn,
+            y0: start.y,
+            dy0: start.dy,
+            t0: start.t,
+            mass,
+        })
     }
+
+    /// With algebraic states, the consistent initialisation solves `A dy = b`, with
+    /// ```text
+    /// A = [M_dd 0; f_ad f_aa] and b = (f_d(y); -f_a,t(y))
+    /// ```
+    /// (see [crate::StateRefMut::set_consistent]). This gives `mu = A^{-T} dy_bar`, as its
+    /// differential and its algebraic part (each with zeros in the other rows), or `None` with no
+    /// algebraic states.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn derivative_adjoint<S: OdeSolverState<Eqn::V>>(
+        &self,
+        c: &S,
+    ) -> Result<Option<(Eqn::V, Eqn::V)>, DiffsolError> {
+        let Some((m, jac)) = self.mass.as_ref().and_then(|m| Some((m, m.jac.as_ref()?))) else {
+            return Ok(None);
+        };
+        let a = consistent_derivative_matrix(&m.mass, jac, &m.algebraic);
+        let mut mu = c.as_ref().dy.clone();
+        solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&a, &mut mu, true)?;
+        let mut mu_d = mu.clone();
+        mu_d.assign_at_indices(&m.algebraic, Eqn::T::zero());
+        let mut mu_a = mu;
+        mu_a.assign_at_indices(&m.differential, Eqn::T::zero());
+        Ok(Some((mu_d, mu_a)))
+    }
+
+    /// Pull `mu` of [Self::derivative_adjoint] back to `y` and the parameters, which uses up the
+    /// cotangent of `dy`. With the residual `r(y, p) = b - A dy` at constant `dy`, the cotangents
+    /// are `y_bar += r_y^T mu` and `p_bar += r_p^T mu`, where
+    /// ```text
+    /// r_d = f_d - M_dd dy_d: r_y^T mu_d = f_y^T mu_d (mu_d is mu with zero algebraic rows), and
+    ///   the same for p with f_p
+    /// r_a = -(f_a,y dy + f_a,t): r_y^T mu_a = -d/de [f_y(y + e dy, t + e)^T mu_a], because the
+    ///   second derivatives are symmetric, and the same for p with f_p
+    /// ```
+    pub(crate) fn pull_derivative<S: OdeSolverState<Eqn::V>>(
+        &self,
+        (mu_d, mu_a): &(Eqn::V, Eqn::V),
+        c: &mut S,
+        p_bar: &mut Eqn::V,
+    ) {
+        let rhs = self.eqn.rhs();
+        pull_op(&rhs, self.y0, self.t0, mu_d, c.as_mut().y, p_bar);
+        // -d/de [f_y^T mu_a] is the derivative of the rhs operators along (dy, 1)
+        self.add_time_derivative(c.as_mut().y, |y, _, t, out| {
+            rhs.jac_transpose_mul_inplace(y, t, mu_a, out)
+        });
+        self.add_time_derivative(p_bar, |y, _, t, out| {
+            rhs.sens_transpose_mul_inplace(y, t, mu_a, out)
+        });
+        c.as_mut().dy.fill(Eqn::T::zero());
+    }
+
+    /// Add `d/de eval(y0 + e dy0, e, t0 + e)` to `out`.
+    pub(crate) fn add_time_derivative(
+        &self,
+        out: &mut Eqn::V,
+        mut eval: impl FnMut(&Eqn::V, Eqn::T, Eqn::T, &mut Eqn::V),
+    ) {
+        let one = Eqn::T::one();
+        let mut y_eps = self.y0.clone();
+        let mut d = Eqn::V::zeros(out.len(), out.context().clone());
+        let mut tmp = d.clone();
+        one_sided_time_derivative(self.t0, one, &mut d, &mut tmp, |e, r| {
+            y_eps.copy_from(self.y0);
+            y_eps.axpy(e, self.dy0, one);
+            eval(&y_eps, e, self.t0 + e, r);
+        });
+        out.add_assign(&d);
+    }
+
+    /// The cotangent `lambda` of the residual `f(y) - M dy` of the initialisation, once
+    /// [Self::pull_derivative] has used up the cotangent of `dy` of a state with algebraic parts.
+    pub(crate) fn residual_adjoint<S: OdeSolverState<Eqn::V>>(
+        &self,
+        c: &S,
+    ) -> Result<Eqn::V, DiffsolError> {
+        let c = c.as_ref();
+        let Some(m) = self.mass.as_ref() else {
+            // dy = f(y)
+            return Ok(c.dy.clone());
+        };
+        let Some(jac) = m.jac.as_ref() else {
+            // M dy = f(y), so lambda = M^{-T} dy_bar
+            let mut lambda = c.dy.clone();
+            solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&m.mass, &mut lambda, true)?;
+            return Ok(lambda);
+        };
+        // the algebraic y is solved for from f_a(y) = 0, and dy_bar = 0, so
+        //   lambda_d = 0 and lambda_a = -f_aa^{-T} y_bar_a
+        let mut lambda_a = Eqn::V::zeros(m.algebraic.len(), c.y.context().clone());
+        lambda_a.gather(c.y, &m.algebraic);
+        lambda_a *= scale(-Eqn::T::one());
+        let [_, _, _, (f_aa, _)] = jac.split(&m.algebraic);
+        solve_with_matrix::<<Eqn::M as DefaultSolver>::LS, _>(&f_aa, &mut lambda_a, true)?;
+        let mut lambda = Eqn::V::zeros(c.y.len(), c.y.context().clone());
+        lambda_a.scatter(&m.algebraic, &mut lambda);
+        Ok(lambda)
+    }
+
+    /// Pull `lambda` of [Self::residual_adjoint] back to `y` and the parameters.
+    pub(crate) fn pull_residual<S: OdeSolverState<Eqn::V>>(
+        &self,
+        lambda: &Eqn::V,
+        c: &mut S,
+        p_bar: &mut Eqn::V,
+    ) {
+        let y_bar = c.as_mut().y;
+        pull_op(&self.eqn.rhs(), self.y0, self.t0, lambda, y_bar, p_bar);
+        // the algebraic y is solved for, so its initial value does not matter
+        if let Some(m) = self.mass.as_ref() {
+            y_bar.assign_at_indices(&m.algebraic, Eqn::T::zero());
+        }
+    }
+
+    /// Pull the cotangent of `y` back through the init operator.
+    pub(crate) fn pull_init<S: OdeSolverState<Eqn::V>>(&self, c: &S, p_bar: &mut Eqn::V) {
+        // the init operator gives -y0_p^T v
+        let mut tmp_p = Eqn::V::zeros(p_bar.len(), p_bar.context().clone());
+        self.eqn
+            .init()
+            .sens_transpose_mul_inplace(self.t0, c.as_ref().y, &mut tmp_p);
+        p_bar.sub_assign(&tmp_p);
+    }
+}
+
+/// Pull `w` back through `op`: `y_bar += op_y^T w` and `p_bar += op_p^T w`.
+pub(crate) fn pull_op<O>(op: &O, y: &O::V, t: O::T, w: &O::V, y_bar: &mut O::V, p_bar: &mut O::V)
+where
+    O: NonLinearOpAdjoint + NonLinearOpSensAdjoint,
+{
+    let mut tmp = O::V::zeros(y_bar.len(), y_bar.context().clone());
+    let mut tmp_p = O::V::zeros(p_bar.len(), p_bar.context().clone());
+    // the operators give the negated transposes
+    op.jac_transpose_mul_inplace(y, t, w, &mut tmp);
+    op.sens_transpose_mul_inplace(y, t, w, &mut tmp_p);
+    y_bar.sub_assign(&tmp);
+    p_bar.sub_assign(&tmp_p);
 }
 
 /// Check the inputs of a [StepVjp::step_vjp] or [StepVjp::interpolate_vjp], with the states

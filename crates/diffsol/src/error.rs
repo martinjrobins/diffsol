@@ -68,6 +68,8 @@ pub enum OdeSolverError {
     SensitivitySolveFailed,
     #[error("No step has been taken to differentiate")]
     NoStepToDifferentiate,
+    #[error("Second-order step derivatives need a step with forward sensitivities")]
+    NoStepSensitivities,
     #[error("Step derivatives need the main equations to be integrated")]
     StepDifferentiationNotSupported,
     #[error(

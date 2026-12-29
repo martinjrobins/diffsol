@@ -5,6 +5,12 @@
 //! the model's reference times (or the given times for a model with no reference solution).
 //! For comparison, `<name>_forward` measures the loss alone: a plain dense solve to the same
 //! times, without checkpoints or derivatives.
+//!
+//! The `_hess` groups measure the Hessian of the same loss, along one direction for each
+//! parameter: by the forward second-order sensitivities (`<name>_sens2`), the continuous
+//! second-order adjoint (`<name>_adjoint2`) and `StepVjp2::solve_dense_vjp2`
+//! (`<name>_step_vjp2`). The methods use the same tolerances, which does not mean that their
+//! errors are the same.
 
 use std::time::Duration;
 
@@ -15,12 +21,17 @@ use diffsol::{
     error::DiffsolError,
     ode_equations::test_models::{
         exponential_decay::exponential_decay_problem_adjoint,
-        hessian_models::{model_problem, HessModel, LogisticDaeReset, LogisticReset},
+        hessian_models::{
+            model_problem, HessModel, Logistic, LogisticDaeReset, LogisticReset, ModelEqn,
+            Robertson,
+        },
         robertson::robertson_adjoint,
         robertson_ode::robertson_ode,
     },
-    AdjointOdeSolverMethod, CheckpointingPath, DenseMatrix, MatrixCommon, NalgebraLU, NalgebraMat,
-    NalgebraVec, OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverState, StepVjp, Vector,
+    Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, CheckpointingPath, Context, DenseMatrix,
+    Matrix, MatrixCommon, NalgebraLU, NalgebraMat, NalgebraVec, OdeEquationsImplicitAdjoint,
+    OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
+    Sensitivities2OdeSolverMethod, SensitivitiesOdeSolverMethod, StepVjp, StepVjp2, Vector,
     VectorView,
 };
 
@@ -37,6 +48,13 @@ const RESET_P: [f64; 3] = [2.0, 2.0, 1.0];
 const RESET_TOL: f64 = 1e-8;
 /// The times of the loss: the forward solves apply two resets before the last time.
 const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
+
+/// The parameters `(r, k, y0)` and the times of the loss of the logistic model with no resets.
+const LOGISTIC_P: [f64; 3] = [1.3, 2.0, 0.4];
+const LOGISTIC_T_EVAL: [f64; 3] = [0.33, 1.0, 2.0];
+/// The parameters and the times of the loss of the Robertson models with second derivatives.
+const ROBERTSON_P: [f64; 3] = [0.04, 1e4, 3e7];
+const ROBERTSON_T_EVAL: [f64; 4] = [0.4, 4.0, 40.0, 400.0];
 
 /// `g += 1/2 |u|^2`, in every lane
 fn half_squares(_i: usize, _t: f64, u: &V, g: &mut V) {
@@ -86,6 +104,56 @@ where
     S: StepVjp<'a, Eqn>,
 {
     Ok(solver.solve_dense_vjp(t_eval, 1, half_squares, identity)?.1)
+}
+
+/// The solve for the first- and second-order sensitivities of the outputs. The sums over the times
+/// that give the Hessian of the loss are not included: their cost is negligible.
+fn hess_sens2<'a, Eqn, S>(t_eval: &[f64], mut solver: S) -> Result<Vec<M>, DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64, V = V, M = M> + 'a,
+    S: Sensitivities2OdeSolverMethod<'a, Eqn>,
+{
+    Ok(solver.solve_dense_second_order_sensitivities(t_eval)?.2)
+}
+
+/// The gradient and the Hessian-vector products. `solver` must have forward sensitivities.
+fn hess_adjoint2<'a, Eqn, S, A>(
+    t_eval: &[f64],
+    mut solver: S,
+    adjoint: impl FnOnce(CheckpointingPath<Eqn, S::State>, S) -> Result<A, DiffsolError>,
+) -> Result<(V, V), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64, V = V, M = M> + 'a,
+    S: SensitivitiesOdeSolverMethod<'a, Eqn>,
+    A: Adjoint2OdeSolverMethod<'a, Eqn, S>,
+{
+    let (checkpoints, soln, _) = solver.solve_dense_with_sens_checkpointing(t_eval, None)?;
+    // the Hessian of the loss with respect to u is the identity at each time
+    let nout = soln.nrows();
+    let mut d2gdu2 = M::zeros(nout, nout * t_eval.len(), *soln.context());
+    for col in 0..d2gdu2.ncols() {
+        d2gdu2.set_index(col % nout, col, 1.0);
+    }
+    let (state, _) = adjoint(checkpoints, solver)?.solve_adjoint2_backwards_pass(
+        t_eval,
+        &[&soln],
+        &[&d2gdu2],
+    )?;
+    let state = state.into_common();
+    Ok((state.sg, state.sg2))
+}
+
+/// The gradient and the Hessian-vector products. `solver` must have forward sensitivities.
+fn hess_step_vjp2<'a, Eqn, S>(t_eval: &[f64], mut solver: S) -> Result<(V, V), DiffsolError>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64, V = V, M = M> + 'a,
+    S: StepVjp2<'a, Eqn>,
+{
+    let (_, grad, hvp) =
+        solver.solve_dense_vjp2(t_eval, 1, half_squares, identity, |_, _, _, du, d| {
+            d.copy_from(du)
+        })?;
+    Ok((grad, hvp))
 }
 
 /// Benchmark `grad`, after one untimed run: one that fails is reported and skipped, as not
@@ -146,6 +214,70 @@ macro_rules! bench_gradients {
             grad_step_vjp(&t_evals, problem.$($new)*()?)
         });
     }};
+}
+
+/// Benchmark `<name>_sens2`, `<name>_adjoint2` and `<name>_step_vjp2` for `$problem`, with the
+/// solvers made by the given problem methods: with forward sensitivities (`sens`), with
+/// second-order forward sensitivities (`sens2`), and for the backward pass (`adjoint2`).
+macro_rules! bench_hessians {
+    ($g:expr, $name:expr, $problem:expr, $t_eval:expr, sens = { $($sens:tt)* },
+     sens2 = { $($sens2:tt)* }, adjoint2 = { $($adjoint2:tt)* }) => {{
+        let (problem, t_eval, name) = ($problem, $t_eval, $name);
+        bench_gradient($g, format!("{name}_sens2"), || {
+            hess_sens2(t_eval, problem.$($sens2)*()?)
+        });
+        bench_gradient($g, format!("{name}_adjoint2"), || {
+            hess_adjoint2(t_eval, problem.$($sens)*()?, |checkpoints, solver| {
+                problem.$($adjoint2)*(checkpoints, Some(solver), Some(1))
+            })
+        });
+        bench_gradient($g, format!("{name}_step_vjp2"), || {
+            hess_step_vjp2(t_eval, problem.$($sens)*()?)
+        });
+    }};
+}
+
+/// The Hessian benchmarks of `problem`, for BDF and ESDIRK34.
+fn implicit_hessians<D: HessModel>(
+    g: &mut BenchmarkGroup<'_, WallTime>,
+    problem: &OdeSolverProblem<ModelEqn<D, M>>,
+    t_eval: &[f64],
+) {
+    bench_hessians!(
+        g,
+        "bdf",
+        problem,
+        t_eval,
+        sens = { bdf_sens::<LS> },
+        sens2 = { bdf_sens2::<LS> },
+        adjoint2 = { bdf_solver_adjoint2::<LS, _> }
+    );
+    bench_hessians!(
+        g,
+        "esdirk34",
+        problem,
+        t_eval,
+        sens = { esdirk34_sens::<LS> },
+        sens2 = { esdirk34_sens2::<LS> },
+        adjoint2 = { esdirk34_solver_adjoint2::<LS, _> }
+    );
+}
+
+/// The Robertson model with directions scaled by the parameters, so that the entries of the
+/// Hessian have similar sizes.
+fn robertson_scaled<const DAE: bool>(
+    rtol: f64,
+    atol: f64,
+) -> OdeSolverProblem<ModelEqn<Robertson<DAE>, M>> {
+    let mut problem = model_problem::<Robertson<DAE>, M>(&ROBERTSON_P, rtol, atol);
+    let n = ROBERTSON_P.len();
+    let mut seed = vec![0.0; n * n];
+    for (i, p) in ROBERTSON_P.into_iter().enumerate() {
+        seed[i * n + i] = p;
+    }
+    let ctx = problem.context().clone_with_nbatch(n).unwrap();
+    problem.sens_seed = Some(V::from_vec(seed, ctx));
+    problem
 }
 
 fn robertson_ode_sizes(g: &mut BenchmarkGroup<'_, WallTime>) {
@@ -250,6 +382,39 @@ fn criterion_benchmark(c: &mut Criterion) {
             new = { tsit45 },
             adjoint = { tsit45_solver_adjoint }
         );
+        g.finish();
+    }
+
+    // -------------------------------------------------------------------------
+    // Hessians: logistic growth (non-stiff), and Robertson as an ODE and as a DAE (stiff). The
+    // models have no roots, which the step derivatives do not support.
+    // -------------------------------------------------------------------------
+    {
+        let mut g = c.benchmark_group("logistic_hess");
+        let problem = model_problem::<Logistic, M>(&LOGISTIC_P, 1e-6, 1e-8);
+        implicit_hessians(&mut g, &problem, &LOGISTIC_T_EVAL);
+        bench_hessians!(
+            &mut g,
+            "tsit45",
+            &problem,
+            &LOGISTIC_T_EVAL,
+            sens = { tsit45_sens },
+            sens2 = { tsit45_sens2 },
+            adjoint2 = { tsit45_solver_adjoint2 }
+        );
+        g.finish();
+    }
+    {
+        let mut g = c.benchmark_group("robertson_ode_hess");
+        let problem = robertson_scaled::<false>(1e-8, 1e-12);
+        implicit_hessians(&mut g, &problem, &ROBERTSON_T_EVAL);
+        g.finish();
+    }
+    {
+        // the backward solve of the DAE takes too many steps at the tolerances of the ODE
+        let mut g = c.benchmark_group("robertson_hess");
+        let problem = robertson_scaled::<true>(1e-6, 1e-10);
+        implicit_hessians(&mut g, &problem, &ROBERTSON_T_EVAL);
         g.finish();
     }
 }
