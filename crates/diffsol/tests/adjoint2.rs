@@ -8,7 +8,6 @@
 mod common;
 
 use common::*;
-use diffsol::VectorViewMut;
 use diffsol::{
     ode_equations::test_models::{ad_test_model::ad_test_problem, hessian_models::*},
     ode_solver::{checkpointing::CheckpointingPath, OdeSolverStatistics},
@@ -17,7 +16,7 @@ use diffsol::{
     MatrixCommon, NalgebraLU, NalgebraMat, OdeEquationsImplicitHessian,
     OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeMethodAdjoint2,
     OdeMethodSens, OdeSolverMethod, OdeSolverProblem, OdeSolverState, OdeSolverStopReason,
-    SegmentEnd, SensitivitiesOdeSolverMethod, Solution, Vector, VectorRef,
+    SegmentEnd, SensitivitiesOdeSolverMethod, Solution, Vector, VectorRef, VectorViewMut,
 };
 use diffsol_la::MatrixRef;
 
@@ -30,10 +29,6 @@ const GRADIENT_FACTOR: f64 = 5000.0;
 const HESSIAN_FACTOR: f64 = 12000.0;
 /// As [HESSIAN_FACTOR], for [check_against_solves]. The largest error is that of BDF (2710).
 const SOLVES_FACTOR: f64 = 4000.0;
-
-/// The solve stops at the root, t = 0.605, before the last time.
-const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
-const ROBERTSON_T_EVAL: [f64; 4] = [0.4, 4.0, 40.0, 400.0];
 
 // ---------------------------------------------------------------------------------------------
 // Checks
@@ -140,10 +135,13 @@ fn assert_derivatives<Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64>>(
     expected: &Derivatives<Vec<f64>>,
     factors: (f64, f64),
 ) {
-    assert_eq!(actual.gradients.len(), expected.gradients.len(), "{what}");
-    for (i, (a, e)) in actual.gradients.iter().zip(&expected.gradients).enumerate() {
-        assert_gradient(problem, &format!("{what}, gradient"), i, a, e, factors.0);
-    }
+    assert_gradients(
+        problem,
+        &format!("{what}, gradient"),
+        &actual.gradients,
+        &expected.gradients,
+        factors.0,
+    );
     for (i, (a, e)) in actual.products.iter().zip(&expected.products).enumerate() {
         assert_eq!(a.len(), e.len(), "{what}");
         for (k, (a, e)) in a.iter().zip(e).enumerate() {
@@ -159,26 +157,20 @@ const FACTORS: (f64, f64) = (GRADIENT_FACTOR, HESSIAN_FACTOR);
 /// dense if the loss has data, with all the steps in memory, and with a solver that makes them again from the checkpoints.
 fn check_loss<D, M, Method>(
     method: &Method,
-    mut problem: OdeSolverProblem<ModelEqn<D, M>>,
+    problem: &mut OdeSolverProblem<ModelEqn<D, M>>,
     loss: Loss,
-) -> OdeSolverProblem<ModelEqn<D, M>>
-where
+) where
     D: HessModel,
     M: Matrix<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodSens<ModelEqn<D, M>> + OdeMethodAdjoint2<ModelEqn<D, M>>,
 {
     problem.integrate_out = loss.has_integral();
-    let stops = D::NROOT > 0 && !D::HAS_RESET;
-    let t_eval = if stops {
-        &STOP_T_EVAL[..]
-    } else {
-        &LOGISTIC_T_EVAL
-    };
+    let t_eval = logistic_t_eval::<D>();
     let t_final = *t_eval.last().unwrap();
     let (out, integral) = (logistic_at::<D>, logistic_integral::<D>);
-    let expected = exact_derivatives(&problem, t_eval, loss, t_final, out, integral);
+    let expected = exact_derivatives(problem, t_eval, loss, t_final, out, integral);
     for (replay, max_steps) in [(false, 100_000), (true, 5)] {
-        let mut solver = method.solver_sens(&problem).unwrap();
+        let mut solver = method.solver_sens(problem).unwrap();
         let (path, ys, reason) = if loss.has_data() {
             solver
                 .solve_dense_with_sens_checkpointing(t_eval, Some(max_steps))
@@ -190,14 +182,14 @@ where
             (path, ys, reason)
         };
         assert_eq!(path.len(), if D::HAS_RESET { 4 } else { 1 });
-        assert_eq!(matches!(reason, OdeSolverStopReason::RootFound(..)), stops);
+        let stops = matches!(reason, OdeSolverStopReason::RootFound(..));
+        assert_eq!(stops, stops_at_root::<D>());
         assert_eq!(path.iter().any(|segment| segment.needs_solver()), replay);
         let solver = replay.then_some(solver);
-        let actual = backward(method, &problem, path, solver, t_eval, &ys, loss);
+        let actual = backward(method, problem, path, solver, t_eval, &ys, loss);
         let what = format!("{loss:?}, replay {replay}");
-        assert_derivatives(&problem, &what, &actual, &expected, FACTORS);
+        assert_derivatives(problem, &what, &actual, &expected, FACTORS);
     }
-    problem
 }
 
 /// [check_loss] for each loss, in the directions of `seed`, or for each parameter.
@@ -210,12 +202,9 @@ fn check_logistic<D, M, Method>(
     M: Matrix<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodSens<ModelEqn<D, M>> + OdeMethodAdjoint2<ModelEqn<D, M>>,
 {
-    if !seed.is_empty() {
-        let nbatch = diffsol::Context::nbatch(problem.context());
-        set_seed(&mut problem, seed, seed.len() / D::NP / nbatch);
-    }
+    set_seed(&mut problem, seed);
     for loss in Loss::ALL.into_iter().chain([Loss::MoreThanOutputs]) {
-        problem = check_loss(method, problem, loss);
+        check_loss(method, &mut problem, loss);
     }
 }
 
@@ -305,13 +294,7 @@ fn check_staged<D, Method>(
         state = solver.into_state();
     };
     assert_eq!((path.len(), path[0].end_t()), (4, t_reset));
-    let out = |p: &[f64], t: f64| {
-        if t == t_reset {
-            logistic_before_reset::<D>(p, t)
-        } else {
-            logistic_at::<D>(p, t)
-        }
-    };
+    let out = logistic_with_time_at_reset::<D>(t_reset);
     let expected = exact_derivatives(&problem, &t_eval, Loss::Data, 2.1, out, out);
     let loss = Loss::Data;
     let actual = backward(
@@ -354,7 +337,7 @@ fn check_against_solves<Eqn, Ref, Method>(
     let seed: Vec<_> = (0..n)
         .flat_map(|k| unit(n, k).into_iter().zip(&p).map(|(u, p)| u * p))
         .collect();
-    set_seed(&mut problem, &seed, n);
+    set_seed(&mut problem, &seed);
     let mut solver = method.solver_sens(&problem).unwrap();
     let (path, ys, _) = solver
         .solve_dense_with_sens_checkpointing(t_eval, None)
@@ -461,7 +444,7 @@ fn check_zero_h0<Method>(
             .unwrap();
         assert!(adjoint.state().h < 0.0);
     }
-    check_loss(method, problem, Loss::Data);
+    check_loss(method, &mut problem, Loss::Data);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -471,17 +454,12 @@ fn check_zero_h0<Method>(
 #[cfg(feature = "diffsl-llvm")]
 mod staged {
     use super::{
-        model_index::{restart, Eqn, Problem, P, STOP_ROOT, T_EVAL},
+        model_index::{restart, Eqn, Problem, DIRECTION, P, STOP_ROOT},
         *,
     };
     use diffsol::{OdeEquations, Op, SdirkMethod};
 
     type LS = NalgebraLU<f64>;
-
-    /// The direction of the Hessian-vector products.
-    const DIRECTION: [f64; 4] = [0.6, -0.4, 0.9, 0.3];
-    pub const TO_FIXED_TIME: &[f64] = T_EVAL.split_at(6).0;
-    pub const TO_STOP: &[f64] = &T_EVAL;
 
     struct Forward<State: OdeSolverState<<Eqn as Op>::V>> {
         loss: f64,
@@ -608,12 +586,11 @@ mod staged {
         }
     }
 
-    fn problem(code: &str, p: &[f64], direction: &[f64], tol: f64, loss: Loss) -> Problem {
+    fn problem(code: &str, p: &[f64], direction: &[f64], tol: f64) -> Problem {
         let mut problem = model_index::problem(code, p, tol);
-        problem.integrate_out = loss.has_integral();
         // the builder makes one tolerance for each parameter, and there is one direction
         problem.sens_atol = Some(problem.atol.clone());
-        set_seed(&mut problem, direction, 1);
+        set_seed(&mut problem, direction);
         problem
     }
 
@@ -626,29 +603,31 @@ mod staged {
         t_eval: &[f64],
         end: Option<usize>,
     ) {
-        for loss in [Loss::Data, Loss::Integral] {
-            let key = format!("{code} {t_eval:?} {loss:?}");
-            let [gradient, product]: [Vec<f64>; 2] = shared(key, || {
-                let esdirk34 = SdirkMethod::<LS, _>::esdirk34();
-                let mut accurate = problem(code, &P, &DIRECTION, 1e-10, loss);
-                let mut value =
-                    |p: &[f64]| vec![forward(&esdirk34, &mut accurate, p, t_eval, loss).loss];
-                let gradient = (0..P.len())
-                    .flat_map(|k| derivative(&mut value, &P, &unit(P.len(), k), 1e-5))
-                    .collect();
+        const LOSSES: [Loss; 2] = [Loss::Data, Loss::Integral];
+        let expected: [[Vec<f64>; 2]; 2] = shared(format!("{code} {t_eval:?}"), || {
+            let esdirk34 = SdirkMethod::<LS, _>::esdirk34();
+            let mut accurate = problem(code, &P, &DIRECTION, 1e-10);
+            LOSSES.map(|loss| {
+                accurate.integrate_out = loss.has_integral();
+                let gradient = gradient(
+                    |p| forward(&esdirk34, &mut accurate, p, t_eval, loss).loss,
+                    &P,
+                );
                 let gradient_at = |p: &[f64]| {
                     let forward = forward(&esdirk34, &mut accurate, p, t_eval, loss);
                     to_vec(&backward(&esdirk34, &mut accurate, forward, loss).gradients[0])
                 };
                 let product = derivative(gradient_at, &P, &DIRECTION, 1e-4);
                 [gradient, product]
-            });
+            })
+        });
+        let mut problem = problem(code, &P, &DIRECTION, 1e-8);
+        for (loss, [gradient, product]) in LOSSES.into_iter().zip(expected) {
             let expected = Derivatives {
                 gradients: vec![gradient],
                 products: vec![vec![product]],
             };
-
-            let mut problem = problem(code, &P, &DIRECTION, 1e-8, loss);
+            problem.integrate_out = loss.has_integral();
             let forward = forward(method, &mut problem, &P, t_eval, loss);
             let path = &forward.path;
             let roots: Vec<_> = path.iter().map(|s| s.terminal_reset_root_idx()).collect();
@@ -668,34 +647,22 @@ mod staged {
         method: &Method,
     ) {
         let (code, p, seed) = (model_index::LOGISTIC_RESET, LOGISTIC_P, &SEED[..3]);
-        let mut problem_data = problem(code, &p, seed, 1e-8, Loss::Data);
-        let first = forward(method, &mut problem_data, &p, &[0.3, 0.9], Loss::Data);
+        let mut problem = problem(code, &p, seed, 1e-8);
+        let first = forward(method, &mut problem, &p, &[0.3, 0.9], Loss::Data);
         let t_reset = first.path[0].end_t();
         let t_eval = [0.3, t_reset, 0.9];
-        let staged = forward(method, &mut problem_data, &p, &t_eval, Loss::Data);
+        let staged = forward(method, &mut problem, &p, &t_eval, Loss::Data);
         assert_eq!((staged.path.len(), staged.path[0].end_t()), (2, t_reset));
-        let out = |p: &[f64], t: f64| {
-            if t == t_reset {
-                logistic_before_reset::<LogisticReset>(p, t)
-            } else {
-                logistic_at::<LogisticReset>(p, t)
-            }
-        };
-        let actual = backward(method, &mut problem_data, staged, Loss::Data);
+        let out = logistic_with_time_at_reset::<LogisticReset>(t_reset);
+        let actual = backward(method, &mut problem, staged, Loss::Data);
         // one loss, not the number of [Loss::Data]
-        let mut expected = exact_derivatives(&problem_data, &t_eval, Loss::Data, 0.9, out, out);
+        let mut expected = exact_derivatives(&problem, &t_eval, Loss::Data, 0.9, out, out);
         expected.gradients.truncate(1);
         expected.products.truncate(1);
-        assert_derivatives(
-            &problem_data,
-            "data at a reset",
-            &actual,
-            &expected,
-            FACTORS,
-        );
+        assert_derivatives(&problem, "data at a reset", &actual, &expected, FACTORS);
 
         let loss = Loss::Integral;
-        let mut problem = problem(code, &p, seed, 1e-8, loss);
+        problem.integrate_out = true;
         let mut staged = forward(method, &mut problem, &p, &[0.9], loss);
         staged.path.truncate(1);
         assert_eq!(staged.path[0].terminal_reset_root_idx(), Some(0));
@@ -711,14 +678,12 @@ mod staged {
 // The test matrix
 // ---------------------------------------------------------------------------------------------
 
-const ROBERTSON_P: [f64; 3] = [0.04, 1e4, 3e7];
-
 #[rustfmt::skip]
 solver_tests! {
     mod nalgebra<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_logistic(logistic::<Logistic, M>(), &[]);
         solve_batched: check_logistic(logistic_batched::<Logistic, M>(), &SEED_BATCHED);
-        against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], false, 1e-8), &[0.5, 2.0, 5.0]);
+        against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, false, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, false, 1e-8), &[0.5, 2.0, 5.0]);
 
         resets: check_logistic(logistic::<LogisticReset, M>(), &[]);
         resets_batched: check_logistic(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED);
@@ -736,20 +701,20 @@ solver_tests! {
         zero_h0: check_zero_h0(logistic::<Logistic, M>());
 
         #[cfg(feature = "diffsl-llvm")]
-        model_index: staged::check_model_index(model_index::ODE, staged::TO_FIXED_TIME, None);
+        model_index: staged::check_model_index(model_index::ODE, model_index::TO_FIXED_TIME, None);
         #[cfg(feature = "diffsl-llvm")]
-        model_index_stops_on_root: staged::check_model_index(model_index::ODE, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_stops_on_root: staged::check_model_index(model_index::ODE, model_index::TO_STOP, Some(model_index::STOP_ROOT));
         #[cfg(feature = "diffsl-llvm")]
-        model_index_tensor: staged::check_model_index(model_index::ODE_TENSOR, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_tensor: staged::check_model_index(model_index::ODE_TENSOR, model_index::TO_STOP, Some(model_index::STOP_ROOT));
         #[cfg(feature = "diffsl-llvm")]
         ends_of_segments: staged::check_ends_of_segments();
     }
 
     // stiff problems and mass matrices
     mod nalgebra_implicit<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        dae_against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], true, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], true, 1e-8), &[0.5, 2.0, 5.0]);
-        robertson_ode: check_against_solves(model_problem::<Robertson<false>, M>(&ROBERTSON_P, 1e-6, 1e-10), model_problem::<Robertson<false>, Dense>(&ROBERTSON_P, 1e-6, 1e-10), &ROBERTSON_T_EVAL);
-        robertson_dae: check_against_solves(model_problem::<Robertson<true>, M>(&ROBERTSON_P, 1e-6, 1e-10), model_problem::<Robertson<true>, Dense>(&ROBERTSON_P, 1e-6, 1e-10), &ROBERTSON_T_EVAL);
+        dae_against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, true, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, true, 1e-8), &[0.5, 2.0, 5.0]);
+        robertson_ode: check_against_solves(robertson_model::<false, M>(1e-6, 1e-10), robertson_model::<false, Dense>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..4]);
+        robertson_dae: check_against_solves(robertson_model::<true, M>(1e-6, 1e-10), robertson_model::<true, Dense>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..4]);
 
         resets_mass: check_logistic(logistic::<LogisticResetMass, M>(), &[]);
         resets_dae: check_logistic(logistic::<LogisticDaeReset, M>(), &[]);
@@ -760,56 +725,56 @@ solver_tests! {
         stop_column_dae: check_stop_column(logistic::<LogisticDaeRoot, M>());
 
         #[cfg(feature = "diffsl-llvm")]
-        model_index_dae: staged::check_model_index(model_index::DAE, staged::TO_FIXED_TIME, None);
+        model_index_dae: staged::check_model_index(model_index::DAE, model_index::TO_FIXED_TIME, None);
         #[cfg(feature = "diffsl-llvm")]
-        model_index_dae_stops_on_root: staged::check_model_index(model_index::DAE, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_dae_stops_on_root: staged::check_model_index(model_index::DAE, model_index::TO_STOP, Some(model_index::STOP_ROOT));
     }
 
     #[cfg(feature = "diffsl-llvm")]
     mod nalgebra_sdirk<NalgebraMat<f64>, NalgebraLU<f64>> for [tr_bdf2, esdirk34] {
-        model_index_dae_tensor: staged::check_model_index(model_index::DAE_TENSOR, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_dae_tensor: staged::check_model_index(model_index::DAE_TENSOR, model_index::TO_STOP, Some(model_index::STOP_ROOT));
     }
 
     #[cfg(feature = "diffsl-llvm")]
     mod nalgebra_bdf<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf] {
         #[ignore = "bug: too many error test failures in the backward pass with a replay of the forward solve"]
-        model_index_dae_tensor: staged::check_model_index(model_index::DAE_TENSOR, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_dae_tensor: staged::check_model_index(model_index::DAE_TENSOR, model_index::TO_STOP, Some(model_index::STOP_ROOT));
     }
 
     // one loss for each, because these are slow
     mod faer<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
-        solve: check_loss(logistic::<Logistic, M>(), Loss::Both);
-        resets_batched: check_loss(logistic_batched::<LogisticReset, M>(), Loss::Both);
+        solve: check_loss(&mut logistic::<Logistic, M>(), Loss::Both);
+        resets_batched: check_loss(&mut logistic_batched::<LogisticReset, M>(), Loss::Both);
     }
 
     mod faer_implicit<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        resets_dae: check_loss(logistic::<LogisticDaeReset, M>(), Loss::Both);
+        resets_dae: check_loss(&mut logistic::<LogisticDaeReset, M>(), Loss::Both);
     }
 
     // the other models have no sparsity pattern
     mod faer_sparse<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
-        against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], false, 1e-8), &[0.5, 2.0, 5.0]);
+        against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, false, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, false, 1e-8), &[0.5, 2.0, 5.0]);
     }
 
     mod faer_sparse_implicit<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        dae_against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], true, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], true, 1e-8), &[0.5, 2.0, 5.0]);
+        dae_against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, true, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, true, 1e-8), &[0.5, 2.0, 5.0]);
     }
 
     #[cfg(feature = "suitesparse")]
     mod klu<FaerSparseMat<f64>, diffsol::KLU<FaerSparseMat<f64>>> for [bdf, tr_bdf2, esdirk34] {
-        dae_against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], true, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], true, 1e-8), &[0.5, 2.0, 5.0]);
+        dae_against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, true, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, true, 1e-8), &[0.5, 2.0, 5.0]);
     }
 
     // one loss for each, because these are slow
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
-        solve: check_loss(logistic::<Logistic, M>(), Loss::Data);
-        resets_batched: check_loss(logistic_batched::<LogisticReset, M>(), Loss::Data);
+        solve: check_loss(&mut logistic::<Logistic, M>(), Loss::Data);
+        resets_batched: check_loss(&mut logistic_batched::<LogisticReset, M>(), Loss::Data);
     }
 
     #[cfg(feature = "cuda")]
     mod cuda_implicit<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        resets_dae: check_loss(logistic::<LogisticDaeReset, M>(), Loss::Integral);
+        resets_dae: check_loss(&mut logistic::<LogisticDaeReset, M>(), Loss::Integral);
     }
 }
 

@@ -1688,7 +1688,7 @@ mod test {
 
     #[test]
     fn state_ref_mut_apply_reset_uses_equation_reset() {
-        let (problem, _soln) = exponential_decay_with_reset_problem::<TestMat>();
+        let problem = exponential_decay_with_reset_problem::<TestMat>();
         let mut state = TestState::new_without_initialise(&problem).unwrap();
         {
             let mut state_mut = state.as_mut();
@@ -1708,7 +1708,7 @@ mod test {
     /// apply_reset updates dg for the new y. With no output function, dg = y.
     #[test]
     fn apply_reset_updates_dg() {
-        let (mut problem, _soln) = exponential_decay_with_reset_problem::<TestMat>();
+        let mut problem = exponential_decay_with_reset_problem::<TestMat>();
         problem.integrate_out = true;
         let mut state = TestState::new_without_initialise(&problem).unwrap();
         state.as_mut().y.fill(0.6);
@@ -1789,7 +1789,7 @@ mod test {
     /// ds_k = -k s_k - y and ds_y0 = -k s_y0.
     #[test]
     fn state_ref_mut_apply_reset_with_sens_updates_state_and_sensitivities() {
-        let (problem, _soln) = exponential_decay_with_reset_problem::<TestMat>();
+        let problem = exponential_decay_with_reset_problem::<TestMat>();
         let t_root = 10.0 * f64::ln(5.0 / 3.0);
         for with_mass_variant in [false, true] {
             let mut state = TestState::new_with_sensitivities(&problem, 1).unwrap();
@@ -1835,7 +1835,7 @@ mod test {
 
     #[test]
     fn apply_reset_with_sens_rejects_invalid_root_index() {
-        let (problem, _soln) = exponential_decay_with_shift_reset_problem::<TestMat>();
+        let problem = exponential_decay_with_shift_reset_problem::<TestMat>();
         let mut state = TestState::new_with_sensitivities(&problem, 1).unwrap();
 
         let err = state

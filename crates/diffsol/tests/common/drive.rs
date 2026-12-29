@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 
 use diffsol::{
-    Context, OdeEquations, OdeSolverMethod, OdeSolverProblem, OdeSolverStopReason, Vector,
+    Context, OdeEquations, OdeSolverMethod, OdeSolverProblem, OdeSolverState, OdeSolverStopReason,
+    Vector,
 };
 
 /// Step to the stop time `t`. Panics if there is a root before it.
@@ -54,15 +55,43 @@ where
     }
 }
 
-/// Set the directions of the sensitivities: `seed[b][direction][param]`, flat.
-pub fn set_seed<Eqn: OdeEquations<T = f64>>(
-    problem: &mut OdeSolverProblem<Eqn>,
-    seed: &[f64],
-    ndirections: usize,
-) {
+/// Set the directions of the sensitivities: `seed[b][direction][param]`, flat. With no `seed`, the
+/// directions do not change.
+pub fn set_seed<Eqn: OdeEquations<T = f64>>(problem: &mut OdeSolverProblem<Eqn>, seed: &[f64]) {
+    if seed.is_empty() {
+        return;
+    }
     let ctx = problem.context();
+    let ndirections = seed.len() / (ctx.nbatch() * problem.eqn.nparams());
     let ctx = ctx.clone_with_nbatch(ctx.nbatch() * ndirections).unwrap();
     problem.sens_seed = Some(Eqn::V::from_vec(seed.to_vec(), ctx));
+}
+
+/// The final time of the solves of the step tests.
+pub const T_FINAL: f64 = 5.0;
+/// The fraction of a step at which its interpolant is differentiated.
+pub const THETA: f64 = 0.37;
+
+/// Zeros like `end`, with `y` and `dy` set.
+pub fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
+    let nlanes = y.context().nbatch() / end.as_ref().y.context().nbatch();
+    let mut cotangent = end.zeros_like_with_directions(nlanes).unwrap();
+    cotangent.as_mut().y.copy_from(y);
+    cotangent.as_mut().dy.copy_from(dy);
+    cotangent
+}
+
+/// The time of the first root, the middle of the time from it to the end of its step, and that end.
+pub fn times_near_first_root<'a, Eqn, S>(mut solver: S) -> [f64; 3]
+where
+    Eqn: OdeEquations<T = f64> + 'a,
+    S: OdeSolverMethod<'a, Eqn>,
+{
+    solver.set_stop_time(2.1).unwrap();
+    let (tau, _) = step_to_root(&mut solver);
+    let step_end = solver.state().t;
+    assert!(step_end > tau);
+    [tau, 0.5 * (tau + step_end), step_end]
 }
 
 /// Last times that are at the first root within the roundoff. The last time changes the steps and

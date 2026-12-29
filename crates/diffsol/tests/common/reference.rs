@@ -50,6 +50,13 @@ pub fn derivative(
     difference.collect()
 }
 
+/// The gradient of `f` at `p`, by central differences.
+pub fn gradient(mut f: impl FnMut(&[f64]) -> f64, p: &[f64]) -> Vec<f64> {
+    (0..p.len())
+        .flat_map(|k| derivative(|p| vec![f(p)], p, &unit(p.len(), k), 1e-5))
+        .collect()
+}
+
 /// The second derivative of `f` at `p` along `dir1` and `dir2`, by central differences with one
 /// step of Richardson extrapolation: the higher derivatives through the resets are large.
 pub fn second_derivative(
@@ -69,6 +76,22 @@ pub fn second_derivative(
 pub const LOGISTIC_P: [f64; 3] = [2.0, 2.0, 1.0];
 /// Times between the resets.
 pub const LOGISTIC_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
+/// Times for the models that stop at the root, t = 0.605, before the last time.
+pub const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
+
+/// `D` stops at its first root.
+pub fn stops_at_root<D: HessModel>() -> bool {
+    D::NROOT > 0 && !D::HAS_RESET
+}
+
+/// The times of a dense solve of `D`.
+pub fn logistic_t_eval<D: HessModel>() -> &'static [f64] {
+    if stops_at_root::<D>() {
+        &STOP_T_EVAL
+    } else {
+        &LOGISTIC_T_EVAL
+    }
+}
 
 /// The first root of [LogisticReset] before `t_max`, and the state there, for a solution that is
 /// `x0` at `t0`.
@@ -173,6 +196,30 @@ pub fn logistic_stop<D: HessModel>(p: &[f64]) -> (f64, Vec<f64>) {
     (t, logistic_solution::<D>(p, x))
 }
 
+/// The columns of a dense solve of `D` that stops at the root: [logistic_at], and then the solution
+/// at the root, whose time is not fixed.
+pub fn logistic_to_stop<D: HessModel>(p: &[f64], t: f64) -> Vec<f64> {
+    if t < logistic_stop::<D>(&LOGISTIC_P).0 - 1e-3 {
+        logistic_at::<D>(p, t)
+    } else {
+        logistic_stop::<D>(p).1
+    }
+}
+
+/// The columns of a dense solve of `D` with a time at the first reset: [logistic_at], and the
+/// solution before the reset at `t_reset`.
+pub fn logistic_with_time_at_reset<D: HessModel>(
+    t_reset: f64,
+) -> impl Fn(&[f64], f64) -> Vec<f64> + Copy {
+    move |p, t| {
+        if t == t_reset {
+            logistic_before_reset::<D>(p, t)
+        } else {
+            logistic_at::<D>(p, t)
+        }
+    }
+}
+
 /// The solution of the exponential decay models, for `p = (k, y0)` or `p = (k)`: `y' = -k y`,
 /// `y(0) = y0`, with `N` equal states.
 pub fn decay<const N: usize>(p: &[f64], t: f64) -> Vec<f64> {
@@ -184,6 +231,12 @@ pub fn decay<const N: usize>(p: &[f64], t: f64) -> Vec<f64> {
 pub fn decay_out(p: &[f64], t: f64) -> Vec<f64> {
     let y = decay::<1>(p, t)[0];
     vec![3.0 * y, 7.0 * y]
+}
+
+/// The integral of [decay_out].
+pub fn decay_out_integral(p: &[f64], t: f64) -> Vec<f64> {
+    let integral = (decay::<1>(p, 0.0)[0] - decay::<1>(p, t)[0]) / p[0];
+    vec![3.0 * integral, 7.0 * integral]
 }
 
 /// The parameters of `problem`, for each lane.

@@ -1518,15 +1518,13 @@ pub struct OdeSolverSolutionPoint<V: Vector> {
     pub t: V::T,
 }
 
-/// Container for the complete ODE solver solution, including state and sensitivity solution points.
+/// Container for the complete ODE solver solution.
 ///
 /// This struct stores the solution trajectory, keeping points sorted by time. It supports both
 /// forward-time integration (increasing time) and backward-time integration (decreasing time).
 pub struct OdeSolverSolution<V: Vector> {
     /// The solution points for the state variables, sorted by time
     pub solution_points: Vec<OdeSolverSolutionPoint<V>>,
-    /// Optional sensitivity solution points, one vector per parameter
-    pub sens_solution_points: Option<Vec<Vec<OdeSolverSolutionPoint<V>>>>,
     /// Relative tolerance used for the solution
     pub rtol: V::T,
     /// Absolute tolerance used for the solution
@@ -1564,43 +1562,12 @@ impl<V: Vector> OdeSolverSolution<V> {
                 .unwrap_or(self.solution_points.len())
         }
     }
-    /// Add a new solution point with sensitivities to the solution, maintaining time-sorted order.
-    ///
-    /// This method adds both the state and its sensitivities with respect to parameters.
-    /// The points are inserted at the correct position to keep all solution points sorted by time.
-    ///
-    /// # Arguments
-    /// - `state`: The state vector at this solution point
-    /// - `t`: The time at this solution point
-    /// - `sens`: The sensitivity vectors at this solution point (one per parameter)
-    pub fn push_sens(&mut self, state: V, t: V::T, sens: &[V]) {
-        // find the index to insert the new point keeping the times sorted
-        let index = self.get_index(t);
-        // insert the new point at that index
-        self.solution_points
-            .insert(index, OdeSolverSolutionPoint { state, t });
-        // if the sensitivity solution is not initialized, initialize it
-        if self.sens_solution_points.is_none() {
-            self.sens_solution_points = Some(vec![vec![]; sens.len()]);
-        }
-        // insert the new sensitivity point at that index
-        for (i, s) in sens.iter().enumerate() {
-            self.sens_solution_points.as_mut().unwrap()[i].insert(
-                index,
-                OdeSolverSolutionPoint {
-                    state: s.clone(),
-                    t,
-                },
-            );
-        }
-    }
 }
 
 impl<V: Vector> Default for OdeSolverSolution<V> {
     fn default() -> Self {
         Self {
             solution_points: Vec::new(),
-            sens_solution_points: None,
             rtol: V::T::from_f64(1e-6).unwrap(),
             atol: V::from_element(1, V::T::from_f64(1e-6).unwrap(), V::C::default()),
             negative_time: false,

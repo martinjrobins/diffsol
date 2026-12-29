@@ -169,6 +169,20 @@ pub fn assert_gradient<Eqn: OdeEquations>(
     assert_eq_norm(&what, actual, expected, &atol, rtol, factor);
 }
 
+/// [assert_gradient] for all the losses.
+pub fn assert_gradients<Eqn: OdeEquations>(
+    problem: &OdeSolverProblem<Eqn>,
+    what: &str,
+    actual: &[Eqn::V],
+    expected: &[Vec<f64>],
+    factor: f64,
+) {
+    assert_eq!(actual.len(), expected.len(), "{what}");
+    for (k, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_gradient(problem, what, k, actual, expected, factor);
+    }
+}
+
 /// The state `y`, or its output if the problem has an output function, and the point `index` of
 /// the reference solution of the model.
 pub fn assert_matches_reference<Eqn: OdeEquations>(

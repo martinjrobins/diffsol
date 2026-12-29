@@ -31,24 +31,12 @@ type Model<Eqn> = (OdeSolverProblem<Eqn>, OdeSolverSolution<<Eqn as Op>::V>);
 const K: f64 = 0.1;
 
 fn exact_decay(t: f64) -> Vec<f64> {
-    vec![(-K * t).exp(); 2]
+    decay::<2>(&[K], t)
 }
 
 /// The integral of [exact_decay].
 fn decay_integral(t: f64) -> Vec<f64> {
     vec![(1.0 - (-K * t).exp()) / K; 2]
-}
-
-/// The integral of [decay_out].
-fn decay_out_integral(t: f64) -> Vec<f64> {
-    let g = decay_integral(t)[0];
-    vec![3.0 * g, 7.0 * g]
-}
-
-/// The output `(y0 + 2 y1, 3 y0 + 4 y1)`.
-fn decay_out(t: f64) -> Vec<f64> {
-    let y = exact_decay(t)[0];
-    vec![3.0 * y, 7.0 * y]
 }
 
 /// The first reset of [exponential_decay_with_reset_problem], where `y = 0.6`.
@@ -98,12 +86,21 @@ where
     Method: OdeMethod<Eqn>,
 {
     let mut solver = method.solver(problem).unwrap();
+    assert_steps(&mut solver, problem, soln);
+    solver.get_statistics().clone()
+}
+
+/// The free steps of `solver`, interpolated at the times of the reference solution.
+fn assert_steps<'a, Eqn: OdeEquations + 'a>(
+    solver: &mut impl OdeSolverMethod<'a, Eqn>,
+    problem: &OdeSolverProblem<Eqn>,
+    soln: &OdeSolverSolution<Eqn::V>,
+) {
     for (i, point) in soln.solution_points.iter().enumerate() {
-        step_past(&mut solver, point.t);
+        step_past(solver, point.t);
         let y = solver.interpolate(point.t).unwrap();
         assert_matches_reference(problem, soln, &y, i, FACTOR);
     }
-    solver.get_statistics().clone()
 }
 
 /// A stop time at each time of the reference solution.
@@ -523,7 +520,6 @@ fn check_reset_at_last_time<D, Method>(
 {
     let new_solver = || method.solver(&problem).unwrap();
     let lasts = last_times_at_root(new_solver);
-    assert!(!lasts.is_empty());
     for last in lasts {
         let mut solver = new_solver();
         let (ys, reason) = solver.solve_dense(&[0.3, last]).unwrap();
@@ -687,11 +683,7 @@ where
     state.y.copy_from(first.as_ref().y);
     state.dy.copy_from(first.as_ref().dy);
     *state.t = first.as_ref().t;
-    for (i, point) in soln.solution_points.iter().enumerate() {
-        step_past(&mut solver, point.t);
-        let y = solver.interpolate(point.t).unwrap();
-        assert_matches_reference(&problem, &soln, &y, i, FACTOR);
-    }
+    assert_steps(&mut solver, &problem, &soln);
 }
 
 /// A copy of the state that is changed and then given to another solver with
@@ -1010,25 +1002,23 @@ fn check_consistent_state<Eqn, Method>(
 {
     for line_search in [false, true] {
         problem.ic_options.use_linesearch = line_search;
-        let state = method.state(&problem).unwrap();
-        assert_state(&problem, "y", state.as_ref().y, y, FACTOR);
-        assert_state(&problem, "dy", state.as_ref().dy, dy, FACTOR);
+        check_default_consistent_state(method, &problem, y, dy);
     }
 }
 
-/// As [check_consistent_state], where Newton's method diverges with no line search.
-fn check_consistent_state_with_line_search<Eqn, Method>(
+/// As [check_consistent_state], with only the options of `problem`.
+fn check_default_consistent_state<Eqn, Method>(
     method: &Method,
-    problem: OdeSolverProblem<Eqn>,
+    problem: &OdeSolverProblem<Eqn>,
     y: &[f64],
     dy: &[f64],
 ) where
     Eqn: OdeEquations<T = f64>,
     Method: OdeMethod<Eqn>,
 {
-    let state = method.state(&problem).unwrap();
-    assert_state(&problem, "y", state.as_ref().y, y, FACTOR);
-    assert_state(&problem, "dy", state.as_ref().dy, dy, FACTOR);
+    let state = method.state(problem).unwrap();
+    assert_state(problem, "y", state.as_ref().y, y, FACTOR);
+    assert_state(problem, "dy", state.as_ref().dy, dy, FACTOR);
 }
 
 /// #481: with no mass matrix, `set_consistent` sets `dy = f(y)` after a change to `y`.
@@ -1138,7 +1128,7 @@ where
 // Problems used only here
 // ---------------------------------------------------------------------------------------------
 
-/// `y' = -k y`, `y(0) = 1`, with an optional root in time.
+/// `y' = -k y`, `y(0) = 1`.
 fn scalar_decay<M: Matrix<T = f64> + 'static>(
     k: f64,
     rtol: f64,
@@ -1256,8 +1246,8 @@ solver_tests! {
 
         stop_times: check_stop_times(exponential_decay_problem::<M>(1));
         solve: check_solve(exponential_decay_problem::<M>(1).0, exact_decay);
-        solve_out: check_solve(exponential_decay_problem_adjoint::<M>(1, true, false).0, decay_out);
-        solve_integrate_out: check_solve(exponential_decay_problem_adjoint::<M>(1, true, true).0, decay_out_integral);
+        solve_out: check_solve(exponential_decay_problem_adjoint::<M>(1, true, false).0, |t| decay_out(&[K], t));
+        solve_integrate_out: check_solve(exponential_decay_problem_adjoint::<M>(1, true, true).0, |t| decay_out_integral(&[K], t));
         solve_integrate_out_no_out: check_solve({
             let mut problem = exponential_decay_problem::<M>(1).0;
             assert!(problem.eqn.out().is_none());
@@ -1267,16 +1257,16 @@ solver_tests! {
 
         step_after_rejected_stop_time: check_step_after_rejected_stop_time(exponential_decay_problem::<M>(1).0);
         times_out_of_range: check_times_out_of_range(exponential_decay_problem::<M>(1).0);
-        stops_on_root: check_stops_on_root(exponential_decay_problem_with_root::<M>(false).0);
-        stops_on_root_integrate_out: check_stops_on_root(exponential_decay_problem_with_root::<M>(true).0);
-        root_index: check_root_index(exponential_decay_with_reset_problem::<M>().0);
+        stops_on_root: check_stops_on_root(exponential_decay_problem_with_root::<M>(false));
+        stops_on_root_integrate_out: check_stops_on_root(exponential_decay_problem_with_root::<M>(true));
+        root_index: check_root_index(exponential_decay_with_reset_problem::<M>());
         stop_time_after_root: check_stop_time_after_root();
         root_on_the_step_to_a_stop_time: check_root_on_the_step_to_a_stop_time(decay_with_time_root::<M>());
 
-        resets: check_resets(exponential_decay_with_reset_problem::<M>().0);
-        resets_staged: check_staged_resets(exponential_decay_with_reset_problem::<M>().0);
+        resets: check_resets(exponential_decay_with_reset_problem::<M>());
+        resets_staged: check_staged_resets(exponential_decay_with_reset_problem::<M>());
         resets_batched: check_batched_reset(exponential_decay_with_time_reset_problem::<M>(2));
-        reset_after_step: check_reset_after_step(exponential_decay_with_reset_problem::<M>().0);
+        reset_after_step: check_reset_after_step(exponential_decay_with_reset_problem::<M>());
 
         resets_nonlinear: check_logistic_resets(logistic::<LogisticReset, M>());
         resets_nonlinear_batched: check_logistic_resets(logistic_batched::<LogisticReset, M>());
@@ -1288,7 +1278,7 @@ solver_tests! {
         set_consistent: check_set_consistent(exponential_decay_problem::<M>(1).0);
 
         interpolate: check_interpolate(exponential_decay_problem::<M>(1).0);
-        interpolate_out: check_interpolate(exponential_decay_problem_with_root::<M>(true).0);
+        interpolate_out: check_interpolate(exponential_decay_problem_with_root::<M>(true));
         final_time_just_past_a_step: check_final_time_just_past_a_step(scalar_decay::<M>(0.2, 1e-10, 1e-12));
 
         restart_with_state_mut: check_restart_with_state_mut(exponential_decay_problem::<M>(1));
@@ -1343,7 +1333,7 @@ solver_tests! {
         jacobian_at_state_dae: check_jacobian_at_state(robertson::<M>(false).0);
 
         consistent_state: check_consistent_state(nonlinear_algebraic_problem::<M>(), &[2.0, 1.0], &[-2.0, -0.5]);
-        consistent_state_line_search: check_consistent_state_with_line_search(power_algebraic_problem::<M>(), &[1.0, 1.0], &[-1.0, -0.1]);
+        consistent_state_line_search: check_default_consistent_state(&power_algebraic_problem::<M>(), &[1.0, 1.0], &[-1.0, -0.1]);
         consistent_state_dae: check_consistent_state(exponential_decay_with_algebraic_problem_sens::<M>().0, &[1.0; 3], &[-0.1; 3]);
         consistent_state_mass: check_consistent_state(exponential_decay_problem_with_mass::<M>().0, &[1.0; 2], &[-0.05, -0.1]);
         consistent_state_off_diagonal_mass: check_off_diagonal_mass(dae_with_mass::<M>);
@@ -1366,7 +1356,7 @@ solver_tests! {
 
     mod faer<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         decay: check_steps(exponential_decay_problem::<M>(1));
-        resets: check_resets(exponential_decay_with_reset_problem::<M>().0);
+        resets: check_resets(exponential_decay_with_reset_problem::<M>());
         resets_batched: check_batched_reset(exponential_decay_with_time_reset_problem::<M>(2));
     }
 
@@ -1377,7 +1367,7 @@ solver_tests! {
 
     mod faer_sparse<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         decay: check_steps(exponential_decay_problem::<M>(1));
-        resets: check_resets(exponential_decay_with_reset_problem::<M>().0);
+        resets: check_resets(exponential_decay_with_reset_problem::<M>());
         resets_batched: check_batched_reset(exponential_decay_with_time_reset_problem::<M>(2));
     }
 
@@ -1389,7 +1379,7 @@ solver_tests! {
         foodweb: check_steps(foodweb_problem::<M, 10>(1));
 
         consistent_state: check_consistent_state(nonlinear_algebraic_problem::<M>(), &[2.0, 1.0], &[-2.0, -0.5]);
-        consistent_state_line_search: check_consistent_state_with_line_search(power_algebraic_problem::<M>(), &[1.0, 1.0], &[-1.0, -0.1]);
+        consistent_state_line_search: check_default_consistent_state(&power_algebraic_problem::<M>(), &[1.0, 1.0], &[-1.0, -0.1]);
         consistent_state_dae: check_consistent_state(exponential_decay_with_algebraic_problem_sens::<M>().0, &[1.0; 3], &[-0.1; 3]);
         consistent_state_mass: check_consistent_state(exponential_decay_problem_with_mass::<M>().0, &[1.0; 2], &[-0.05, -0.1]);
         consistent_state_off_diagonal_mass: check_off_diagonal_mass(dae_with_mass::<M>);
@@ -1661,7 +1651,7 @@ mod statistics {
         fn run<Eqn, Method>(
             method: &Method,
             problem: &OdeSolverProblem<Eqn>,
-            _: &OdeSolverSolution<Eqn::V>,
+            _: &(),
         ) -> OdeSolverStatistics
         where
             Eqn: OdeEquations<T = f64, V: DefaultDenseMatrix>,
@@ -1672,7 +1662,7 @@ mod statistics {
             solver.get_statistics().clone()
         }
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
-            exponential_decay_with_reset_problem::<M>(), run), @r###"
+            (exponential_decay_with_reset_problem::<M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf         120       24     202       0     66      1      0      0    24    41   216     6     3     0
         tr_bdf2      75        0     177       0     10      1      0      0     0     9   191     4     2     0

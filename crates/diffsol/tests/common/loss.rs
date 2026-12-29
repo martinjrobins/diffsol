@@ -7,9 +7,12 @@ use diffsol::{
 use diffsol_la::MatrixRef;
 
 use super::{
-    columns, derivative, directions, params, relative_derivative_of_solve, second_derivative,
-    to_vec, unit,
+    columns, derivative, directions, gradient, params, relative_derivative_of_solve,
+    second_derivative, to_vec, unit,
 };
+
+/// The number of losses in the tests of the discrete adjoints.
+pub const NLOSSES: usize = 2;
 
 /// The losses of a backward pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,16 +96,14 @@ pub fn gradients_of<Eqn: OdeEquations<T = f64>>(
     loss: impl Fn(usize, usize, &[f64]) -> f64,
 ) -> Vec<Vec<f64>> {
     let p = params(problem);
-    let gradient = |k: usize| {
-        let lanes = p.iter().enumerate().flat_map(|(lane, p)| {
-            let loss = &loss;
-            (0..p.len()).flat_map(move |i| {
-                derivative(|p| vec![loss(lane, k, p)], p, &unit(p.len(), i), 1e-5)
-            })
-        });
+    let of_loss = |k: usize| {
+        let lanes = p
+            .iter()
+            .enumerate()
+            .flat_map(|(lane, p)| gradient(|p| loss(lane, k, p), p));
         lanes.collect()
     };
-    (0..nlosses).map(gradient).collect()
+    (0..nlosses).map(of_loss).collect()
 }
 
 /// The entry `(i, l)` of the Hessian of the quadratic loss `loss` with respect to the outputs at one

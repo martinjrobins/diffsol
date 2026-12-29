@@ -5,7 +5,7 @@ use crate::{
 };
 use num_traits::{FromPrimitive, One, Zero};
 
-fn logistic_state<T: crate::Scalar>(r: T, k: T, y0: T, t: T) -> T {
+pub(super) fn logistic_state<T: crate::Scalar>(r: T, k: T, y0: T, t: T) -> T {
     let exp_rt = (r * t).exp();
     let numerator = y0 * exp_rt;
     let denominator = T::one() - y0 / k + (y0 / k) * exp_rt;

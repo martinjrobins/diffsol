@@ -26,7 +26,7 @@ pub(crate) use method;
 ///     // module name, matrix type, linear solver type, solvers
 ///     mod nalgebra<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tsit45] {
 ///         // calls `check_stops_on_root(&method, problem)`; `M` is the matrix type
-///         stops_on_root: check_stops_on_root(exponential_decay_problem_with_root::<M>(true).0);
+///         stops_on_root: check_stops_on_root(exponential_decay_problem_with_root::<M>(true));
 ///     }
 /// }
 /// ```

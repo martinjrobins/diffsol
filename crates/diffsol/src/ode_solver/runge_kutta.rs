@@ -25,8 +25,8 @@ use num_traits::{abs, FromPrimitive, One, ToPrimitive, Zero};
 
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, root_at_tstop,
-    tstop_roundoff,
+    at_stop_time, check_interpolate_bounds, check_interpolate_shape, check_interpolate_time,
+    root_at_tstop, tstop_roundoff,
 };
 use super::pi_controller::pi_controller_raw;
 use super::OdeSolverStatistics;
@@ -943,23 +943,13 @@ where
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         let state = &mut self.state;
-        // check if the we are at tstop
-        let troundoff = tstop_roundoff(tstop, state.h);
-        if abs(state.t - tstop) <= troundoff {
+        if at_stop_time(state.t, state.h, tstop)? {
             state.t = tstop;
             return Ok(Some(OdeSolverStopReason::TstopReached));
-        } else if (state.h > Eqn::T::zero() && tstop < state.t - troundoff)
-            || (state.h < Eqn::T::zero() && tstop > state.t + troundoff)
-        {
-            return Err(DiffsolError::from(
-                OdeSolverError::StopTimeBeforeCurrentTime {
-                    stop_time: tstop.to_f64().unwrap(),
-                    state_time: (state.t).to_f64().unwrap(),
-                },
-            ));
         }
 
         // check if the next step will be beyond tstop, if so adjust the step size
+        let troundoff = tstop_roundoff(tstop, state.h);
         if (state.h > Eqn::T::zero() && state.t + state.h > tstop + troundoff)
             || (state.h < Eqn::T::zero() && state.t + state.h < tstop - troundoff)
         {

@@ -100,7 +100,6 @@ pub fn heat2d_diffsl_problem<
 fn soln<M: Matrix>(ctx: M::C) -> OdeSolverSolution<M::V> {
     let mut soln = OdeSolverSolution {
         solution_points: Vec::new(),
-        sens_solution_points: None,
         rtol: M::T::from_f64(1e-5).unwrap(),
         atol: M::V::from_element(1, M::T::from_f64(1e-5).unwrap(), ctx.clone()),
         negative_time: false,

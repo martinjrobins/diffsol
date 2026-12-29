@@ -333,14 +333,10 @@ pub fn exponential_decay_problem_diffsl<
     (problem, soln)
 }
 
-/// With the output `y`, and a stop at the root `y = 0.6`. The reference solution has no stop.
-#[allow(clippy::type_complexity)]
+/// With the output `y`, and a stop at the root `y = 0.6`.
 pub fn exponential_decay_problem_with_root<M: Matrix + 'static>(
     integrate_out: bool,
-) -> (
-    OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = M::T, C = M::C>>,
-    OdeSolverSolution<M::V>,
-) {
+) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = M::T, C = M::C>> {
     let mut builder = builder::<M>(1)
         .rhs_implicit(exponential_decay::<M>, exponential_decay_jacobian::<M>)
         .init(exponential_decay_init::<M>, 2)
@@ -361,9 +357,7 @@ pub fn exponential_decay_problem_with_root<M: Matrix + 'static>(
             .out_rtol(1e-6)
             .out_atol([M::T::from_f64(1e-6).unwrap()]);
     }
-    let problem = builder.build().unwrap();
-    let soln = exact_solution(&problem, times(), decay);
-    (problem, soln)
+    builder.build().unwrap()
 }
 
 #[allow(clippy::type_complexity)]
@@ -382,13 +376,10 @@ pub fn exponential_decay_problem_sens<M: Matrix + 'static>(
     (problem, soln)
 }
 
-/// With the output `(y0 + 2 y1, 3 y0 + 4 y1)`. The reference solution is the output.
-#[allow(clippy::type_complexity)]
-pub fn exponential_decay_problem_sens_with_out<M: Matrix + 'static>() -> (
-    OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>>,
-    OdeSolverSolution<M::V>,
-) {
-    let problem = sens_builder!(1)
+/// With the output `(y0 + 2 y1, 3 y0 + 4 y1)`.
+pub fn exponential_decay_problem_sens_with_out<M: Matrix + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>> {
+    sens_builder!(1)
         .out_sens_implicit(
             exponential_decay_out::<M>,
             exponential_decay_out_jacobian::<M>,
@@ -396,13 +387,7 @@ pub fn exponential_decay_problem_sens_with_out<M: Matrix + 'static>() -> (
             2,
         )
         .build()
-        .unwrap();
-    let soln = exact_solution(&problem, times(), |p, t| {
-        let mut out = decay(p, t);
-        exponential_decay_out::<M>(&decay(p, t), p, t, &mut out);
-        out
-    });
-    (problem, soln)
+        .unwrap()
 }
 
 /// With the mass matrix `diag(2, 1)`, so the first state decays at half the rate.
@@ -423,13 +408,10 @@ pub fn exponential_decay_problem_with_mass<M: Matrix + 'static>() -> (
 }
 
 /// With a reset to 0.4 at the roots `y = 0.6` (index 0, at t = 5.108) and `y = 0.3` (index 1, at
-/// t = 7.985 after the first reset). The reference solution has only the second root.
-#[allow(clippy::type_complexity)]
-pub fn exponential_decay_with_reset_problem<M: Matrix + 'static>() -> (
-    OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>>,
-    OdeSolverSolution<M::V>,
-) {
-    let problem = sens_builder!(1)
+/// t = 7.985 after the first reset).
+pub fn exponential_decay_with_reset_problem<M: Matrix + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>> {
+    sens_builder!(1)
         .root_sens_implicit(
             root_0_6_and_0_3::<M>,
             two_roots_jacobian::<M>,
@@ -438,22 +420,14 @@ pub fn exponential_decay_with_reset_problem<M: Matrix + 'static>() -> (
         )
         .reset_sens_implicit(constant_reset::<M>, zero_product::<M>, zero_product::<M>)
         .build()
-        .unwrap();
-    let t_root = 10.0 * (f64::ln(1.0 / 0.6) + f64::ln(0.4 / 0.3));
-    let soln = exact_solution(&problem, [t_root], |_, _| {
-        vec![M::T::from_f64(0.3).unwrap(); 2]
-    });
-    (problem, soln)
+        .unwrap()
 }
 
 /// With the reset `y + 2` at the roots `y = 0.6` (index 0, at t = 5.108) and `y = 2` (index 1, at
-/// t = 7.732 after the first reset). The reference solution has only the second root.
-#[allow(clippy::type_complexity)]
-pub fn exponential_decay_with_shift_reset_problem<M: Matrix + 'static>() -> (
-    OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>>,
-    OdeSolverSolution<M::V>,
-) {
-    let problem = sens_builder!(1)
+/// t = 7.732 after the first reset).
+pub fn exponential_decay_with_shift_reset_problem<M: Matrix + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>> {
+    sens_builder!(1)
         .root_sens_implicit(
             root_0_6_and_2_0::<M>,
             two_roots_jacobian::<M>,
@@ -466,16 +440,7 @@ pub fn exponential_decay_with_shift_reset_problem<M: Matrix + 'static>() -> (
             zero_product::<M>,
         )
         .build()
-        .unwrap();
-    let soln = exact_solution(&problem, [second_shift_reset()], |_, _| {
-        vec![M::T::from_f64(2.0).unwrap(); 2]
-    });
-    (problem, soln)
-}
-
-/// The time of the second root of [exponential_decay_with_shift_reset_problem].
-pub(super) fn second_shift_reset() -> f64 {
-    10.0 * (f64::ln(1.0 / 0.6) + f64::ln(2.6 / 2.0))
+        .unwrap()
 }
 
 /// With a reset to 0.4 at t = 5, which is the same time in all the batch lanes.
@@ -546,15 +511,11 @@ pub fn exponential_decay_problem_adjoint_with_time_dependent_mass<M: Matrix + 's
 }
 
 /// [exponential_decay_with_time_reset_problem] with the integral of the output
-/// `(y0 + 2 y1, 3 y0 + 4 y1)`. The reference solution is the state.
-#[allow(clippy::type_complexity)]
+/// `(y0 + 2 y1, 3 y0 + 4 y1)`.
 pub fn exponential_decay_with_time_reset_problem_adjoint<M: Matrix + 'static>(
     nbatch: usize,
-) -> (
-    OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>>,
-    OdeSolverSolution<M::V>,
-) {
-    let problem = adjoint_builder!(nbatch)
+) -> OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>> {
+    adjoint_builder!(nbatch)
         .integrate_out(true)
         .sens_rtol(1e-6)
         .sens_atol([1e-6])
@@ -576,9 +537,7 @@ pub fn exponential_decay_with_time_reset_problem_adjoint<M: Matrix + 'static>(
             zero_product::<M>,
         )
         .build()
-        .unwrap();
-    let soln = exact_solution(&problem, TIME_RESET_TIMES, decay_with_time_reset);
-    (problem, soln)
+        .unwrap()
 }
 
 #[cfg(test)]

@@ -178,10 +178,7 @@ fn check_logistic<D, Method>(
     D: HessModel,
     Method: OdeMethodSens<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    if !seed.is_empty() {
-        let ndirections = seed.len() / 3 / problem.context().nbatch();
-        set_seed(&mut problem, seed, ndirections);
-    }
+    set_seed(&mut problem, seed);
     let exact = logistic_at::<D>;
     check_solve(method, problem, &LOGISTIC_T_EVAL, exact, GROWTH_FACTOR);
 }
@@ -196,22 +193,11 @@ fn check_stops_on_root<D, Method>(
     D: HessModel,
     Method: OdeMethodSens<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    if !seed.is_empty() {
-        set_seed(&mut problem, seed, seed.len() / 3);
-    }
+    set_seed(&mut problem, seed);
     let (t_root, _) = logistic_stop::<D>(&LOGISTIC_P);
-    // the last time is that of the root, which is not a fixed time
-    let exact = |p: &[f64], t: f64| {
-        if t < t_root - 1e-3 {
-            logistic_at::<D>(p, t)
-        } else {
-            logistic_stop::<D>(p).1
-        }
-    };
-    let t_eval = vec![0.2, 0.4, 2.0];
-
+    let exact = logistic_to_stop::<D>;
     let mut solver = method.solver_sens(&problem).unwrap();
-    let (ys, sens, reason) = solver.solve_dense_sensitivities(&t_eval).unwrap();
+    let (ys, sens, reason) = solver.solve_dense_sensitivities(&STOP_T_EVAL).unwrap();
     assert!(matches!(reason, OdeSolverStopReason::RootFound(_, 0)));
     let t = solver.state().t;
     assert_close("root", t, t_root, 1e-6);
@@ -219,14 +205,14 @@ fn check_stops_on_root<D, Method>(
     assert_dense(&problem, "dense", &ys, &sens, &times, exact, GROWTH_FACTOR);
 
     // the solution has no column for the root until it is truncated there
-    let mut soln = Solution::new_dense(t_eval.clone()).unwrap();
+    let mut soln = Solution::new_dense(STOP_T_EVAL.to_vec()).unwrap();
     let solver = method
         .solver_sens(&problem)
         .unwrap()
         .solve_soln_sensitivities(&mut soln)
         .unwrap();
     assert!(!soln.is_complete());
-    assert_eq!(soln.ts, t_eval);
+    assert_eq!(soln.ts, STOP_T_EVAL);
     soln.truncate_sens(&problem, solver.state()).unwrap();
     assert!(soln.is_complete());
     assert_eq!(soln.ts, times);
@@ -293,7 +279,7 @@ fn check_identity_seed<Eqn, Method>(
     let expected = solve(&problem);
     let n = problem.nsens_directions();
     let identity: Vec<f64> = (0..n).flat_map(|k| unit(n, k)).collect();
-    set_seed(&mut problem, &identity, n);
+    set_seed(&mut problem, &identity);
     assert_eq!(solve(&problem), expected);
 }
 
@@ -560,7 +546,6 @@ fn small_parameter<M: Matrix<T = f64> + 'static>(
 /// Three directions of `(k, y0)` for each of two lanes.
 const DECAY_SEED_BATCHED: [f64; 12] =
     [1.0, 0.0, 0.3, -2.0, 0.5, 0.5, 0.0, 1.0, 4.0, 0.1, -1.0, 2.0];
-const ROBERTSON_T_EVAL: [f64; 5] = [0.4, 4.0, 40.0, 400.0, 4000.0];
 
 // ---------------------------------------------------------------------------------------------
 // The test matrix
@@ -572,32 +557,32 @@ solver_tests! {
         steps: check_steps(exponential_decay_problem_sens::<M>(1, false).0, decay::<2>);
         steps_batched: check_steps(exponential_decay_problem_sens::<M>(2, false).0, decay::<2>);
         solve: check_solve(exponential_decay_problem_sens::<M>(1, false).0, &T_EVAL, decay::<2>, FACTOR);
-        solve_out: check_solve(exponential_decay_problem_sens_with_out::<M>().0, &T_EVAL, decay_out, FACTOR);
+        solve_out: check_solve(exponential_decay_problem_sens_with_out::<M>(), &T_EVAL, decay_out, FACTOR);
         solve_batched: check_solve(exponential_decay_problem_sens::<M>(2, false).0, &T_EVAL, decay::<2>, FACTOR);
         nonlinear: check_logistic(logistic::<Logistic, M>(), &[]);
-        against_solves: check_against_solves(controlled(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-8)), controlled(ad_test_problem::<Dense>([1.5, 3.0, 1.0], false, 1e-8)), &[0.5, 2.0, 5.0]);
+        against_solves: check_against_solves(controlled(ad_test_problem::<M>(AD_TEST_P, false, 1e-8)), controlled(ad_test_problem::<Dense>(AD_TEST_P, false, 1e-8)), &[0.5, 2.0, 5.0]);
 
-        resets: check_solve(exponential_decay_with_shift_reset_problem::<M>().0, &T_EVAL, decay_with_resets::<2>, RESETS_FACTOR);
+        resets: check_solve(exponential_decay_with_shift_reset_problem::<M>(), &T_EVAL, decay_with_resets::<2>, RESETS_FACTOR);
         resets_batched: check_solve(exponential_decay_with_time_reset_problem::<M>(2).0, &T_EVAL, decay_with_time_reset, RESETS_FACTOR);
         resets_nonlinear: check_logistic(logistic::<LogisticReset, M>(), &[]);
         state_at_reset_is_consistent: check_state_at_reset_is_consistent(logistic::<LogisticReset, M>());
         stops_on_root: check_stops_on_root(logistic::<LogisticRoot, M>(), &[]);
 
-        seed: check_solve(seeded(exponential_decay_problem_sens::<M>(1, false).0, &[0.3, -2.0], 1), &T_EVAL, decay::<2>, FACTOR);
-        seed_more_directions_than_parameters: check_solve(seeded(exponential_decay_problem_sens::<M>(1, false).0, &[1.0, 0.0, 0.3, -2.0, 0.0, 0.0], 3), &T_EVAL, decay::<2>, FACTOR);
-        seed_batched: check_solve(seeded(exponential_decay_problem_sens::<M>(2, false).0, &DECAY_SEED_BATCHED, 3), &T_EVAL, decay::<2>, FACTOR);
-        seed_out: check_solve(seeded(exponential_decay_problem_sens_with_out::<M>().0, &[0.3, -2.0, 1.0, 0.5, 0.0, 1.0], 3), &T_EVAL, decay_out, FACTOR);
+        seed: check_solve(seeded(exponential_decay_problem_sens::<M>(1, false).0, &[0.3, -2.0]), &T_EVAL, decay::<2>, FACTOR);
+        seed_more_directions_than_parameters: check_solve(seeded(exponential_decay_problem_sens::<M>(1, false).0, &[1.0, 0.0, 0.3, -2.0, 0.0, 0.0]), &T_EVAL, decay::<2>, FACTOR);
+        seed_batched: check_solve(seeded(exponential_decay_problem_sens::<M>(2, false).0, &DECAY_SEED_BATCHED), &T_EVAL, decay::<2>, FACTOR);
+        seed_out: check_solve(seeded(exponential_decay_problem_sens_with_out::<M>(), &[0.3, -2.0, 1.0, 0.5, 0.0, 1.0]), &T_EVAL, decay_out, FACTOR);
         seed_identity: check_identity_seed(exponential_decay_problem_sens::<M>(1, false).0, &T_EVAL);
         seed_resets: check_logistic(logistic::<LogisticReset, M>(), &SEED);
         seed_resets_batched: check_logistic(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED);
         seed_stops_on_root: check_stops_on_root(logistic::<LogisticRoot, M>(), &SEED);
 
         checkpointing: check_checkpointing(exponential_decay_problem_sens::<M>(1, false).0, decay::<2>, 0);
-        checkpointing_resets: check_checkpointing(exponential_decay_with_shift_reset_problem::<M>().0, decay_with_resets::<2>, 2);
+        checkpointing_resets: check_checkpointing(exponential_decay_with_shift_reset_problem::<M>(), decay_with_resets::<2>, 2);
 
         interpolate: check_interpolate(exponential_decay_problem_sens::<M>(1, false).0);
         param_change_between_solvers: check_param_change_between_solvers(exponential_decay_problem_sens::<M>(1, false).0);
-        same_steps_as_without_sens: check_same_steps_as_without_sens(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-8));
+        same_steps_as_without_sens: check_same_steps_as_without_sens(ad_test_problem::<M>(AD_TEST_P, false, 1e-8));
         single_lane_sens_atol: check_single_lane_sens_atol(exponential_decay_problem_sens::<M>(2, false).0);
         small_parameter_with_scale: check_small_parameter(small_parameter::<M>());
 
@@ -609,29 +594,29 @@ solver_tests! {
     mod nalgebra_implicit<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34] {
         mass: check_solve(exponential_decay_problem_with_mass::<M>().0, &T_EVAL, decay_with_mass, FACTOR);
         dae: check_solve(exponential_decay_with_algebraic_problem_sens::<M>().0, &T_EVAL, decay::<3>, FACTOR);
-        dae_against_solves: check_against_solves(controlled(ad_test_problem::<M>([1.5, 3.0, 1.0], true, 1e-8)), controlled(ad_test_problem::<Dense>([1.5, 3.0, 1.0], true, 1e-8)), &[0.5, 2.0, 5.0]);
+        dae_against_solves: check_against_solves(controlled(ad_test_problem::<M>(AD_TEST_P, true, 1e-8)), controlled(ad_test_problem::<Dense>(AD_TEST_P, true, 1e-8)), &[0.5, 2.0, 5.0]);
         robertson_dae: check_against_solves(robertson_sens::<M>().0, robertson_sens::<Dense>().0, &ROBERTSON_T_EVAL);
         robertson_ode_batched: check_against_solves(robertson_ode::<M>(2).0, robertson_ode::<Dense>(2).0, &ROBERTSON_T_EVAL);
 
         resets_mass: check_logistic(logistic::<LogisticResetMass, M>(), &[]);
         resets_dae: check_logistic(logistic::<LogisticDaeReset, M>(), &[]);
         resets_dae_batched: check_logistic(logistic_batched::<LogisticDaeReset, M>(), &SEED_BATCHED);
-        resets_dae_decay: check_solve(exponential_decay_with_algebraic_with_shift_reset_problem::<M>().0, &T_EVAL, decay_with_resets::<3>, RESETS_FACTOR);
+        resets_dae_decay: check_solve(exponential_decay_with_algebraic_with_shift_reset_problem::<M>(), &T_EVAL, decay_with_resets::<3>, RESETS_FACTOR);
         state_at_reset_is_consistent_dae: check_state_at_reset_is_consistent(logistic::<LogisticDaeReset, M>());
         stops_on_root_mass: check_stops_on_root(logistic::<NoReset<LogisticResetMass>, M>(), &[]);
         stops_on_root_dae: check_stops_on_root(logistic::<LogisticDaeRoot, M>(), &[]);
 
-        seed_dae: check_solve(seeded(exponential_decay_with_algebraic_problem_sens::<M>().0, &[2.0, -0.5], 2), &T_EVAL, decay::<3>, FACTOR);
+        seed_dae: check_solve(seeded(exponential_decay_with_algebraic_problem_sens::<M>().0, &[2.0, -0.5]), &T_EVAL, decay::<3>, FACTOR);
         seed_identity_robertson: check_identity_seed(robertson_sens::<M>().0, &ROBERTSON_T_EVAL);
 
-        checkpointing_dae: check_checkpointing(exponential_decay_with_algebraic_with_shift_reset_problem::<M>().0, decay_with_resets::<3>, 2);
-        same_steps_as_without_sens_dae: check_same_steps_as_without_sens(ad_test_problem::<M>([1.5, 3.0, 1.0], true, 1e-8));
+        checkpointing_dae: check_checkpointing(exponential_decay_with_algebraic_with_shift_reset_problem::<M>(), decay_with_resets::<3>, 2);
+        same_steps_as_without_sens_dae: check_same_steps_as_without_sens(ad_test_problem::<M>(AD_TEST_P, true, 1e-8));
 
         consistent_state_dae: check_consistent_state(exponential_decay_with_algebraic_problem_sens::<M>().0, &[-0.1; 3], &[&[0.0; 3]], &[&[-1.0; 3]]);
         consistent_state_mass: check_consistent_state(exponential_decay_problem_with_mass::<M>().0, &[-0.05, -0.1], &[&[0.0; 2], &[1.0; 2]], &[&[-0.5, -1.0], &[-0.05, -0.1]]);
 
         #[cfg(feature = "diffsl-llvm")]
-        dae_llvm: check_solve(exponential_decay_with_algebraic_problem_diffsl::<M, diffsol::LlvmModule>(false).0, &T_EVAL, decay::<3>, FACTOR);
+        dae_llvm: check_solve(exponential_decay_with_algebraic_problem_diffsl::<M, diffsol::LlvmModule>(false), &T_EVAL, decay::<3>, FACTOR);
     }
 
     mod faer<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
@@ -645,8 +630,8 @@ solver_tests! {
 
     mod faer_sparse<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_solve(exponential_decay_problem_sens::<M>(1, true).0, &T_EVAL, decay::<2>, FACTOR);
-        seed: check_solve(seeded(exponential_decay_problem_sens::<M>(1, true).0, &[0.3, -2.0], 1), &T_EVAL, decay::<2>, FACTOR);
-        resets: check_solve(exponential_decay_with_shift_reset_problem::<M>().0, &T_EVAL, decay_with_resets::<2>, RESETS_FACTOR);
+        seed: check_solve(seeded(exponential_decay_problem_sens::<M>(1, true).0, &[0.3, -2.0]), &T_EVAL, decay::<2>, FACTOR);
+        resets: check_solve(exponential_decay_with_shift_reset_problem::<M>(), &T_EVAL, decay_with_resets::<2>, RESETS_FACTOR);
         resets_batched: check_solve(exponential_decay_with_time_reset_problem::<M>(2).0, &T_EVAL, decay_with_time_reset, RESETS_FACTOR);
 
         #[cfg(feature = "diffsl-llvm")]
@@ -655,7 +640,7 @@ solver_tests! {
 
     mod faer_sparse_implicit<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34] {
         dae: check_solve(exponential_decay_with_algebraic_problem_sens::<M>().0, &T_EVAL, decay::<3>, FACTOR);
-        resets_dae: check_solve(exponential_decay_with_algebraic_with_shift_reset_problem::<M>().0, &T_EVAL, decay_with_resets::<3>, RESETS_FACTOR);
+        resets_dae: check_solve(exponential_decay_with_algebraic_with_shift_reset_problem::<M>(), &T_EVAL, decay_with_resets::<3>, RESETS_FACTOR);
         robertson_dae: check_against_solves(robertson_sens::<M>().0, robertson_sens::<Dense>().0, &ROBERTSON_T_EVAL);
 
         consistent_state_dae: check_consistent_state(exponential_decay_with_algebraic_problem_sens::<M>().0, &[-0.1; 3], &[&[0.0; 3]], &[&[-1.0; 3]]);
@@ -697,7 +682,7 @@ mod errors {
 
     #[test]
     fn integrate_out() {
-        let (mut problem, _) = exponential_decay_problem_sens_with_out::<M>();
+        let mut problem = exponential_decay_problem_sens_with_out::<M>();
         problem.integrate_out = true;
         let mut solver = method().solver_sens(&problem).unwrap();
         assert_solver_error!(
@@ -730,13 +715,13 @@ mod errors {
         let mut problem = exponential_decay_problem_sens::<M>(2, false).0;
         problem.sens_atol = None;
         // one parameter too many
-        set_seed(&mut problem, &[0.0; 6], 1);
+        set_seed(&mut problem, &[0.0; 6]);
         assert!(method().solver_sens(&problem).is_err());
         // 3 lanes for 2 batches
         let ctx = problem.context().clone_with_nbatch(3).unwrap();
         problem.sens_seed = Some(ctx.vector_zeros(2));
         assert!(method().solver_sens(&problem).is_err());
-        set_seed(&mut problem, &[0.0; 4], 1);
+        set_seed(&mut problem, &[0.0; 4]);
         assert!(method().solver_sens(&problem).is_ok());
     }
 
@@ -744,7 +729,7 @@ mod errors {
     #[test]
     fn sens_atol_of_other_directions() {
         let (mut problem, _) = exponential_decay_problem_sens::<M>(1, false);
-        set_seed(&mut problem, &[0.3, -2.0], 1);
+        set_seed(&mut problem, &[0.3, -2.0]);
         assert!(method().solver_sens(&problem).is_err());
     }
 
@@ -753,7 +738,7 @@ mod errors {
     fn reset_of_state_with_other_directions() {
         let mut problem = logistic::<LogisticReset, M>();
         let mut state = method().state_sens(&problem).unwrap();
-        set_seed(&mut problem, &SEED[..3], 1);
+        set_seed(&mut problem, &SEED[..3]);
         let before = state.clone();
         assert_solver_error!(
             state.as_mut().apply_reset_with_sens(&problem, 0),
@@ -852,7 +837,7 @@ mod statistics {
         fn run<Eqn, Method>(
             method: &Method,
             problem: &OdeSolverProblem<Eqn>,
-            _: &OdeSolverSolution<Eqn::V>,
+            _: &(),
         ) -> OdeSolverStatistics
         where
             Eqn: OdeEquationsImplicitSens<T = f64, V: DefaultDenseMatrix>,
@@ -863,7 +848,7 @@ mod statistics {
             solver.get_statistics().clone()
         }
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
-            exponential_decay_with_shift_reset_problem::<M>(), run), @r###"
+            (exponential_decay_with_shift_reset_problem::<M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf          85       11     244       0     36      1      0      0    11    24   126   133     2     0
         tr_bdf2     103        0     479       0     12      1      0      0     0    11   243   253     3     0

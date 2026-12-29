@@ -413,6 +413,21 @@ pub fn ad_test_problem<M: Matrix>(
     .unwrap()
 }
 
+/// The model for the tests of the sensitivities, with derivative solves that converge to 1e-6.
+/// `max_iter` limits them, if given.
+#[cfg(test)]
+pub(crate) fn ad_test_problem_for_sens<M: Matrix<T = f64>>(
+    dae: bool,
+    max_iter: Option<usize>,
+) -> OdeSolverProblem<AdTestEqn<M>> {
+    let mut problem = ad_test_problem::<M>([1.5, 3.0, 1.0], dae, 1e-8);
+    problem.ode_options.derivative_solve_tolerance = 1e-6;
+    if let Some(max_iter) = max_iter {
+        problem.ode_options.derivative_solve_max_iter = max_iter;
+    }
+    problem
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

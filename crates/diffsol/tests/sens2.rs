@@ -142,17 +142,10 @@ where
     Method: OdeMethodSens2<ModelEqn<D, M>>,
 {
     let (t_root, _) = logistic_stop::<D>(&LOGISTIC_P);
-    // the last time is that of the root, which is not a fixed time
-    let exact = |p: &[f64], t: f64| {
-        if t < t_root - 1e-3 {
-            logistic_at::<D>(p, t)
-        } else {
-            logistic_stop::<D>(p).1
-        }
-    };
+    let exact = logistic_to_stop::<D>;
     let mut solver = method.solver_sens2(&problem).unwrap();
     let (ys, sens, sens2, reason) = solver
-        .solve_dense_second_order_sensitivities(&[0.2, 0.4, 2.0])
+        .solve_dense_second_order_sensitivities(&STOP_T_EVAL)
         .unwrap();
     assert!(matches!(reason, OdeSolverStopReason::RootFound(_, 0)));
     let t = solver.state().t;
@@ -168,7 +161,7 @@ where
     let what = "time at the stop";
     assert_dense(&problem, what, &ys, &sens, &sens2, &times, exact);
 
-    let mut soln = Solution::new_dense(vec![0.2, 0.4, 2.0]).unwrap();
+    let mut soln = Solution::new_dense(STOP_T_EVAL.to_vec()).unwrap();
     let solver = method
         .solver_sens2(&problem)
         .unwrap()
@@ -507,15 +500,6 @@ fn with_pairs<Eqn: OdeEquations>(mut problem: OdeSolverProblem<Eqn>) -> OdeSolve
     problem
 }
 
-fn robertson<const DAE: bool, M: Matrix<T = f64>>(
-    rtol: f64,
-    atol: f64,
-) -> OdeSolverProblem<ModelEqn<Robertson<DAE>, M>> {
-    model_problem(&[0.04, 1e4, 3e7], rtol, atol)
-}
-
-const ROBERTSON_T_EVAL: [f64; 4] = [0.4, 4.0, 40.0, 400.0];
-const AD_TEST_P: [f64; 3] = [1.5, 3.0, 1.0];
 const AD_TEST_T_EVAL: [f64; 3] = [0.5, 2.0, 5.0];
 
 // ---------------------------------------------------------------------------------------------
@@ -528,18 +512,18 @@ solver_tests! {
         solve: check_solve(logistic::<Logistic, M>());
         against_sens: check_against_sens(controlled(ad_test_problem::<M>(AD_TEST_P, false, 1e-8)), controlled(ad_test_problem::<Dense>(AD_TEST_P, false, 1e-8)), &AD_TEST_T_EVAL);
         pairs: check_solve(with_pairs(logistic::<Logistic, M>()));
-        seed: check_solve(seeded(logistic::<Logistic, M>(), &SEED, 2));
-        seed_batched: check_solve(seeded(logistic_batched::<Logistic, M>(), &SEED_BATCHED, 2));
+        seed: check_solve(seeded(logistic::<Logistic, M>(), &SEED));
+        seed_batched: check_solve(seeded(logistic_batched::<Logistic, M>(), &SEED_BATCHED));
         interpolate: check_interpolate(logistic::<Logistic, M>());
 
         resets: check_solve(logistic::<LogisticReset, M>());
         resets_fd_time_terms: check_solve(logistic::<LogisticResetFd, M>());
         resets_pairs: check_solve(with_pairs(logistic::<LogisticReset, M>()));
-        resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, 2));
+        resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED));
         stops_on_root: check_stops_on_root(logistic::<LogisticRoot, M>());
         stops_on_root_fd_time_terms: check_stops_on_root(logistic::<NoReset<LogisticResetFd>, M>());
         stops_on_root_pairs: check_stops_on_root(with_pairs(logistic::<LogisticRoot, M>()));
-        stops_on_root_seed_batched: check_stops_on_root(seeded(logistic_batched::<LogisticRoot, M>(), &SEED_BATCHED, 2));
+        stops_on_root_seed_batched: check_stops_on_root(seeded(logistic_batched::<LogisticRoot, M>(), &SEED_BATCHED));
 
         first_order_solver_accepts_state: check_first_order_solver_accepts_state(logistic::<Logistic, M>());
         first_order_reset_is_an_error: check_first_order_reset_is_an_error(logistic::<LogisticReset, M>());
@@ -559,17 +543,17 @@ solver_tests! {
     // stiff problems and mass matrices
     mod nalgebra_implicit<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34] {
         dae: check_against_sens(controlled(ad_test_problem::<M>(AD_TEST_P, true, 1e-8)), controlled(ad_test_problem::<Dense>(AD_TEST_P, true, 1e-8)), &AD_TEST_T_EVAL);
-        robertson_ode: check_against_sens(robertson::<false, M>(1e-8, 1e-12), robertson::<false, Dense>(1e-8, 1e-12), &ROBERTSON_T_EVAL);
-        robertson_dae: check_against_sens(robertson::<true, M>(1e-8, 1e-12), robertson::<true, Dense>(1e-8, 1e-12), &ROBERTSON_T_EVAL);
+        robertson_ode: check_against_sens(robertson_model::<false, M>(1e-8, 1e-12), robertson_model::<false, Dense>(1e-8, 1e-12), &ROBERTSON_T_EVAL[..4]);
+        robertson_dae: check_against_sens(robertson_model::<true, M>(1e-8, 1e-12), robertson_model::<true, Dense>(1e-8, 1e-12), &ROBERTSON_T_EVAL[..4]);
 
         resets_mass: check_solve(logistic::<LogisticResetMass, M>());
         resets_dae: check_solve(logistic::<LogisticDaeReset, M>());
-        resets_dae_seed_batched: check_solve(seeded(logistic_batched::<LogisticDaeReset, M>(), &SEED_BATCHED, 2));
+        resets_dae_seed_batched: check_solve(seeded(logistic_batched::<LogisticDaeReset, M>(), &SEED_BATCHED));
         stops_on_root_mass: check_stops_on_root(logistic::<NoReset<LogisticResetMass>, M>());
         stops_on_root_dae: check_stops_on_root(logistic::<LogisticDaeRoot, M>());
 
-        steps_near_first_order_ode: check_steps_near_first_order(robertson::<false, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL, 0.1);
-        steps_near_first_order_dae: check_steps_near_first_order(robertson::<true, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL, 0.1);
+        steps_near_first_order_ode: check_steps_near_first_order(robertson_model::<false, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..4], 0.1);
+        steps_near_first_order_dae: check_steps_near_first_order(robertson_model::<true, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..4], 0.1);
         set_consistent: check_set_consistent(logistic::<LogisticDaeReset, M>());
 
         #[cfg(feature = "diffsl-llvm")]
@@ -584,7 +568,7 @@ solver_tests! {
 
     mod faer<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_solve(logistic::<Logistic, M>());
-        resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, 2));
+        resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED));
     }
 
     mod faer_implicit<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34] {
@@ -602,7 +586,7 @@ solver_tests! {
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_solve(logistic::<Logistic, M>());
-        resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, 2));
+        resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED));
     }
 }
 
@@ -724,7 +708,7 @@ mod statistics {
     #[test]
     fn robertson_dae() {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
-            (robertson::<true, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..]), run), @r###"
+            (robertson_model::<true, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..4]), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf         221        1    1538       1     37      1      3      0     1    32     0     0     0     0
         tr_bdf2     374        3    6175       0     38      1      1      0     3    33     0     0     0     0

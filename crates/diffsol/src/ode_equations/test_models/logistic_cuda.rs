@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
 
+use super::{exact_solution, logistic::logistic_state};
 use crate::{
     ode_solver::problem::OdeSolverSolution, ConstantOp, ConstantOpSens, ConstantOpSensAdjoint,
     Context, CudaContext, CudaMat, CudaVec, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian,
@@ -251,19 +252,9 @@ pub fn logistic_cuda_problem<T: ScalarCuda>(
         Default::default(),
     )
     .unwrap();
-    let mut soln = OdeSolverSolution {
-        atol: problem.atol.clone(),
-        rtol: problem.rtol,
-        ..Default::default()
-    };
-    for i in 0..10 {
-        let t = i as f64;
-        let y = |r: f64| {
-            let e = (r * t).exp();
-            Y0 * e / (1.0 - Y0 + Y0 * e)
-        };
-        let dydr = lanes(&|r| t * y(r) * (1.0 - y(r)));
-        soln.push_sens(lanes(&y), T::from_f64(t).unwrap(), &[dydr]);
-    }
+    let y0 = T::from_f64(Y0).unwrap();
+    let soln = exact_solution(&problem, (0..10).map(f64::from), |p, t| {
+        vec![logistic_state(p[0], T::one(), y0, t)]
+    });
     (problem, soln)
 }

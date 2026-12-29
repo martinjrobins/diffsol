@@ -26,8 +26,8 @@ use super::config::BdfConfig;
 use super::jacobian_update::solve_with_jacobian_updates;
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, root_at_tstop,
-    tstop_roundoff, AugmentedOdeSolverMethod,
+    at_stop_time, check_interpolate_bounds, check_interpolate_shape, check_interpolate_time,
+    root_at_tstop, tstop_roundoff, AugmentedOdeSolverMethod,
 };
 use super::pi_controller::pi_controller_raw;
 use super::sensitivities::SensitivitiesOdeSolverMethod;
@@ -936,29 +936,20 @@ where
         &mut self,
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
-        // check if the we are at tstop
-        let state = &self.state;
-        let troundoff = tstop_roundoff(tstop, state.h);
-        if abs(state.t - tstop) <= troundoff {
-            self.state.t = tstop;
+        let at_stop = at_stop_time(self.state.t, self.state.h, tstop);
+        if !matches!(at_stop, Ok(false)) {
             self.tstop = None;
-            return Ok(Some(OdeSolverStopReason::TstopReached));
-        } else if (state.h > M::T::zero() && tstop < state.t - troundoff)
-            || (state.h < M::T::zero() && tstop > state.t + troundoff)
-        {
-            let error = OdeSolverError::StopTimeBeforeCurrentTime {
-                stop_time: self.tstop.unwrap().to_f64().unwrap(),
-                state_time: state.t.to_f64().unwrap(),
-            };
-            self.tstop = None;
-
-            return Err(DiffsolError::from(error));
         }
-
+        if at_stop? {
+            self.state.t = tstop;
+            return Ok(Some(OdeSolverStopReason::TstopReached));
+        }
         // adjust the step size if the next step would overshoot tstop (next step adjusted to hit tstop),
         // or stop short of it with less than a step to go (distance to tstep split into two equal steps).
         let one = Eqn::T::one();
         let two = one + one;
+        let state = &self.state;
+        let troundoff = tstop_roundoff(tstop, state.h);
         // the distance to tstop in steps, and the time roundoff in steps
         let ratio = (tstop - state.t) / state.h;
         let ratio_roundoff = troundoff / abs(state.h);
@@ -2077,9 +2068,7 @@ where
         }
         self.tstop = Some(tstop);
         if let Some(OdeSolverStopReason::TstopReached) = self.handle_tstop(tstop)? {
-            let error = OdeSolverError::StopTimeAtCurrentTime;
-            self.tstop = None;
-            return Err(DiffsolError::from(error));
+            return Err(DiffsolError::from(OdeSolverError::StopTimeAtCurrentTime));
         }
         Ok(())
     }
@@ -2427,6 +2416,7 @@ where
 
 #[cfg(test)]
 mod test {
+    use crate::ode_equations::test_models::ad_test_model::ad_test_problem_for_sens;
     use crate::{
         matrix::dense_nalgebra_serial::NalgebraMat,
         ode_equations::test_models::exponential_decay::{
@@ -2483,25 +2473,6 @@ mod test {
         }
     }
 
-    /// The step-AD test model, its derivative solves converged to `1e-6` (`max_iter` limits
-    /// them, if given).
-    fn ad_test_problem_for_sens(
-        dae: bool,
-        max_iter: Option<usize>,
-    ) -> crate::OdeSolverProblem<crate::ode_equations::test_models::ad_test_model::AdTestEqn<M>>
-    {
-        let mut problem = crate::ode_equations::test_models::ad_test_model::ad_test_problem::<M>(
-            [1.5, 3.0, 1.0],
-            dae,
-            1e-8,
-        );
-        problem.ode_options.derivative_solve_tolerance = 1e-6;
-        if let Some(max_iter) = max_iter {
-            problem.ode_options.derivative_solve_max_iter = max_iter;
-        }
-        problem
-    }
-
     /// The BDF solver with forward sensitivities on `problem`, stepped to `t = 5`. Returns the
     /// solver, and the time after each step.
     fn sens_run_on_ad_test_model(
@@ -2529,13 +2500,13 @@ mod test {
     #[test]
     fn bdf_sens_solve_failure_updates_jacobian() {
         for dae in [false, true] {
-            let plain_problem = ad_test_problem_for_sens(dae, None);
+            let plain_problem = ad_test_problem_for_sens::<M>(dae, None);
             let (plain, _) = sens_run_on_ad_test_model(&plain_problem);
             let tol = <M as MatrixCommon>::V::from_element(3, 1e-6, Default::default());
 
             // enough iterations for an updated matrix to converge, but not a stale one: the
             // retries succeed, so no step attempt fails
-            let problem = ad_test_problem_for_sens(dae, Some(4));
+            let problem = ad_test_problem_for_sens::<M>(dae, Some(4));
             let (solver, _) = sens_run_on_ad_test_model(&problem);
             let stats = solver.get_statistics();
             assert!(
@@ -2549,7 +2520,7 @@ mod test {
                 .assert_eq_norm(plain.state().s, &tol, 1e-6, 1.0);
 
             // one fewer, and some retries fail too, so their steps are cut
-            let problem = ad_test_problem_for_sens(dae, Some(3));
+            let problem = ad_test_problem_for_sens::<M>(dae, Some(3));
             let (solver, _) = sens_run_on_ad_test_model(&problem);
             let stats = solver.get_statistics();
             assert!(

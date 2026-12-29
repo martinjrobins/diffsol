@@ -1104,6 +1104,7 @@ where
 #[cfg(test)]
 mod test {
 
+    use crate::ode_equations::test_models::ad_test_model::ad_test_problem_for_sens;
     use crate::{
         matrix::dense_nalgebra_serial::NalgebraMat,
         ode_equations::test_models::exponential_decay::exponential_decay_problem_adjoint,
@@ -1156,25 +1157,6 @@ mod test {
         );
     }
 
-    /// The step-AD test model, its derivative solves converged to `1e-6` (`max_iter` limits
-    /// them, if given).
-    fn ad_test_problem_for_sens(
-        dae: bool,
-        max_iter: Option<usize>,
-    ) -> crate::OdeSolverProblem<crate::ode_equations::test_models::ad_test_model::AdTestEqn<M>>
-    {
-        let mut problem = crate::ode_equations::test_models::ad_test_model::ad_test_problem::<M>(
-            [1.5, 3.0, 1.0],
-            dae,
-            1e-8,
-        );
-        problem.ode_options.derivative_solve_tolerance = 1e-6;
-        if let Some(max_iter) = max_iter {
-            problem.ode_options.derivative_solve_max_iter = max_iter;
-        }
-        problem
-    }
-
     /// The step times of `solver` stepped to `t = 5`.
     fn step_times<'a>(
         solver: &mut impl OdeSolverMethod<
@@ -1200,12 +1182,12 @@ mod test {
     #[test]
     fn sdirk_sens_solve_failure_updates_jacobian() {
         for dae in [false, true] {
-            let plain_problem = ad_test_problem_for_sens(dae, None);
+            let plain_problem = ad_test_problem_for_sens::<M>(dae, None);
             let mut plain = plain_problem.tr_bdf2_sens::<LS>().unwrap();
             step_times(&mut plain);
             // enough iterations for an updated matrix to converge, but not a stale one: fewer
             // and the retries fail too, more and no solve fails
-            let problem = ad_test_problem_for_sens(dae, Some(3));
+            let problem = ad_test_problem_for_sens::<M>(dae, Some(3));
             let mut solver = problem.tr_bdf2_sens::<LS>().unwrap();
             step_times(&mut solver);
             let stats = solver.get_statistics();
@@ -1228,7 +1210,7 @@ mod test {
     #[test]
     fn sdirk_step_vjp_rejects_another_tableaus_state() {
         use crate::{error::OdeSolverError, DiffsolError, OdeSolverState, StepVjp};
-        let problem = ad_test_problem_for_sens(false, None);
+        let problem = ad_test_problem_for_sens::<M>(false, None);
         let mut tr_bdf2 = problem.tr_bdf2::<LS>().unwrap();
         tr_bdf2.step().unwrap();
         let end = tr_bdf2.state_clone();

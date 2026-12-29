@@ -1,8 +1,8 @@
 use super::{
     exact_solution,
     exponential_decay::{
-        exponential_decay_init, exponential_decay_init_sens, root_0_6_and_2_0, second_shift_reset,
-        shift_reset, shift_reset_jacobian, two_roots_jacobian, zero_product,
+        exponential_decay_init, exponential_decay_init_sens, root_0_6_and_2_0, shift_reset,
+        shift_reset_jacobian, two_roots_jacobian, zero_product,
     },
 };
 use crate::{
@@ -246,12 +246,9 @@ pub fn exponential_decay_with_algebraic_problem_diffsl<
     CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
 >(
     prep_adjoint: bool,
-) -> (
-    OdeSolverProblem<crate::DiffSl<M, CG>>,
-    OdeSolverSolution<M::V>,
-) {
+) -> OdeSolverProblem<crate::DiffSl<M, CG>> {
     let out = if prep_adjoint { "k * z" } else { "u_i" };
-    let problem = OdeBuilder::<M>::new()
+    OdeBuilder::<M>::new()
         .p([0.1])
         .sens_rtol(1e-6)
         .sens_atol([1e-6])
@@ -273,21 +270,16 @@ pub fn exponential_decay_with_algebraic_problem_diffsl<
             )
             .as_str(),
         )
-        .unwrap();
-    let soln = exact_solution(&problem, times(), decay);
-    (problem, soln)
+        .unwrap()
 }
 
 /// As [exponential_decay_with_shift_reset_problem], with the algebraic state, and with
 /// `p = [k, y0]`.
 ///
 /// [exponential_decay_with_shift_reset_problem]: super::exponential_decay::exponential_decay_with_shift_reset_problem
-#[allow(clippy::type_complexity)]
-pub fn exponential_decay_with_algebraic_with_shift_reset_problem<M: Matrix + 'static>() -> (
-    OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>>,
-    OdeSolverSolution<M::V>,
-) {
-    let problem = OdeBuilder::<M>::new()
+pub fn exponential_decay_with_algebraic_with_shift_reset_problem<M: Matrix + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>> {
+    OdeBuilder::<M>::new()
         .p([0.1, 1.0])
         .sens_rtol(1e-6)
         .sens_atol([1e-6])
@@ -314,11 +306,7 @@ pub fn exponential_decay_with_algebraic_with_shift_reset_problem<M: Matrix + 'st
             zero_product::<M>,
         )
         .build()
-        .unwrap();
-    let soln = exact_solution(&problem, [second_shift_reset()], |_, _| {
-        vec![M::T::from_f64(2.0).unwrap(); 3]
-    });
-    (problem, soln)
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -332,7 +320,7 @@ mod tests {
             NalgebraVec, NonLinearOpAdjoint, NonLinearOpJacobian, NonLinearOpSens,
             NonLinearOpSensAdjoint, OdeEquations, Op, Vector,
         };
-        let (problem, _soln) = exponential_decay_with_algebraic_problem_diffsl::<
+        let problem = exponential_decay_with_algebraic_problem_diffsl::<
             NalgebraMat<f64>,
             crate::LlvmModule,
         >(true);

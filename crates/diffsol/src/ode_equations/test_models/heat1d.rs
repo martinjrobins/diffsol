@@ -64,7 +64,6 @@ fn soln<M: Matrix<T = f64>>(ctx: M::C, mgrid: usize, h: f64) -> OdeSolverSolutio
     // we'll put rather loose tolerances here, since the initial conditions have a discontinuity
     let mut soln = OdeSolverSolution {
         solution_points: Vec::new(),
-        sens_solution_points: None,
         rtol: 1e-4,
         atol: M::V::from_element(mgrid + 1, 1e-4, ctx.clone()),
         negative_time: false,

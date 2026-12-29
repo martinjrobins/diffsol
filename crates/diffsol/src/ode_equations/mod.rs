@@ -1018,11 +1018,11 @@ mod tests {
 
     #[test]
     fn ode_solver_equations_expose_optional_root_and_reset_members() {
-        let (problem_with_root, _) = exponential_decay_problem_with_root::<Mcpu>(false);
+        let problem_with_root = exponential_decay_problem_with_root::<Mcpu>(false);
         assert!(problem_with_root.eqn.root().is_some());
         assert!(problem_with_root.eqn.reset().is_none());
 
-        let (problem_with_reset, _) = exponential_decay_with_reset_problem::<Mcpu>();
+        let problem_with_reset = exponential_decay_with_reset_problem::<Mcpu>();
         assert!(problem_with_reset.eqn.root().is_some());
         assert!(problem_with_reset.eqn.reset().is_some());
     }

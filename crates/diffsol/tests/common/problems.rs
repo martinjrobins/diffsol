@@ -3,9 +3,9 @@
 use diffsol::{
     ode_equations::test_models::{
         ad_test_model::{ad_test_problem, AdTestEqn},
-        hessian_models::{model_problem_batched, HessModel, ModelEqn},
+        hessian_models::{model_problem, model_problem_batched, HessModel, ModelEqn, Robertson},
     },
-    Matrix, NalgebraMat, OdeEquationsImplicitSens, OdeSolverProblem, Op, Vector,
+    Matrix, NalgebraMat, OdeEquations, OdeEquationsImplicitSens, OdeSolverProblem, Op, Vector,
 };
 
 use super::{set_seed, LOGISTIC_P};
@@ -22,14 +22,21 @@ pub fn controlled<Eqn: OdeEquationsImplicitSens<T = f64>>(
     problem
 }
 
+/// `problem` with only the states in the error control.
+pub fn uncontrolled<Eqn: OdeEquations<T = f64>>(
+    mut problem: OdeSolverProblem<Eqn>,
+) -> OdeSolverProblem<Eqn> {
+    (problem.sens_rtol, problem.sens_atol) = (None, None);
+    problem
+}
+
 /// As [controlled], with the directions `seed` of the sensitivities.
 pub fn seeded<Eqn: OdeEquationsImplicitSens<T = f64>>(
     problem: OdeSolverProblem<Eqn>,
     seed: &[f64],
-    ndirections: usize,
 ) -> OdeSolverProblem<Eqn> {
     let mut problem = controlled(problem);
-    set_seed(&mut problem, seed, ndirections);
+    set_seed(&mut problem, seed);
     problem
 }
 
@@ -65,11 +72,9 @@ pub const SEED_BATCHED: [f64; 12] = [2.0, 0.0, 0.5, 0.0, 2.0, -1.0, 0.3, 0.1, 0.
 /// Models with an input for each segment of a staged solve, compiled from DiffSL.
 #[cfg(feature = "diffsl-llvm")]
 pub mod model_index {
-    use super::super::{columns, data_loss, to_vec};
     use diffsol::{
         ode_equations::diffsl::{DiffSl, DiffSlCompileOptions, DiffSlContext},
-        LlvmModule, NalgebraLU, NalgebraMat, OdeBuilder, OdeEquations, OdeMethod, OdeSolverMethod,
-        OdeSolverProblem, OdeSolverState, OdeSolverStopReason, SdirkMethod, Solution,
+        LlvmModule, NalgebraMat, OdeBuilder, OdeEquations, OdeSolverProblem,
     };
 
     type M = NalgebraMat<f64>;
@@ -132,7 +137,11 @@ pub mod model_index {
     pub const T_FIXED: f64 = 1.5;
 
     /// Times in all the segments. The last is after the stop.
-    pub const T_EVAL: [f64; 7] = [0.3, 0.6, 0.9, 1.1, 1.35, 1.5, 3.0];
+    pub const TO_STOP: &[f64] = &[0.3, 0.6, 0.9, 1.1, 1.35, 1.5, 3.0];
+    /// [TO_STOP], without the last time.
+    pub const TO_FIXED_TIME: &[f64] = TO_STOP.split_at(6).0;
+    /// A direction of the Hessian-vector products.
+    pub const DIRECTION: [f64; 4] = [0.6, -0.4, 0.9, 0.3];
 
     /// The logistic model with resets, `LogisticReset`, with no use of `N`.
     pub const LOGISTIC_RESET: &str = "
@@ -166,37 +175,6 @@ pub mod model_index {
             .unwrap()
     }
 
-    /// The first data loss at `t_eval`, before [STOP_ROOT], of a staged ESDIRK34 solve with the
-    /// model index of the last root.
-    pub fn data_loss_of_solve(problem: &mut Problem, p: &[f64], t_eval: &[f64]) -> f64 {
-        let esdirk34 = SdirkMethod::<NalgebraLU<f64>, _>::esdirk34();
-        restart(problem, p);
-        let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
-        let mut state = esdirk34.state(problem).unwrap();
-        loop {
-            state = esdirk34
-                .solver_from_state(problem, state)
-                .unwrap()
-                .solve_soln(&mut soln)
-                .unwrap()
-                .into_state();
-            if soln.is_complete() {
-                break;
-            }
-            let Some(OdeSolverStopReason::RootFound(_, root)) = soln.stop_reason else {
-                panic!("the solve stopped with no root");
-            };
-            // the reset function is that of the model after the reset
-            problem.eqn_mut().set_model_index(root);
-            state
-                .as_mut()
-                .apply_reset_with_mass::<NalgebraLU<f64>, _>(problem)
-                .unwrap();
-        }
-        let ys = columns(&soln.ys);
-        data_loss(0, 0, ys.len(), |j| to_vec(&ys[j]))
-    }
-
     /// Set the parameters, and the model of the first segment.
     pub fn restart(problem: &mut Problem, p: &[f64]) {
         let p = diffsol::Vector::from_vec(p.to_vec(), Default::default());
@@ -205,10 +183,24 @@ pub mod model_index {
     }
 }
 
-/// The AD test model at `p = (1.5, 3, 1)`, whose initial state depends on the parameters. The
+/// The parameters of the AD test model.
+pub const AD_TEST_P: [f64; 3] = [1.5, 3.0, 1.0];
+
+/// The AD test model at [AD_TEST_P], whose initial state depends on the parameters. The
 /// tolerances are 1e-6 and 1e-10.
 pub fn ad_test<M: Matrix<T = f64>>(dae: bool) -> OdeSolverProblem<AdTestEqn<M>> {
-    let mut problem = ad_test_problem::<M>([1.5, 3.0, 1.0], dae, 1e-6);
+    let mut problem = ad_test_problem::<M>(AD_TEST_P, dae, 1e-6);
     problem.atol.fill(1e-10);
     problem
+}
+
+/// The times of the solves of the Robertson models.
+pub const ROBERTSON_T_EVAL: [f64; 5] = [0.4, 4.0, 40.0, 400.0, 4000.0];
+
+/// The Robertson model with second derivatives, as an ODE or a DAE.
+pub fn robertson_model<const DAE: bool, M: Matrix<T = f64>>(
+    rtol: f64,
+    atol: f64,
+) -> OdeSolverProblem<ModelEqn<Robertson<DAE>, M>> {
+    model_problem(&[0.04, 1e4, 3e7], rtol, atol)
 }

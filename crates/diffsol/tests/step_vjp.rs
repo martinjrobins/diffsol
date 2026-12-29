@@ -35,30 +35,6 @@ const STAGED_FACTOR: f64 = 1000.0;
 /// As [FACTOR], for a cotangent that is pulled back through all the steps to t = 5.
 const TRAJECTORY_FACTOR: f64 = 20.0;
 
-/// The solve stops at the root, t = 0.605, before the last time.
-const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
-const ROBERTSON_T_EVAL: [f64; 4] = [0.4, 4.0, 40.0, 400.0];
-const T_FINAL: f64 = 5.0;
-/// The fraction of a step at which its interpolant is differentiated.
-const THETA: f64 = 0.37;
-
-/// `problem` with only the states in the error control.
-fn uncontrolled<Eqn: OdeEquationsImplicitSens<T = f64>>(
-    mut problem: OdeSolverProblem<Eqn>,
-) -> OdeSolverProblem<Eqn> {
-    (problem.sens_rtol, problem.sens_atol) = (None, None);
-    problem
-}
-
-/// Zeros like `end`, with `y` and `dy` set.
-fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
-    let nlanes = y.context().nbatch() / end.as_ref().y.context().nbatch();
-    let mut cotangent = end.zeros_like_with_directions(nlanes).unwrap();
-    cotangent.as_mut().y.copy_from(y);
-    cotangent.as_mut().dy.copy_from(dy);
-    cotangent
-}
-
 // ---------------------------------------------------------------------------------------------
 // Checks of steps
 // ---------------------------------------------------------------------------------------------
@@ -95,7 +71,7 @@ where
         problem.eqn_mut().set_params(p);
         problem
     };
-    let p0 = M::V::from_vec(vec![1.5, 3.0, 1.0], Default::default());
+    let p0 = M::V::from_vec(AD_TEST_P.to_vec(), Default::default());
     let problem = problem_at(&p0);
     let mut solver = method.solver_vjp(&problem).unwrap();
     solver.set_stop_time(T_FINAL).unwrap();
@@ -193,15 +169,12 @@ where
 
 /// [check_step] for the first step, for steps after changes of the order and the step size, and for
 /// one that a stop time makes shorter.
-fn check_steps<M, Method>(
-    method: &Method,
-    problem: fn(bool) -> OdeSolverProblem<AdTestEqn<M>>,
-    dae: bool,
-) where
+fn check_steps<M, Method>(method: &Method, problem: OdeSolverProblem<AdTestEqn<M>>)
+where
     M: Matrix<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodVjp<AdTestEqn<M>>,
 {
-    let problem = problem(dae);
+    let dae = problem.eqn.mass().is_some();
     let mut solver = method.solver_vjp(&problem).unwrap();
     step_to(&mut solver, T_FINAL);
     // not the last step, which the stop time makes shorter
@@ -455,8 +428,6 @@ where
 // Checks of dense solves
 // ---------------------------------------------------------------------------------------------
 
-const NLOSSES: usize = 2;
-
 /// The gradients of [NLOSSES] data losses of a dense solve against its forward sensitivities. The
 /// dense solution and the state at the end are those of `solve_dense`. `near_root`: a time of
 /// `t_eval` is near a root.
@@ -518,17 +489,17 @@ where
     } else {
         OTHER_STEPS_FACTOR
     };
-    let gradient = gradient.chunks(problem.eqn.nparams());
+    let lanes = gradient.chunks(problem.eqn.nparams());
     // with other steps the root is at another time, which can be on the other side of a column
     let compare = same_steps || !near_root;
-    for (lane, (actual, expected)) in (gradient.zip(expected).enumerate()).filter(|_| compare) {
+    for (lane, (actual, expected)) in (lanes.zip(expected).enumerate()).filter(|_| compare) {
         let what = format!("{what}, same steps {same_steps}, lane {lane}");
         assert_values(problem, &what, actual, &expected, factor);
     }
 
     // `solve_dense_vjp` is the two passes, with the loss given by functions
     let split = |m: usize| (m / NLOSSES, m % NLOSSES);
-    let (loss, gradient) = method
+    let (loss, gradient_of_functions) = method
         .solver_vjp(problem)
         .unwrap()
         .solve_dense_vjp(
@@ -552,10 +523,9 @@ where
             },
         )
         .unwrap();
-    let expected = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
-    let (gradient, expected) = (to_vec(&gradient), to_vec(&expected));
     let what = "gradient of functions";
-    assert_values(problem, what, &gradient, &expected, DENSE_FACTOR);
+    let actual = to_vec(&gradient_of_functions);
+    assert_values(problem, what, &actual, &gradient, DENSE_FACTOR);
     let ys: Vec<_> = columns(&ys).iter().map(to_vec).collect();
     let expected: Vec<_> = (0..loss.context().nbatch())
         .map(split)
@@ -620,52 +590,58 @@ where
     }
 }
 
-/// [check_dense] with times at a root, between a root and the end of its step, and with a root at
-/// the last time. `reset` and `stop` are forms of the model `D` that reset and stop at the root.
-fn check_times_near_roots<D, Stop, Method>(
+/// [check_dense] with times at a reset, between a reset and the end of its step, and with a root at
+/// the last time.
+fn check_times_near_reset<D, Method>(
     method: &Method,
-    reset: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
-    stop: OdeSolverProblem<ModelEqn<Stop, NalgebraMat<f64>>>,
+    problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
 ) where
     D: HessModel,
-    Stop: HessModel,
-    Method: OdeMethodVjp<ModelEqn<D, NalgebraMat<f64>>>
-        + OdeMethodSens<ModelEqn<D, NalgebraMat<f64>>>
-        + OdeMethodVjp<ModelEqn<Stop, NalgebraMat<f64>>>
-        + OdeMethodSens<ModelEqn<Stop, NalgebraMat<f64>>>,
+    Method:
+        OdeMethodVjp<ModelEqn<D, NalgebraMat<f64>>> + OdeMethodSens<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    let (reset, stop) = (uncontrolled(reset), uncontrolled(stop));
-    let new_solver = || OdeMethodVjp::<ModelEqn<D, _>>::solver_vjp(method, &reset).unwrap();
-    let mut solver = new_solver();
-    solver.set_stop_time(2.1).unwrap();
-    let (tau, _) = step_to_root(&mut solver);
-    let step_end = solver.state().t;
-    assert!(step_end > tau);
-    let between = 0.5 * (tau + step_end);
-    check_dense(method, &reset, &[0.3, tau, between, 2.1], true);
+    let problem = uncontrolled(problem);
+    let new_solver = || method.solver_vjp(&problem).unwrap();
+    let [tau, between, _] = times_near_first_root(new_solver());
+    check_dense(method, &problem, &[0.3, tau, between, 2.1], true);
+    for last in [tau * (1.0 - 1e-9), tau, tau * (1.0 + 1e-9)] {
+        check_dense(method, &problem, &[0.3, last], true);
+    }
+    // a root at the last time within the roundoff: there is no reset
+    for last in last_times_at_root(new_solver) {
+        let tape = check_dense(method, &problem, &[0.3, last], true);
+        assert_eq!(nsegments(&problem, &tape), 1);
+        assert_gradients_of(method, &problem, &tape, |p, j| {
+            logistic_before_reset::<D>(p, [0.3, last][j])
+        });
+    }
+}
+
+/// As [check_times_near_reset], for a model that stops at the root.
+fn check_times_near_stop<D, Method>(
+    method: &Method,
+    problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
+) where
+    D: HessModel,
+    Method:
+        OdeMethodVjp<ModelEqn<D, NalgebraMat<f64>>> + OdeMethodSens<ModelEqn<D, NalgebraMat<f64>>>,
+{
+    let problem = uncontrolled(problem);
+    let new_solver = || method.solver_vjp(&problem).unwrap();
+    let [tau, between, step_end] = times_near_first_root(new_solver());
     for t_eval in [[0.2, tau, between, 2.1], [0.2, between, step_end, 2.1]] {
-        let tape = check_dense(method, &stop, &t_eval, true);
+        let tape = check_dense(method, &problem, &t_eval, true);
         assert_eq!(tape.t_eval().len(), 2);
     }
     for last in [tau * (1.0 - 1e-9), tau, tau * (1.0 + 1e-9)] {
-        check_dense(method, &reset, &[0.3, last], true);
-        check_dense(method, &stop, &[0.3, last], true);
+        check_dense(method, &problem, &[0.3, last], true);
     }
-
-    // a root at the last time within the roundoff: there is no reset, and a stop is at the root
-    let lasts = last_times_at_root(new_solver);
-    assert!(!lasts.is_empty());
-    for last in lasts {
-        let tape = check_dense(method, &reset, &[0.3, last], true);
-        assert_eq!(nsegments(&reset, &tape), 1);
-        assert_gradients_of(method, &reset, &tape, |p, j| {
-            logistic_before_reset::<D>(p, [0.3, last][j])
-        });
-        let tape = check_dense(method, &stop, &[0.3, last], true);
+    // a root at the last time within the roundoff: the stop is at the root
+    for last in last_times_at_root(new_solver) {
+        let tape = check_dense(method, &problem, &[0.3, last], true);
         assert_eq!(tape.stop().unwrap().0, last);
-        assert_gradients_of(method, &stop, &tape, |p, j| match j {
-            0 => logistic_at::<Stop>(p, 0.3),
-            _ => logistic_stop::<Stop>(p).1,
+        assert_gradients_of(method, &problem, &tape, |p, j| {
+            logistic_to_stop::<D>(p, [0.3, last][j])
         });
     }
 }
@@ -690,9 +666,7 @@ fn assert_gradients_of<Eqn, Method>(
         data_loss(lane, k, ncols, |j| out(p, j))
     });
     let actual = channels(&actual, NLOSSES);
-    for (k, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-        assert_gradient(problem, "exact", k, actual, expected, STAGED_FACTOR);
-    }
+    assert_gradients(problem, "exact", &actual, &expected, STAGED_FACTOR);
 }
 
 /// Stages of a solve, and a backward pass with a new solver for each segment, against one solver
@@ -778,9 +752,7 @@ fn check_against_solves<Eqn, Ref, Method>(
     let mut solver = method.solver_vjp(&problem).unwrap();
     let actual = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
     let actual = relative_gradients(&problem, channels(&actual, expected.len()));
-    for (k, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-        assert_gradient(&problem, "data", k, actual, expected, DENSE_FACTOR);
-    }
+    assert_gradients(&problem, "data", &actual, &expected, DENSE_FACTOR);
 }
 
 /// The solves are relative to the size of the loss, so the gradient is in proportion to it.
@@ -804,37 +776,52 @@ where
     }
 }
 
-/// All the functions of the model `code` use the model index of the segment. The reference is
-/// differences of accurate ESDIRK34 solves.
+/// A staged solve at the parameters `p`, with the model index of the last root.
 #[cfg(feature = "diffsl-llvm")]
-fn check_model_index<Method: OdeMethodVjp<model_index::Eqn>>(method: &Method, code: &str) {
-    use model_index::{data_loss_of_solve, restart, P, T_EVAL};
-
-    let t_eval = &T_EVAL[..6];
-    let expected: Vec<f64> = shared(format!("{code} {t_eval:?}"), || {
-        let mut accurate = model_index::problem(code, &P, 1e-10);
-        let mut loss = |p: &[f64]| vec![data_loss_of_solve(&mut accurate, p, t_eval)];
-        (0..P.len())
-            .flat_map(|k| derivative(&mut loss, &P, &unit(P.len(), k), 1e-5))
-            .collect()
-    });
-
-    let mut problem = model_index::problem(code, &P, 1e-8);
-    restart(&mut problem, &P);
+#[allow(clippy::type_complexity)]
+fn staged_solve<Method: OdeMethodVjp<model_index::Eqn>>(
+    method: &Method,
+    problem: &mut model_index::Problem,
+    p: &[f64],
+    t_eval: &[f64],
+) -> (
+    NalgebraMat<f64>,
+    DenseVjpTape<diffsol::NalgebraVec<f64>, Method::State>,
+) {
+    model_index::restart(problem, p);
     let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
-    let mut solver = method.solver_vjp(&problem).unwrap();
+    let mut solver = method.solver_vjp(problem).unwrap();
     let mut tape = DenseVjpTape::new(&solver);
     loop {
         solver = solver.solve_soln_vjp(&mut soln, &mut tape).unwrap();
         if soln.is_complete() {
-            break;
+            return (soln.ys, tape);
         }
         let (_, root) = tape.stop().unwrap();
         let state = solver.into_state();
         problem.eqn_mut().set_model_index(root);
-        solver = method.solver_vjp_from_state(&problem, state).unwrap();
+        solver = method.solver_vjp_from_state(problem, state).unwrap();
     }
-    drop(solver);
+}
+
+/// All the functions of the model `code` use the model index of the segment. The reference is
+/// differences of accurate ESDIRK34 solves.
+#[cfg(feature = "diffsl-llvm")]
+fn check_model_index<Method: OdeMethodVjp<model_index::Eqn>>(method: &Method, code: &str) {
+    use model_index::{P, TO_FIXED_TIME as t_eval};
+
+    let expected: Vec<f64> = shared(code.to_string(), || {
+        let esdirk34 = diffsol::SdirkMethod::<NalgebraLU<f64>, _>::esdirk34();
+        let mut accurate = model_index::problem(code, &P, 1e-10);
+        let loss = |p: &[f64]| {
+            let ys = columns(&staged_solve(&esdirk34, &mut accurate, p, t_eval).0);
+            data_loss(0, 0, ys.len(), |j| to_vec(&ys[j]))
+        };
+        gradient(loss, &P)
+    });
+
+    let mut problem = model_index::problem(code, &P, 1e-8);
+    let (_, tape) = staged_solve(method, &mut problem, &P, t_eval);
     let dgdu = &data_loss_gradients(&problem, 1, t_eval.len(), 1.0)[0];
     let mut pass = VjpPass::new(&problem, &tape, dgdu).unwrap();
     assert_eq!(pass.next_segment(), Some(2));
@@ -880,7 +867,7 @@ const NON_SYMMETRIC_MASS: &str = "
 #[rustfmt::skip]
 solver_tests! {
     mod nalgebra<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
-        steps: check_steps(ad_test::<M>, false);
+        steps: check_steps(ad_test::<M>(false));
         pull_back: check_pull_back(ad_test::<M>(false));
         stop_time_between_steps: check_stop_time_between_steps(ad_test::<M>(false));
         several_directions: check_directions(ad_test::<M>(false));
@@ -899,7 +886,8 @@ solver_tests! {
         stops_on_root: check_stops_on_root(logistic::<LogisticRoot, M>());
         stops_on_root_batched: check_stops_on_root(logistic_batched::<LogisticRoot, M>());
         stops_on_root_staged: check_staged(logistic::<LogisticRoot, M>(), &STOP_T_EVAL);
-        times_near_roots: check_times_near_roots(logistic::<LogisticReset, M>(), logistic::<LogisticRoot, M>());
+        times_near_reset: check_times_near_reset(logistic::<LogisticReset, M>());
+        times_near_stop: check_times_near_stop(logistic::<LogisticRoot, M>());
 
         #[cfg(feature = "diffsl-llvm")]
         model_index_ode: check_model_index(model_index::ODE);
@@ -907,7 +895,7 @@ solver_tests! {
 
     // stiff problems and mass matrices
     mod nalgebra_implicit<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        steps_dae: check_steps(ad_test::<M>, true);
+        steps_dae: check_steps(ad_test::<M>(true));
         pull_back_dae: check_pull_back(ad_test::<M>(true));
         several_directions_dae: check_directions(ad_test::<M>(true));
         solver_not_affected_dae: check_solver_not_affected(ad_test::<M>(true));
@@ -921,10 +909,10 @@ solver_tests! {
 
         solve_dae: check_solve(ad_test::<M>(true), &[1.0, 2.0, 5.0]);
         dae_against_solves: check_against_solves(ad_test::<M>(true), ad_test::<Dense>(true), &[1.0, 2.0, 5.0]);
-        robertson_dae: check_against_solves(robertson_adjoint::<M>().0, robertson_adjoint::<Dense>().0, &ROBERTSON_T_EVAL);
-        robertson_ode_batched: check_against_solves(robertson_ode::<M>(2).0, robertson_ode::<Dense>(2).0, &ROBERTSON_T_EVAL);
+        robertson_dae: check_against_solves(robertson_adjoint::<M>().0, robertson_adjoint::<Dense>().0, &ROBERTSON_T_EVAL[..4]);
+        robertson_ode_batched: check_against_solves(robertson_ode::<M>(2).0, robertson_ode::<Dense>(2).0, &ROBERTSON_T_EVAL[..4]);
         robertson_to_steady_state: check_solve(model_problem::<Robertson<true>, M>(&[0.04, 1e4, 3e7], 1e-6, 1e-10), &[0.4, 4e2, 4e5, 4e8]);
-        loss_scale_robertson: check_loss_scale(robertson_ode::<M>(1).0, &ROBERTSON_T_EVAL);
+        loss_scale_robertson: check_loss_scale(robertson_ode::<M>(1).0, &ROBERTSON_T_EVAL[..4]);
 
         resets_mass: check_resets(logistic::<LogisticResetMass, M>());
         resets_mass_staged: check_staged(logistic::<LogisticResetMass, M>(), &LOGISTIC_T_EVAL);
@@ -935,7 +923,8 @@ solver_tests! {
         stops_on_root_dae: check_stops_on_root(logistic::<LogisticDaeRoot, M>());
         stops_on_root_dae_batched: check_stops_on_root(logistic_batched::<LogisticDaeRoot, M>());
         stops_on_root_dae_staged: check_staged(logistic::<LogisticDaeRoot, M>(), &STOP_T_EVAL);
-        times_near_roots_dae: check_times_near_roots(logistic::<LogisticDaeReset, M>(), logistic::<LogisticDaeRoot, M>());
+        times_near_reset_dae: check_times_near_reset(logistic::<LogisticDaeReset, M>());
+        times_near_stop_dae: check_times_near_stop(logistic::<LogisticDaeRoot, M>());
 
         #[cfg(feature = "diffsl-llvm")]
         model_index_dae: check_model_index(model_index::DAE);
@@ -954,18 +943,18 @@ solver_tests! {
 
     // the logistic models have no sparsity pattern
     mod faer_sparse<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
-        steps: check_steps(ad_test::<M>, false);
+        steps: check_steps(ad_test::<M>(false));
         pull_back: check_pull_back(ad_test::<M>(false));
         solve: check_solve(ad_test::<M>(false), &[1.0, 2.0, 5.0]);
     }
 
     mod faer_sparse_implicit<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        steps_dae: check_steps(ad_test::<M>, true);
+        steps_dae: check_steps(ad_test::<M>(true));
         pull_back_dae: check_pull_back(ad_test::<M>(true));
         solver_not_affected_dae: check_solver_not_affected(ad_test::<M>(true));
         initial_state_dae: check_initial_state(ad_test::<M>(true));
         solve_dae: check_solve(ad_test::<M>(true), &[1.0, 2.0, 5.0]);
-        robertson_dae: check_against_solves(robertson_adjoint::<M>().0, robertson_adjoint::<Dense>().0, &ROBERTSON_T_EVAL);
+        robertson_dae: check_against_solves(robertson_adjoint::<M>().0, robertson_adjoint::<Dense>().0, &ROBERTSON_T_EVAL[..4]);
     }
 
     #[cfg(feature = "suitesparse")]

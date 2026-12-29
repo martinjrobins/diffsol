@@ -28,6 +28,24 @@ pub(crate) fn tstop_roundoff<T: Scalar>(tstop: T, h: T) -> T {
     T::from_f64(100.0).unwrap() * T::EPSILON * (abs(tstop) + abs(h))
 }
 
+/// True if `t` is at `tstop` within the roundoff. An error if `tstop` is before `t`, in the
+/// direction of the step size `h`.
+pub(crate) fn at_stop_time<T: Scalar>(t: T, h: T, tstop: T) -> Result<bool, DiffsolError> {
+    let troundoff = tstop_roundoff(tstop, h);
+    if abs(t - tstop) <= troundoff {
+        return Ok(true);
+    }
+    if (h > T::zero() && tstop < t - troundoff) || (h < T::zero() && tstop > t + troundoff) {
+        return Err(DiffsolError::from(
+            OdeSolverError::StopTimeBeforeCurrentTime {
+                stop_time: tstop.to_f64().unwrap(),
+                state_time: t.to_f64().unwrap(),
+            },
+        ));
+    }
+    Ok(false)
+}
+
 /// `tstop`, if the root `t_root` of a step is within the roundoff of it. The solver then moves the root
 /// and its own time to `tstop`, as [OdeSolverMethod::set_stop_time] does not accept a stop time so near.
 pub(crate) fn root_at_tstop<T: Scalar>(t_root: T, tstop: Option<T>, h: T) -> Option<T> {

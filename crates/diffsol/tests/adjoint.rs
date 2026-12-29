@@ -37,11 +37,6 @@ const SOLVES_FACTOR: f64 = 60.0;
 // Closed-form solutions of the exponential decay models, for `p = (k, y0)`
 // ---------------------------------------------------------------------------------------------
 
-fn decay_out_integral(p: &[f64], t: f64) -> Vec<f64> {
-    let integral = p[1] * (1.0 - (-p[0] * t).exp()) / p[0];
-    vec![3.0 * integral, 7.0 * integral]
-}
-
 /// As [decay_out], with the reset to 0.4 at t = 5.
 fn decay_out_with_time_reset(p: &[f64], t: f64) -> Vec<f64> {
     if t <= 5.0 {
@@ -67,8 +62,6 @@ fn algebraic_out_integral(p: &[f64], t: f64) -> Vec<f64> {
 }
 
 const T_EVAL: [f64; 5] = [1.0, 3.5, 5.5, 7.0, 9.0];
-/// The solve stops at the root, t = 0.605, before the last time.
-const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
 
 // ---------------------------------------------------------------------------------------------
 // Checks
@@ -124,49 +117,34 @@ fn exact_gradients<Eqn: OdeEquationsImplicitAdjoint<T = f64>>(
     })
 }
 
-fn assert_gradients<Eqn: OdeEquationsImplicitAdjoint<T = f64>>(
-    problem: &OdeSolverProblem<Eqn>,
-    what: &str,
-    actual: &[Eqn::V],
-    expected: &[Vec<f64>],
-    factor: f64,
-) {
-    assert_eq!(actual.len(), expected.len(), "{what}");
-    for (k, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-        assert_gradient(problem, what, k, actual, expected, factor);
-    }
-}
-
 /// The gradients of `loss` after a dense solve, which applies the resets, with all the steps in
 /// memory, and with a solver that makes them again from the checkpoints.
 fn check_loss<Eqn, Method>(
     method: &Method,
-    mut problem: OdeSolverProblem<Eqn>,
+    problem: &mut OdeSolverProblem<Eqn>,
     loss: Loss,
     t_eval: &[f64],
     out: impl Fn(&[f64], f64) -> Vec<f64>,
     integral: impl Fn(&[f64], f64) -> Vec<f64>,
     factor: f64,
-) -> OdeSolverProblem<Eqn>
-where
+) where
     Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodAdjoint<Eqn>,
 {
     problem.integrate_out = loss.has_integral();
     let t_final = *t_eval.last().unwrap();
-    let expected = exact_gradients(&problem, t_eval, loss, t_final, out, integral);
+    let expected = exact_gradients(problem, t_eval, loss, t_final, out, integral);
     for (replay, max_steps) in [(false, 100_000), (true, 5)] {
-        let mut solver = method.solver(&problem).unwrap();
+        let mut solver = method.solver(problem).unwrap();
         let (path, ..) = solver
             .solve_dense_with_checkpointing(t_eval, Some(max_steps))
             .unwrap();
         assert_eq!(path.iter().any(|segment| segment.needs_solver()), replay);
         let solver = replay.then_some(solver);
-        let actual = backward(method, &problem, path, solver, t_eval, loss);
+        let actual = backward(method, problem, path, solver, t_eval, loss);
         let what = format!("{loss:?}, replay {replay}");
-        assert_gradients(&problem, &what, &actual, &expected, factor);
+        assert_gradients(problem, &what, &actual, &expected, factor);
     }
-    problem
 }
 
 /// [check_loss] for data, for integrals, and for both.
@@ -182,33 +160,37 @@ fn check_gradients<Eqn, Method>(
     Method: OdeMethodAdjoint<Eqn>,
 {
     for loss in Loss::ALL {
-        problem = check_loss(method, problem, loss, t_eval, &out, &integral, factor);
+        check_loss(method, &mut problem, loss, t_eval, &out, &integral, factor);
     }
 }
 
 /// As [check_gradients], for one of the models with the solution [logistic_at].
 fn check_logistic<D, Method>(
     method: &Method,
-    problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
+    mut problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
 ) where
     D: HessModel,
     Method: OdeMethodAdjoint<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    let stops = D::NROOT > 0 && !D::HAS_RESET;
-    let t_eval = if stops {
-        &STOP_T_EVAL[..]
-    } else {
-        &LOGISTIC_T_EVAL
-    };
+    let t_eval = logistic_t_eval::<D>();
     {
         let mut solver = method.solver(&problem).unwrap();
         let (path, _, reason) = solver.solve_dense_with_checkpointing(t_eval, None).unwrap();
         assert_eq!(path.len(), if D::HAS_RESET { 4 } else { 1 });
-        assert_eq!(matches!(reason, OdeSolverStopReason::RootFound(..)), stops);
+        let stops = matches!(reason, OdeSolverStopReason::RootFound(..));
+        assert_eq!(stops, stops_at_root::<D>());
     }
     let (out, integral) = (logistic_at::<D>, logistic_integral::<D>);
     let loss = Loss::MoreThanOutputs;
-    let problem = check_loss(method, problem, loss, t_eval, out, integral, GROWTH_FACTOR);
+    check_loss(
+        method,
+        &mut problem,
+        loss,
+        t_eval,
+        out,
+        integral,
+        GROWTH_FACTOR,
+    );
     check_gradients(method, problem, t_eval, out, integral, GROWTH_FACTOR);
 }
 
@@ -322,13 +304,7 @@ fn check_data_at_reset<D, Method>(
         .unwrap();
     assert_eq!(path.len(), 2);
     assert_eq!(path[0].end_t(), t_reset);
-    let out = |p: &[f64], t: f64| {
-        if t == t_reset {
-            logistic_before_reset::<D>(p, t)
-        } else {
-            logistic_at::<D>(p, t)
-        }
-    };
+    let out = logistic_with_time_at_reset::<D>(t_reset);
     let before = out(&LOGISTIC_P, t_reset);
     assert_solution(&problem, "output", &columns(&ys)[0], &before, GROWTH_FACTOR);
 
@@ -349,7 +325,6 @@ fn check_reset_at_last_time<D, Method>(
     Method: OdeMethodAdjoint<ModelEqn<D, NalgebraMat<f64>>>,
 {
     let lasts = last_times_at_root(|| method.solver(&problem).unwrap());
-    assert!(!lasts.is_empty());
     let out = logistic_before_reset::<D>;
     let loss = Loss::Data;
     for last in lasts {
@@ -571,7 +546,7 @@ fn check_zero_h0<D, Method>(
 #[cfg(feature = "diffsl-llvm")]
 mod staged {
     use super::{
-        model_index::{restart, Eqn, Problem, P, STOP_ROOT, T_EVAL},
+        model_index::{restart, Eqn, Problem, P, STOP_ROOT},
         *,
     };
     use diffsol::{OdeEquations, SdirkMethod};
@@ -692,19 +667,17 @@ mod staged {
         t_eval: &[f64],
         end: Option<usize>,
     ) {
-        for loss in [Loss::Data, Loss::Integral] {
-            let expected: Vec<f64> = shared(format!("{code} {t_eval:?} {loss:?}"), || {
-                let esdirk34 = SdirkMethod::<LS, _>::esdirk34();
-                let mut accurate = model_index::problem(code, &P, 1e-10);
+        const LOSSES: [Loss; 2] = [Loss::Data, Loss::Integral];
+        let expected: [Vec<f64>; 2] = shared(format!("{code} {t_eval:?}"), || {
+            let esdirk34 = SdirkMethod::<LS, _>::esdirk34();
+            let mut accurate = model_index::problem(code, &P, 1e-10);
+            LOSSES.map(|loss| {
                 accurate.integrate_out = loss.has_integral();
-                let mut value =
-                    |p: &[f64]| vec![forward(&esdirk34, &mut accurate, p, t_eval, loss).0];
-                (0..P.len())
-                    .flat_map(|k| derivative(&mut value, &P, &unit(P.len(), k), 1e-5))
-                    .collect()
-            });
-
-            let mut problem = model_index::problem(code, &P, 1e-8);
+                gradient(|p| forward(&esdirk34, &mut accurate, p, t_eval, loss).0, &P)
+            })
+        });
+        let mut problem = model_index::problem(code, &P, 1e-8);
+        for (loss, expected) in LOSSES.into_iter().zip(&expected) {
             problem.integrate_out = loss.has_integral();
             let (_, path, times) = forward(method, &mut problem, &P, t_eval, loss);
             let roots: Vec<_> = path.iter().map(|s| s.terminal_reset_root_idx()).collect();
@@ -716,7 +689,7 @@ mod staged {
             let gradient = backward(method, &mut problem, path, &times, loss);
             let gradient = Vector::from_vec(gradient, *problem.context());
             let what = format!("{loss:?}");
-            assert_gradient(&problem, &what, 0, &gradient, &expected, GROWTH_FACTOR);
+            assert_gradient(&problem, &what, 0, &gradient, expected, GROWTH_FACTOR);
         }
     }
 
@@ -731,20 +704,13 @@ mod staged {
         assert_eq!((path.len(), path[0].end_t()), (2, t_reset));
         let gradient = backward(method, &mut problem, path, &t_eval, loss);
         let gradient = Vector::from_vec(gradient, *problem.context());
+        let out = logistic_with_time_at_reset::<LogisticReset>(t_reset);
         let expected = gradients_of(&problem, 1, |lane, k, p| {
-            data_loss(lane, k, 3, |j| match j {
-                1 => logistic_before_reset::<LogisticReset>(p, t_reset),
-                _ => logistic_at::<LogisticReset>(p, t_eval[j]),
-            })
+            data_loss(lane, k, 3, |j| out(p, t_eval[j]))
         });
         assert_gradient(&problem, "data", 0, &gradient, &expected[0], GROWTH_FACTOR);
     }
-
-    pub const TO_FIXED_TIME: &[f64] = T_EVAL.split_at(6).0;
-    pub const TO_STOP: &[f64] = &T_EVAL;
 }
-
-const ROBERTSON_T_EVAL: [f64; 5] = [0.4, 4.0, 40.0, 400.0, 4000.0];
 
 // ---------------------------------------------------------------------------------------------
 // The test matrix
@@ -754,15 +720,15 @@ const ROBERTSON_T_EVAL: [f64; 5] = [0.4, 4.0, 40.0, 400.0, 4000.0];
 solver_tests! {
     mod nalgebra<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_gradients(exponential_decay_problem_adjoint::<M>(1, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        more_losses_than_outputs: check_loss(exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        more_losses_than_outputs: check_loss(&mut exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         solve_without_error_control: check_gradients(exponential_decay_problem_adjoint::<M>(1, false, true).0, &T_EVAL, decay_out, decay_out_integral, 100.0);
         solve_batched: check_gradients(exponential_decay_problem_adjoint::<M>(2, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         nonlinear: check_logistic(logistic::<Logistic, M>());
-        against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], false, 1e-8), &[0.5, 2.0, 5.0]);
+        against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, false, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, false, 1e-8), &[0.5, 2.0, 5.0]);
 
         resets: check_logistic(logistic::<LogisticReset, M>());
         resets_batched: check_logistic(logistic_batched::<LogisticReset, M>());
-        resets_at_fixed_time_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2).0, &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
+        resets_at_fixed_time_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
         resets_staged: check_staged(logistic::<LogisticReset, M>());
         reset_at_last_time: check_reset_at_last_time(logistic::<LogisticReset, M>());
         data_at_reset: check_data_at_reset(logistic::<LogisticReset, M>());
@@ -770,17 +736,17 @@ solver_tests! {
         stops_on_root: check_logistic(logistic::<LogisticRoot, M>());
         stop_column: check_stop_column(logistic::<LogisticRoot, M>());
 
-        nonzero_start: check_nonzero_start(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-8), &[0.5, 2.0, 5.0]);
-        loss_scale: check_loss_scale(ad_test_problem::<M>([1.5, 3.0, 1.0], false, 1e-6), &[0.5, 2.0, 5.0]);
+        nonzero_start: check_nonzero_start(ad_test_problem::<M>(AD_TEST_P, false, 1e-8), &[0.5, 2.0, 5.0]);
+        loss_scale: check_loss_scale(ad_test_problem::<M>(AD_TEST_P, false, 1e-6), &[0.5, 2.0, 5.0]);
         many_data_points: check_many_data_points(exponential_decay_problem_adjoint::<M>(1, true, false).0, decay_out);
         zero_h0: check_zero_h0(logistic::<Logistic, M>());
 
         #[cfg(feature = "diffsl-llvm")]
         solve_llvm: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         #[cfg(feature = "diffsl-llvm")]
-        model_index: staged::check_model_index(model_index::ODE, staged::TO_FIXED_TIME, None);
+        model_index: staged::check_model_index(model_index::ODE, model_index::TO_FIXED_TIME, None);
         #[cfg(feature = "diffsl-llvm")]
-        model_index_stops_on_root: staged::check_model_index(model_index::ODE, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_stops_on_root: staged::check_model_index(model_index::ODE, model_index::TO_STOP, Some(model_index::STOP_ROOT));
         #[cfg(feature = "diffsl-llvm")]
         data_at_reset_staged: staged::check_data_at_reset();
     }
@@ -788,7 +754,7 @@ solver_tests! {
     // stiff problems and mass matrices
     mod nalgebra_implicit<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34] {
         dae: check_gradients(exponential_decay_with_algebraic_problem_adjoint::<M>(true).0, &T_EVAL, algebraic_out, algebraic_out_integral, FACTOR);
-        dae_against_solves: check_against_solves(ad_test_problem::<M>([1.5, 3.0, 1.0], true, 1e-8), ad_test_problem::<Dense>([1.5, 3.0, 1.0], true, 1e-8), &[0.5, 2.0, 5.0]);
+        dae_against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, true, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, true, 1e-8), &[0.5, 2.0, 5.0]);
         robertson_dae: check_against_solves(robertson_adjoint::<M>().0, robertson_adjoint::<Dense>().0, &ROBERTSON_T_EVAL);
         robertson_ode_batched: check_against_solves(robertson_ode::<M>(2).0, robertson_ode::<Dense>(2).0, &ROBERTSON_T_EVAL);
 
@@ -808,17 +774,17 @@ solver_tests! {
         many_data_points_dae: check_many_data_points(exponential_decay_with_algebraic_problem_adjoint::<M>(false).0, algebraic_out);
 
         #[cfg(feature = "diffsl-llvm")]
-        dae_llvm: check_gradients(exponential_decay_with_algebraic_problem_diffsl::<M, diffsol::LlvmModule>(true).0, &T_EVAL, algebraic_out, algebraic_out_integral, FACTOR);
+        dae_llvm: check_gradients(exponential_decay_with_algebraic_problem_diffsl::<M, diffsol::LlvmModule>(true), &T_EVAL, algebraic_out, algebraic_out_integral, FACTOR);
         #[cfg(feature = "diffsl-llvm")]
-        model_index_dae: staged::check_model_index(model_index::DAE, staged::TO_FIXED_TIME, None);
+        model_index_dae: staged::check_model_index(model_index::DAE, model_index::TO_FIXED_TIME, None);
         #[cfg(feature = "diffsl-llvm")]
-        model_index_dae_stops_on_root: staged::check_model_index(model_index::DAE, staged::TO_STOP, Some(model_index::STOP_ROOT));
+        model_index_dae_stops_on_root: staged::check_model_index(model_index::DAE, model_index::TO_STOP, Some(model_index::STOP_ROOT));
     }
 
     mod faer<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_gradients(exponential_decay_problem_adjoint::<M>(1, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        more_losses_than_outputs: check_loss(exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2).0, &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
+        more_losses_than_outputs: check_loss(&mut exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
     }
 
     mod faer_implicit<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34] {
@@ -828,8 +794,8 @@ solver_tests! {
     mod faer_sparse<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_gradients(exponential_decay_problem_adjoint::<M>(1, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         #[ignore = "bug: AdjointRhs::new uses the sparsity of the outputs for a matrix with one column for each loss"]
-        more_losses_than_outputs: check_loss(exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2).0, &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
+        more_losses_than_outputs: check_loss(&mut exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
 
         #[cfg(feature = "diffsl-llvm")]
         solve_llvm: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
@@ -848,7 +814,7 @@ solver_tests! {
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve_batched: check_gradients(exponential_decay_problem_adjoint::<M>(2, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2).0, &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
+        resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
         logistic_kernels: check_against_solves(diffsol::ode_equations::test_models::logistic_cuda::logistic_cuda_problem::<f64>(&[1.0, 0.5]).0, diffsol::ode_equations::test_models::logistic_cuda::logistic_cuda_problem::<f64>(&[1.0, 0.5]).0, &T_EVAL);
     }
 
