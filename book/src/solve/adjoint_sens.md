@@ -9,7 +9,6 @@ diffsol has two adjoint methods:
 
 We generally recommend the discrete adjoint. It does not solve a second ODE, so it is usually faster. With no root events, its gradient is also the exact gradient of the forward solve, with the step sizes held constant. With an implicit solver, the gradient is exact only to the tolerance of the linear solves in the backwards pass. The continuous adjoint is useful in the cases that the discrete adjoint does not support at the moment:
 
-- Hessian-vector products of a model that switches its equations at a reset (a change of the model index).
 - the cost function is the integral of the output.
 - the forward solve has so many steps that the tape of the discrete adjoint uses too much memory.
 
@@ -167,11 +166,12 @@ The [`solve_dense_vjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_
 
 These methods do the same as `solve_dense_vjp` at [root events](#root-events): they go through resets, or stop at a root with a stop column. The Hessian-vector products include the change of the root time with the parameters, and agree with the second-order forward sensitivities. In the stop column, `du_i` also includes the change of the stop time.
 
+If the equations change at a reset, use `solve_soln_vjp2` for each segment of the forward solve, and a `VjpPass2` with `solve_dense_vjp2_bkwd_segment` for the backwards pass. Between two forward segments, apply the reset to the state and also to its sensitivities: call `reset_event_sens`, change the equations, and then call `apply_reset_event_with_sens_mass`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/index.html) shows both loops.
+
 ### Limits
 
 The discrete adjoint has these limits:
 
-- With the second-order methods (`StepVjp2`), the model index cannot change at a reset.
 - The problem must not set `integrate_out`. A cost function that is the integral of the output is not available.
 - The tape holds the solver state after every step, so its memory increases with the number of steps. The continuous adjoint saves a checkpoint only every 500 steps (by default).
 - If the mass matrix depends on the parameters, the gradient does not include that term.

@@ -100,7 +100,7 @@ pub struct DenseVjpTape<V: Vector, S> {
     pub(crate) events: Vec<TapeEvent<S>>,
     pub(crate) starts_at_t0: bool,
     /// the steps and the resets differentiated the forward sensitivities of the states: the tape is
-    /// from [crate::StepVjp2::solve_dense_vjp2_fwd]
+    /// from [crate::StepVjp2::solve_dense_vjp2_fwd] or [crate::StepVjp2::solve_soln_vjp2]
     pub(crate) with_sens: bool,
 }
 
@@ -127,12 +127,13 @@ pub(crate) struct TapeRecord<V: Vector> {
     /// `y(t_i)`, if the model has an output function
     pub(crate) y: Option<V>,
     /// the forward sensitivities at `t_i`, if the model has an output function and the tape is
-    /// from [crate::StepVjp2::solve_dense_vjp2_fwd]
+    /// from [crate::StepVjp2::solve_dense_vjp2_fwd] or [crate::StepVjp2::solve_soln_vjp2]
     pub(crate) s: Option<V>,
 }
 
 impl<V: Vector, S: OdeSolverState<V>> DenseVjpTape<V, S> {
-    /// An empty tape for a forward solve with [StepVjp::solve_soln_vjp] from the state of `solver`.
+    /// An empty tape for a forward solve with [StepVjp::solve_soln_vjp] or
+    /// [crate::StepVjp2::solve_soln_vjp2] from the state of `solver`.
     pub fn new<'a, Eqn, M>(solver: &M) -> Self
     where
         Eqn: OdeEquations<T = V::T, V = V> + 'a,
@@ -698,7 +699,6 @@ where
     S: OdeSolverMethod<'a, Eqn>,
 {
     let mut tape = DenseVjpTape::new(solver);
-    tape.with_sens = with_sens;
     let mut col = 0;
     loop {
         let (reason, next_col) =
@@ -723,7 +723,7 @@ where
 /// the solver is moved back to it, and a reset is not applied.
 ///
 /// Returns the stop reason and the first column that was not reached (the stop column at a stop).
-fn forward_stage<'a, Eqn, S>(
+pub(crate) fn forward_stage<'a, Eqn, S>(
     solver: &mut S,
     t_eval: &[Eqn::T],
     start_col: usize,
@@ -767,6 +767,14 @@ where
         return Err(ode_solver_error!(
             Other,
             "the solver and the solution should continue from the end of the tape"
+        ));
+    }
+    if tape.checkpoints.is_empty() && tape.records.is_empty() {
+        tape.with_sens = with_sens;
+    } else if tape.with_sens != with_sens {
+        return Err(ode_solver_error!(
+            Other,
+            "a tape cannot have stages of both solve_soln_vjp and solve_soln_vjp2"
         ));
     }
     let DenseVjpTape {

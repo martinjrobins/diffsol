@@ -255,6 +255,11 @@
 //! [OdeSolverMethod::solve_soln_with_checkpointing], or
 //! [SensitivitiesOdeSolverMethod::solve_soln_with_sens_checkpointing] for the second order.
 //!
+//! The table is for the continuous adjoint. With the discrete adjoint ([StepVjp] and [StepVjp2]),
+//! [VjpPass] and [VjpPass2] do both stages of the adjoint jump. You change the equations between two
+//! segments, and apply only the forward jump: that of the state for [StepVjp::solve_soln_vjp], and
+//! also that of the first-order sensitivities for [StepVjp2::solve_soln_vjp2].
+//!
 //! ## Nonlinear and linear solvers
 //!
 //! diffsol provides generic nonlinear and linear solvers that are used internally by the ODE
@@ -512,7 +517,7 @@ pub use ode_solver::{
     solution::Solution,
     state::OdeSolverState,
     step_ad::{DenseVjpTape, StepVjp, VjpPass},
-    step_ad2::StepVjp2,
+    step_ad2::{StepVjp2, VjpPass2},
     tableau::Tableau,
     tableau::{TableauMat, TableauVec},
 };
