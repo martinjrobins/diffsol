@@ -750,6 +750,31 @@ impl Logistic {
         let (r, k, y0) = (p[0], p[1], p[2]);
         k * y0 / (y0 + (k - y0) * (-r * t).exp())
     }
+
+    /// The gradient and the Hessian of the output `g(t)` with respect to `p`, from central
+    /// differences of [Self::solution].
+    pub fn output_derivatives(p: &[f64], t: f64) -> (Vec<f64>, Vec<Vec<f64>>) {
+        let g = |shifts: &[(usize, f64)]| {
+            let mut p = p.to_vec();
+            for &(i, h) in shifts {
+                p[i] += h;
+            }
+            Self::solution(&p, t).powi(2)
+        };
+        let h = 1e-5;
+        let grad = (0..3)
+            .map(|k| (g(&[(k, h)]) - g(&[(k, -h)])) / (2.0 * h))
+            .collect();
+        let h = 1e-4;
+        let second = |k, l| {
+            let g = |a, b| g(&[(k, a), (l, b)]);
+            (g(h, h) - g(h, -h) - g(-h, h) + g(-h, -h)) / (4.0 * h * h)
+        };
+        let hess = (0..3)
+            .map(|k| (0..3).map(|l| second(k, l)).collect())
+            .collect();
+        (grad, hess)
+    }
 }
 
 impl HessModel for Logistic {

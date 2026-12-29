@@ -294,7 +294,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicit,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_from_state(self, state)
+            SdirkMethod::<LS, _>::$tableau().solver_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with forward sensitivities, given the initial state.\n\n",
@@ -316,7 +316,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_sens_from_state(self, state)
+            SdirkMethod::<LS, _>::$tableau().solver_sens_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for adjoint sensitivity analysis.\n\n",
@@ -343,7 +343,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_adjoint(self, checkpointer, solver, nout_override)
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint(self, checkpointer, solver, nout_override)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK adjoint initial state.")]
@@ -354,7 +354,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).state_adjoint(self, adjoint_eqn)
+            SdirkMethod::<LS, _>::$tableau().state_adjoint(self, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK adjoint solver instance from an existing state.")]
@@ -373,7 +373,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_adjoint_from_state(self, state, adjoint_eqn)
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint_from_state(self, state, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with a consistent initial state.\n\n",
@@ -388,7 +388,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicit,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver(self)
+            SdirkMethod::<LS, _>::$tableau().solver(self)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with forward sensitivities and consistent initial state.\n\n",
@@ -408,7 +408,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_sens(self)
+            SdirkMethod::<LS, _>::$tableau().solver_sens(self)
         }
     };
 }
@@ -428,7 +428,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquations,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).solver_from_state(self, state)
+            ExplicitRkMethod::$tableau().solver_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance with forward sensitivities, given the initial state.\n\n",
@@ -448,7 +448,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).solver_sens_from_state(self, state)
+            ExplicitRkMethod::$tableau().solver_sens_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance for adjoint sensitivity analysis.\n\n",
@@ -474,7 +474,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).solver_adjoint(self, checkpointer, solver, nout_override)
+            ExplicitRkMethod::$tableau().solver_adjoint(self, checkpointer, solver, nout_override)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta adjoint initial state.")]
@@ -485,7 +485,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).state_adjoint(self, adjoint_eqn)
+            ExplicitRkMethod::$tableau().state_adjoint(self, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta adjoint solver instance from an existing state.")]
@@ -500,7 +500,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).solver_adjoint_from_state(self, state, adjoint_eqn)
+            ExplicitRkMethod::$tableau().solver_adjoint_from_state(self, state, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance with initial state.\n\n",
@@ -512,7 +512,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquations,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).solver(self)
+            ExplicitRkMethod::$tableau().solver(self)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance with forward sensitivities.\n\n",
@@ -529,7 +529,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            ExplicitRkMethod::new(Tableau::$tableau()).solver_sens(self)
+            ExplicitRkMethod::$tableau().solver_sens(self)
         }
     };
 }
@@ -1030,8 +1030,6 @@ where
     /// This method creates an explicit RK solver using the provided Butcher tableau. For built-in
     /// tableaus like Tsitouras 4(5), use the specialized method [`Self::tsit45_solver`].
     ///
-    /// # Type Parameters
-    ///
     /// # Arguments
     /// - `state`: The initial state for the solver
     /// - `tableau`: The Butcher tableau defining the explicit RK method
@@ -1053,8 +1051,6 @@ where
     ///
     /// This method creates an explicit RK solver that simultaneously solves the state equations and the
     /// forward sensitivity equations. For built-in tableaus, use specialized methods like [`Self::tsit45_solver_sens`].
-    ///
-    /// # Type Parameters
     ///
     /// # Arguments
     /// - `state`: The initial state for the solver (including sensitivities)
@@ -1101,7 +1097,7 @@ macro_rules! sdirk_solver_sens2_from_tableau {
             Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
             DiffsolError,
         > {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_sens2_from_state(self, state)
+            SdirkMethod::<LS, _>::$tableau().solver_sens2_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
@@ -1113,7 +1109,7 @@ macro_rules! sdirk_solver_sens2_from_tableau {
             Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
             DiffsolError,
         > {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_sens2(self)
+            SdirkMethod::<LS, _>::$tableau().solver_sens2(self)
         }
     };
 }
@@ -1297,7 +1293,7 @@ macro_rules! sdirk_solver_adjoint2_from_tableau {
             >,
             DiffsolError,
         > {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_adjoint2(self, checkpointer, solver, nout_override)
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint2(self, checkpointer, solver, nout_override)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
@@ -1324,7 +1320,7 @@ macro_rules! sdirk_solver_adjoint2_from_tableau {
             >,
             DiffsolError,
         > {
-            SdirkMethod::<LS, _>::new(Tableau::$tableau()).solver_adjoint2_from_state(self, state, adjoint_eqn, adjoint2_eqn)
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint2_from_state(self, state, adjoint_eqn, adjoint2_eqn)
         }
     };
 }

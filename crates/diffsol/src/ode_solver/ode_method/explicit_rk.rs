@@ -1,14 +1,14 @@
 use crate::{
     error::{DiffsolError, OdeSolverError},
-    Adjoint2Equations, AdjointEquations, DefaultDenseMatrix, ExplicitRk, OdeEquations,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
+    Adjoint2Equations, AdjointEquations, DefaultDenseMatrix, ExplicitRk, NoLinearSolver,
+    OdeEquations, OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
     OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeSolverMethod,
     OdeSolverProblem, OdeSolverState, RkState, Scalar, Sens2Equations, SensEquations, Tableau,
     VectorRef,
 };
 
 use super::{
-    adjoint_state::{state_adjoint2_without_mass, state_adjoint_without_mass},
+    adjoint_state::{state_adjoint, state_adjoint2},
     OdeMethod, OdeMethodAdjoint, OdeMethodAdjoint2, OdeMethodSens, OdeMethodSens2, OdeMethodVjp,
     OdeMethodVjp2,
 };
@@ -26,6 +26,13 @@ impl<T: Scalar> ExplicitRkMethod<T> {
     pub fn tsit45() -> Self {
         Self::new(Tableau::tsit45())
     }
+}
+
+fn check_no_mass<Eqn: OdeEquations>(problem: &OdeSolverProblem<Eqn>) -> Result<(), DiffsolError> {
+    if problem.eqn.mass().is_some() {
+        return Err(OdeSolverError::MassMatrixNotSupported.into());
+    }
+    Ok(())
 }
 
 impl<Eqn> OdeMethod<Eqn> for ExplicitRkMethod<Eqn::T>
@@ -57,9 +64,7 @@ where
         problem: &OdeSolverProblem<Eqn>,
         state: &mut Self::State,
     ) -> Result<(), DiffsolError> {
-        if problem.eqn.mass().is_some() {
-            return Err(OdeSolverError::MassMatrixNotSupported.into());
-        }
+        check_no_mass(problem)?;
         state.as_mut().set_consistent_without_mass(problem);
         Ok(())
     }
@@ -167,7 +172,8 @@ where
         problem: &'a OdeSolverProblem<Eqn>,
         adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
     ) -> Result<Self::State, DiffsolError> {
-        state_adjoint_without_mass(problem, adjoint_eqn, self.tableau.order())
+        check_no_mass(problem)?;
+        state_adjoint::<NoLinearSolver, _, _, _>(problem, adjoint_eqn, self.tableau.order())
     }
 
     fn solver_adjoint_from_state<'a, S: OdeSolverMethod<'a, Eqn>>(
@@ -203,7 +209,13 @@ where
         adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
         adjoint2_eqn: &mut Adjoint2Equations<'a, Eqn, S>,
     ) -> Result<Self::State, DiffsolError> {
-        state_adjoint2_without_mass(problem, adjoint_eqn, adjoint2_eqn, self.tableau.order())
+        check_no_mass(problem)?;
+        state_adjoint2::<NoLinearSolver, _, _, _>(
+            problem,
+            adjoint_eqn,
+            adjoint2_eqn,
+            self.tableau.order(),
+        )
     }
 
     fn solver_adjoint2_from_state<'a, S: OdeSolverMethod<'a, Eqn>>(

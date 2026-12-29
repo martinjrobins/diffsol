@@ -4,13 +4,14 @@
 use diffsol::error::DiffsolError;
 use diffsol::ode_equations::{OdeEquations, OdeEquationsImplicitSecondOrderAdjoint};
 use diffsol::{
-    matrix::MatrixRef, DefaultDenseMatrix, DenseMatrix, LinearSolver, Matrix, OdeSolverProblem,
-    OdeSolverState, VectorRef, VectorView,
+    matrix::MatrixRef, DefaultDenseMatrix, DenseMatrix, Matrix, OdeSolverProblem, OdeSolverState,
+    VectorRef, VectorView,
 };
 use diffsol::{
     ode_solver_error, AdjointOdeSolverMethod, Checkpointing, CheckpointingPath, DefaultSolver,
     DenseVjpTape, OdeMethod, OdeMethodAdjoint2, OdeMethodSens2, OdeMethodVjp, OdeMethodVjp2,
-    OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StepVjp, VjpPass,
+    OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, StateRef,
+    StepVjp, VjpPass,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -45,15 +46,18 @@ macro_rules! dispatch {
     (@new Bdf, $ls:ty) => { diffsol::BdfMethod::<$ls>::new() };
     (@new Esdirk34, $ls:ty) => { diffsol::SdirkMethod::<$ls, _>::esdirk34() };
     (@new TrBdf2, $ls:ty) => { diffsol::SdirkMethod::<$ls, _>::tr_bdf2() };
-    (@new Tsit45, $ls:ty) => { diffsol::ExplicitRkMethod::tsit45() };
-    (@run $name:ident, $ls:ty, $($call:tt)*) => {
-        Run::<M, Eqn, $ls, _>::new(dispatch!(@new $name, $ls)).$($call)*
-    };
+    (@run $method:expr, $($call:tt)*) => { Run::<Eqn, _>::new($method).$($call)* };
     (@ls $name:ident, $linear_solver:expr, $($call:tt)*) => {
         match $linear_solver {
-            LinearSolverType::Default => dispatch!(@run $name, <M as DefaultSolver>::LS, $($call)*),
-            LinearSolverType::Lu => dispatch!(@run $name, <M as LuValidator<M>>::LS, $($call)*),
-            LinearSolverType::Klu => dispatch!(@run $name, <M as KluValidator<M>>::LS, $($call)*),
+            LinearSolverType::Default => {
+                dispatch!(@run dispatch!(@new $name, <M as DefaultSolver>::LS), $($call)*)
+            }
+            LinearSolverType::Lu => {
+                dispatch!(@run dispatch!(@new $name, <M as LuValidator<M>>::LS), $($call)*)
+            }
+            LinearSolverType::Klu => {
+                dispatch!(@run dispatch!(@new $name, <M as KluValidator<M>>::LS), $($call)*)
+            }
         }
     };
     ($method:expr, $linear_solver:expr, $($call:tt)*) => {
@@ -62,7 +66,9 @@ macro_rules! dispatch {
             OdeSolverType::Esdirk34 => dispatch!(@ls Esdirk34, $linear_solver, $($call)*),
             OdeSolverType::TrBdf2 => dispatch!(@ls TrBdf2, $linear_solver, $($call)*),
             // the explicit solver does not use a linear solver
-            OdeSolverType::Tsit45 => dispatch!(@run Tsit45, <M as DefaultSolver>::LS, $($call)*),
+            OdeSolverType::Tsit45 => {
+                dispatch!(@run diffsol::ExplicitRkMethod::tsit45(), $($call)*)
+            }
         }
     };
 }
@@ -87,11 +93,14 @@ where
 {
 }
 
-/// The solves with one method and the linear solver `LS`. A struct, so that the methods share the
-/// bounds of the `impl` block.
-pub(crate) struct Run<M, Eqn, LS, Method>(pub(crate) Method, PhantomData<(M, Eqn, LS)>);
+/// The linear solver of `Method`, for the resets.
+pub(crate) type Ls<Eqn, Method> =
+    <<Method as OdeMethod<Eqn>>::Solver<'static> as OdeSolverMethod<'static, Eqn>>::LS;
 
-impl<M, Eqn, LS, Method> Run<M, Eqn, LS, Method> {
+/// The solves with one method. A struct, so that the methods share the bounds of the `impl` block.
+pub(crate) struct Run<Eqn, Method>(pub(crate) Method, PhantomData<Eqn>);
+
+impl<Eqn, Method> Run<Eqn, Method> {
     pub(crate) fn new(method: Method) -> Self {
         Self(method, PhantomData)
     }
@@ -163,14 +172,31 @@ where
     })
 }
 
-impl<M, Eqn, LS, Method> Run<M, Eqn, LS, Method>
+/// The solver of the forward pass that recalculates the solution in `segment`, if it needs one. It sets
+/// its own state, so the initial state is not calculated.
+fn replay_solver<'a, Eqn, Method>(
+    method: &Method,
+    problem: &'a OdeSolverProblem<Eqn>,
+    segment: &Checkpointing<Eqn, Method::State>,
+) -> Result<Option<Method::Solver<'a>>, DiffsolError>
+where
+    Eqn: OdeEquations,
+    Method: OdeMethod<Eqn>,
+{
+    if !segment.needs_solver() {
+        return Ok(None);
+    }
+    let state = Method::State::new_without_initialise(problem)?;
+    method.solver_from_state(problem, state).map(Some)
+}
+
+impl<M, Eqn, Method> Run<Eqn, Method>
 where
     M: Matrix<T: Scalar> + DefaultSolver + LuValidator<M> + KluValidator<M> + 'static,
     M::V: DefaultDenseMatrix + Send,
     Eqn: OdeEquationsImplicitSecondOrderAdjoint<M = M, T = M::T, V = M::V, C = M::C> + 'static,
     for<'b> &'b M::V: VectorRef<M::V>,
     for<'b> &'b M: MatrixRef<M>,
-    LS: LinearSolver<M>,
     Method: AnyMethod<Eqn>,
 {
     /// Handle the root at which a forward solve returned `state`: apply the reset, or truncate `soln`
@@ -184,11 +210,41 @@ where
             return Ok(false);
         }
         // the reset is for the new model
-        state.as_mut().apply_reset_with_mass::<LS, _>(problem)?;
+        state
+            .as_mut()
+            .apply_reset_with_mass::<Ls<Eqn, Method>, _>(problem)?;
         Ok(true)
     }
 
-    pub(crate) fn solve(
+    /// As [Self::continue_after_root], for a solve with sensitivities.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn continue_after_root_sens(
+        problem: &mut OdeSolverProblem<Eqn>,
+        soln: &mut Solution<M::V>,
+        state: &mut Method::State,
+        truncate: fn(
+            &mut Solution<M::V>,
+            &OdeSolverProblem<Eqn>,
+            StateRef<'_, M::V>,
+        ) -> Result<(), DiffsolError>,
+    ) -> Result<bool, DiffsolError> {
+        let Some(root_idx) = pending_root(soln) else {
+            return Ok(false);
+        };
+        if problem.eqn.reset().is_none() {
+            truncate(soln, problem, state.as_ref())?;
+            return Ok(false);
+        }
+        // the root and f⁻ are for the model before the reset, and the reset is for the new model
+        let event = state.as_mut().reset_event_sens(problem, root_idx)?;
+        problem.eqn.set_model_index(root_idx);
+        state
+            .as_mut()
+            .apply_reset_event_with_sens_mass::<Ls<Eqn, Method>, _>(problem, event)?;
+        Ok(true)
+    }
+
+    fn solve(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         mut soln: Solution<M::V>,
@@ -204,7 +260,7 @@ where
         Ok(soln)
     }
 
-    pub(crate) fn solve_fwd_sens(
+    fn solve_fwd_sens(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         t_eval: &[M::T],
@@ -212,21 +268,15 @@ where
         let mut soln = Solution::new_dense(t_eval.to_vec())?;
         let mut solver = self.0.solver_sens(problem)?;
         while !soln.is_complete() {
-            solver = solver.solve_soln_sensitivities(&mut soln)?;
-            let Some(root_idx) = pending_root(&soln) else {
-                continue;
-            };
-            if problem.eqn.reset().is_none() {
-                soln.truncate_sens(problem, solver.state())?;
-                return Ok(soln);
+            let mut state = solver.solve_soln_sensitivities(&mut soln)?.into_state();
+            if !Self::continue_after_root_sens(
+                problem,
+                &mut soln,
+                &mut state,
+                Solution::truncate_sens,
+            )? {
+                break;
             }
-            let mut state = solver.into_state();
-            // the root and f⁻ are for the model before the reset, and the reset is for the new model
-            let event = state.as_mut().reset_event_sens(problem, root_idx)?;
-            problem.eqn.set_model_index(root_idx);
-            state
-                .as_mut()
-                .apply_reset_event_with_sens_mass::<LS, _>(problem, event)?;
             solver = self.0.solver_sens_from_state(problem, state)?;
         }
         Ok(soln)
@@ -252,8 +302,7 @@ where
         Ok((soln, checkpointing))
     }
 
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn solve_adjoint_fwd(
+    fn solve_adjoint_fwd(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         t_eval: &[M::T],
@@ -273,7 +322,7 @@ where
         Ok((soln, checkpoint))
     }
 
-    pub(crate) fn solve_continuous_adjoint(
+    fn solve_continuous_adjoint(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         final_time: M::T,
@@ -286,7 +335,7 @@ where
     }
 
     /// The backward pass with its own method, for a `checkpoint` of this forward method.
-    pub(crate) fn solve_adjoint_bkwd(
+    fn solve_adjoint_bkwd(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         checkpoint: &Checkpoint,
@@ -313,7 +362,7 @@ where
     }
 
     /// The backward pass over the segments of `checkpointing`, from a forward pass of `fwd_method`.
-    pub(crate) fn solve_adjoint_bkwds<FwdMethod: OdeMethod<Eqn>>(
+    fn solve_adjoint_bkwds<FwdMethod: OdeMethod<Eqn>>(
         &self,
         fwd_method: &FwdMethod,
         problem: &mut OdeSolverProblem<Eqn>,
@@ -322,33 +371,22 @@ where
         dgdu_eval: &[&<M::V as DefaultDenseMatrix>::M],
         nout_override: Option<usize>,
     ) -> Result<M::V, DiffsolError> {
-        let checkpointing_len = checkpointing.len();
-        if checkpointing_len == 0 {
-            return Err(ode_solver_error!(
-                Other,
-                "Adjoint backward pass requires at least one checkpointing segment"
-            ));
-        }
-
         let t_eval = if dgdu_eval.is_empty() {
             &[]
         } else {
             soln.ts.as_slice()
         };
 
-        let current_checkpointing = checkpointing
-            .pop()
-            .ok_or_else(|| ode_solver_error!(Other, "Adjoint backward pass returned no state"))?;
+        let current_checkpointing = checkpointing.pop().ok_or_else(|| {
+            ode_solver_error!(
+                Other,
+                "Adjoint backward pass requires at least one checkpointing segment"
+            )
+        })?;
         problem
             .eqn_mut()
             .set_model_index(next_model_index(&checkpointing));
-        let fwd_solver = current_checkpointing
-            .needs_solver()
-            .then(|| {
-                let state = FwdMethod::State::new_without_initialise(&*problem)?;
-                fwd_method.solver_from_state(&*problem, state)
-            })
-            .transpose()?;
+        let fwd_solver = replay_solver(fwd_method, &*problem, &current_checkpointing)?;
         let mut adjoint = self.0.solver_adjoint(
             &*problem,
             vec![current_checkpointing],
@@ -377,16 +415,10 @@ where
                 &fwd_state_minus.as_ref(),
                 &fwd_state_plus.as_ref(),
             )?;
+            // TODO: remove clone here
             let fwd_state_minus = fwd_state_minus.clone();
             problem.eqn_mut().set_model_index(model_index);
-            let fwd_solver = previous_checkpointing
-                .needs_solver()
-                .then(|| {
-                    let state = FwdMethod::State::new_without_initialise(&*problem)?;
-                    fwd_method.solver_from_state(&*problem, state)
-                })
-                .transpose()?;
-            // TODO: remove clone here
+            let fwd_solver = replay_solver(fwd_method, &*problem, &previous_checkpointing)?;
             let mut adjoint_eqn = problem.adjoint_equations(
                 vec![previous_checkpointing],
                 fwd_solver,
@@ -395,13 +427,15 @@ where
             // the rest of the jump, with the model of the previous segment. This also makes the adjoint
             // state consistent with the new adjoint equations
             self.0.set_consistent(&*problem, &mut state)?;
-            state.as_mut().apply_adjoint_reset_mass::<LS, _, _>(
-                &*problem,
-                &mut adjoint_eqn,
-                root_idx,
-                fwd_state_minus.as_ref(),
-                plus,
-            )?;
+            state
+                .as_mut()
+                .apply_adjoint_reset_mass::<Ls<Eqn, Method>, _, _>(
+                    &*problem,
+                    &mut adjoint_eqn,
+                    root_idx,
+                    fwd_state_minus.as_ref(),
+                    plus,
+                )?;
 
             adjoint = self
                 .0
@@ -409,8 +443,7 @@ where
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn solve_vjp_fwd(
+    fn solve_vjp_fwd(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         t_eval: &[M::T],
@@ -435,7 +468,7 @@ where
         Ok((soln, checkpoint))
     }
 
-    pub(crate) fn solve_vjp_bkwd(
+    fn solve_vjp_bkwd(
         &self,
         problem: &mut OdeSolverProblem<Eqn>,
         checkpoint: &Checkpoint,
@@ -494,7 +527,6 @@ where
         )
     }
 
-    #[allow(clippy::type_complexity)]
     pub(crate) fn solve_fwd_sens(
         self,
         method: OdeSolverType,
@@ -517,7 +549,6 @@ where
         )
     }
 
-    #[allow(clippy::type_complexity)]
     pub(crate) fn solve_adjoint_fwd(
         self,
         method: OdeSolverType,
@@ -548,7 +579,6 @@ where
         )
     }
 
-    #[allow(clippy::type_complexity)]
     pub(crate) fn solve_vjp_fwd(
         self,
         method: OdeSolverType,

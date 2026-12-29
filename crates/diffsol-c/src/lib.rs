@@ -461,9 +461,6 @@ pub mod ode_options_c;
 /// - [OdeSolverType::Esdirk34] — Explicit Singly Diagonally Implicit Runge-Kutta (moderately stiff).
 /// - [OdeSolverType::TrBdf2] — Trapezoidal BDF of order 2 (moderately stiff).
 /// - [OdeSolverType::Tsit45] — Tsitouras 4/5th order Explicit Runge-Kutta (non-stiff, explicit).
-///
-/// The internal `solve` methods on this enum dispatch to the appropriate diffsol solver type
-/// via the descriptors of [diffsol::OdeMethod].
 pub mod ode_solver_type;
 mod ode_solver_type2;
 /// C FFI functions for querying and converting [OdeSolverType] enum values.
