@@ -2907,6 +2907,7 @@ mod tests {
             NalgebraVec, OdeEquations, OdeSolverProblem, OdeSolverState, OdeSolverStopReason,
             SensitivitiesOdeSolverMethod, Solution, StepVjp, StepVjp2, Vector, VectorView, VjpPass,
         };
+        use std::cmp::Ordering;
 
         type M = NalgebraMat<f64>;
         type V = NalgebraVec<f64>;
@@ -3243,6 +3244,37 @@ mod tests {
             check_err(solver.solve_soln_vjp(&mut soln, &mut tape), "new_dense");
         }
 
+        /// After a root, a caller that does not change the state can continue to the stop time.
+        #[test]
+        fn stop_time_after_root() {
+            use crate::OdeSolverMethod;
+            macro_rules! stop_time {
+                ($($solver:ident $(::<$ls:ty>)?;)+) => {$(
+                    // the root is at t = 0.7
+                    let stop = problem::<LogisticRoot>(&P);
+                    for tstop in [0.71, 0.75, 0.8, 0.9, 1.0, 1.2, 1.5] {
+                        let what = format!("{} to {tstop}", stringify!($solver));
+                        let mut solver = stop.$solver$(::<$ls>)?().unwrap();
+                        solver.set_stop_time(tstop).unwrap();
+                        let mut nroots = 0;
+                        loop {
+                            match solver.step().unwrap_or_else(|e| panic!("{what}: {e}")) {
+                                OdeSolverStopReason::RootFound(..) => nroots += 1,
+                                OdeSolverStopReason::TstopReached => break,
+                                OdeSolverStopReason::InternalTimestep => {}
+                            }
+                        }
+                        assert_eq!((nroots, solver.state().t), (1, tstop), "{what}");
+                    }
+                )+};
+            }
+            stop_time! {
+                bdf::<LS>;
+                esdirk34::<LS>;
+                tsit45;
+            }
+        }
+
         /// Times at a root, between a root and the end of its step, and a root at the last time.
         #[test]
         fn times_near_roots() {
@@ -3287,39 +3319,61 @@ mod tests {
             }
         }
 
+        /// Last times that are at the first root within the roundoff. The last time changes the steps
+        /// and so the root: bisect with `end`, whether a solve ends before, at or after the root, and
+        /// then try the times a few ulps around the result.
+        fn last_times_at_root(end: impl Fn(f64) -> Ordering) -> Vec<f64> {
+            let (mut before, mut after) = (0.3, 2.1);
+            let last = loop {
+                let last = 0.5 * (before + after);
+                assert!(before < last && last < after, "no last time at the root");
+                match end(last) {
+                    Ordering::Less => before = last,
+                    Ordering::Equal => break last,
+                    Ordering::Greater => after = last,
+                }
+            };
+            (-20..20)
+                .map(|i| last * (1.0 + f64::from(i) * f64::EPSILON))
+                .filter(|last| end(*last) == Ordering::Equal)
+                .collect()
+        }
+
         /// A reset before the last time by no more than the roundoff is at the last time, whose
         /// column is the state before the reset.
         #[test]
         fn reset_within_roundoff_of_last_time() {
             use crate::{AdjointOdeSolverMethod, OdeSolverMethod};
             macro_rules! within_roundoff {
-                ($($d:ty, $solver:ident, $sens:ident, $adjoint:ident;)+) => {$({
+                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $sens:ident, $adjoint:ident $(::<$als:ty, $any:tt>)?;)+) => {$({
                     let what = concat!(stringify!($d), " ", stringify!($solver));
                     let problem = problem::<$d>(&P);
-                    // the last time changes the steps and so the root: move it until it is just
-                    // after the root
-                    let mut last = 2.1;
-                    let mut tested = 0;
-                    for i in 0..400 {
-                        let mut solver = problem.$solver::<LS>().unwrap();
+                    // where the last step ends, relative to the root
+                    let end = |last: f64| {
+                        let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                         solver.set_stop_time(last).unwrap();
-                        let root = loop {
+                        loop {
                             match solver.step().unwrap() {
-                                OdeSolverStopReason::RootFound(t, _) => break t,
-                                OdeSolverStopReason::TstopReached => break last,
+                                OdeSolverStopReason::RootFound(t, _) if t == last => {
+                                    break Ordering::Equal
+                                }
+                                OdeSolverStopReason::RootFound(..) => break Ordering::Greater,
+                                OdeSolverStopReason::TstopReached => break Ordering::Less,
                                 OdeSolverStopReason::InternalTimestep => {}
                             }
-                        };
-                        if root < last && last - root < 1e-14 {
+                        }
+                    };
+                    let mut tested = 0;
+                    for last in last_times_at_root(end) {
                             tested += 1;
                             let t_eval = [0.3, last];
-                            let tape = check!($d, problem, $solver::<LS>, $sens, &t_eval, weight);
+                            let tape = check!($d, problem, $solver$(::<$ls>)?, $sens, &t_eval, weight);
                             assert!(tape.events.is_empty(), "{what}");
                             assert_eq!(tape.t_eval(), t_eval, "{what}");
 
                             // the column is before the reset, as for a time a little earlier
                             let dense = |last: f64| {
-                                let mut solver = problem.$solver::<LS>().unwrap();
+                                let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                                 let (ys, reason) = solver.solve_dense(&[0.3, last]).unwrap();
                                 assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
                                 assert_eq!(solver.state().t, last, "{what}");
@@ -3329,35 +3383,98 @@ mod tests {
                             assert_close(&dense(last), &before, 1e-4, what);
 
                             // the continuous adjoint, whose last segment has no length
-                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                             let (path, ys, _) =
                                 solver.solve_dense_with_checkpointing(&t_eval, None).unwrap();
                             let dgdu = weights(ys.nrows(), ys.ncols(), weight);
                             let adjoint =
-                                problem.$adjoint::<LS, _>(path, Some(solver), Some(1)).unwrap();
+                                problem.$adjoint$(::<$als, $any>)?(path, Some(solver), Some(1)).unwrap();
                             let (state, _) =
                                 adjoint.solve_adjoint_backwards_pass(&t_eval, &[&dgdu]).unwrap();
-                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                             let grad = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
                             let adjoint_grad = state.as_ref().sg.clone_as_vec();
                             assert_close(&adjoint_grad, &grad.clone_as_vec(), 1e-4, what);
 
-                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                             let (_, _, reason) = solver.solve(last).unwrap();
                             assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
-                            if tested == 3 {
-                                break;
+
+                            // a loop over the steps, with or without the stop time set again
+                            for set_again in [true, false] {
+                                let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+                                solver.set_stop_time(last).unwrap();
+                                let mut nresets = 0;
+                                loop {
+                                    match solver.step().unwrap() {
+                                        OdeSolverStopReason::RootFound(t, _) => {
+                                            solver.state_mut_back(t).unwrap();
+                                            solver.apply_reset().unwrap();
+                                            nresets += 1;
+                                            if set_again && t < last {
+                                                solver.set_stop_time(last).unwrap();
+                                            }
+                                        }
+                                        OdeSolverStopReason::TstopReached => break,
+                                        OdeSolverStopReason::InternalTimestep => {}
+                                    }
+                                }
+                                assert_eq!((nresets, solver.state().t), (1, last), "{what}");
                             }
-                        }
-                        last = root * (1.0 + (1 + i % 12) as f64 * f64::EPSILON);
                     }
-                    assert_eq!(tested, 3, "{what}: no last time just after the root");
+                    assert!(tested > 0, "{what}");
                 })+};
             }
             within_roundoff! {
-                LogisticReset, bdf, bdf_sens, bdf_solver_adjoint;
-                LogisticReset, esdirk34, esdirk34_sens, esdirk34_solver_adjoint;
-                LogisticDaeReset, bdf, bdf_sens, bdf_solver_adjoint;
+                LogisticReset, bdf::<LS>, bdf_sens, bdf_solver_adjoint::<LS, _>;
+                LogisticReset, esdirk34::<LS>, esdirk34_sens, esdirk34_solver_adjoint::<LS, _>;
+                LogisticReset, tsit45, tsit45_sens, tsit45_solver_adjoint;
+                LogisticDaeReset, bdf::<LS>, bdf_sens, bdf_solver_adjoint::<LS, _>;
+            }
+        }
+
+        /// As [reset_within_roundoff_of_last_time], for a problem with no reset: the solve stops at the
+        /// root, and the gradient is that for a later last time.
+        #[test]
+        fn stop_within_roundoff_of_last_time() {
+            use crate::OdeSolverMethod;
+            macro_rules! within_roundoff {
+                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $sens:ident;)+) => {$({
+                    let what = concat!(stringify!($d), " ", stringify!($solver));
+                    let problem = problem::<$d>(&P);
+                    let solve = |last: f64| {
+                        let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+                        solver.solve_dense(&[0.3, last]).unwrap()
+                    };
+                    let lasts = last_times_at_root(|last| match solve(last).1 {
+                        OdeSolverStopReason::RootFound(t, _) if t == last => Ordering::Equal,
+                        OdeSolverStopReason::RootFound(..) => Ordering::Greater,
+                        _ => Ordering::Less,
+                    });
+                    assert!(!lasts.is_empty(), "{what}");
+                    let gradient = |last: f64| {
+                        let t_eval = [0.3, last];
+                        let tape = check!($d, problem, $solver$(::<$ls>)?, $sens, &t_eval, weight);
+                        assert_eq!(tape.t_eval().len(), 2, "{what}");
+                        let dgdu = weights(solve(last).0.nrows(), 2, weight);
+                        let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+                        let grad = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
+                        (tape.stop().unwrap().0, grad.clone_as_vec())
+                    };
+                    let (_, expected) = gradient(2.1);
+                    for last in lasts {
+                        let (t_stop, grad) = gradient(last);
+                        assert_eq!(t_stop, last, "{what}");
+                        assert_close(&grad, &expected, 1e-4, what);
+                    }
+                })+};
+            }
+            within_roundoff! {
+                LogisticRoot, bdf::<LS>, bdf_sens;
+                LogisticRoot, esdirk34::<LS>, esdirk34_sens;
+                LogisticRoot, tsit45, tsit45_sens;
+                LogisticDaeRoot, bdf::<LS>, bdf_sens;
+                LogisticDaeRoot, esdirk34::<LS>, esdirk34_sens;
             }
         }
 
@@ -3382,24 +3499,14 @@ mod tests {
                             matches!(soln.stop_reason, Some(OdeSolverStopReason::RootFound(..)));
                         (soln, path.remove(0), root)
                     };
-                    // the last time changes the steps and so the root: bisect to just after it
-                    let (mut before, mut after) = (0.3, 2.1);
-                    let last = loop {
-                        let last = 0.5 * (before + after);
-                        assert!(before < last && last < after, "{what}: no time after the root");
-                        match solve(last) {
-                            (soln, _, true) if soln.is_complete() => break last,
-                            (_, _, true) => after = last,
-                            _ => before = last,
-                        }
+                    let end = |last: f64| match solve(last) {
+                        (soln, _, true) if soln.is_complete() => Ordering::Equal,
+                        (_, _, true) => Ordering::Greater,
+                        _ => Ordering::Less,
                     };
                     let mut tested = 0;
-                    for i in -20..20 {
-                        let last = last * (1.0 + f64::from(i) * f64::EPSILON);
-                        let (soln, path, root) = solve(last);
-                        if !root || !soln.is_complete() {
-                            continue;
-                        }
+                    for last in last_times_at_root(end) {
+                        let (soln, path, _) = solve(last);
                         tested += 1;
                         let checkpoints = vec![
                             path.first_checkpoint().clone(),

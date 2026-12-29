@@ -2,9 +2,8 @@ use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
     ode_solver::method::{
-        allocate_return, dense_allocate_return, move_back_to_root, reset_time, solve, solve_dense,
-        solve_soln_checkpointed, within_step, write_state_out, CheckpointMode,
-        DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
+        allocate_return, dense_allocate_return, solve, solve_dense, solve_soln_checkpointed,
+        write_state_out, CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
     ode_solver::sensitivities_stop::write_stop_sens_out,
     ode_solver::solution::{Solution, SolutionMode},
@@ -359,7 +358,7 @@ where
         let stop_reason = s.step()?;
         on_step(s, &stop_reason);
         let t_current = match stop_reason {
-            OdeSolverStopReason::RootFound(t, _) => reset_time(s, t, t_final),
+            OdeSolverStopReason::RootFound(t, _) => t,
             _ => s.state().t,
         };
         // at a stop (a root of a problem with no reset) a time at the root is the stop column,
@@ -368,7 +367,7 @@ where
             && s.problem().eqn.reset().is_none();
         while col < t_eval.len() && (t_eval[col] < t_current || (!stop && t_eval[col] == t_current))
         {
-            write(s, within_step(t_eval[col], s.state().t), col)?;
+            write(s, t_eval[col], col)?;
             col += 1;
         }
         match stop_reason {
@@ -381,9 +380,9 @@ where
                 return Ok((stop_reason, col));
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
-                move_back_to_root(s, t_root, t_current)?;
+                s.state_mut_back(t_root)?;
                 let Some(reset) = reset.as_mut() else {
-                    return Ok((OdeSolverStopReason::RootFound(t_current, root_idx), col));
+                    return Ok((OdeSolverStopReason::RootFound(t_root, root_idx), col));
                 };
                 reset(s, root_idx)?;
                 if s.state().t < t_final {

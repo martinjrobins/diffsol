@@ -26,8 +26,8 @@ use super::config::BdfConfig;
 use super::jacobian_update::solve_with_jacobian_updates;
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
-    AugmentedOdeSolverMethod,
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, root_at_tstop,
+    tstop_roundoff, AugmentedOdeSolverMethod,
 };
 use super::pi_controller::pi_controller_raw;
 use super::sensitivities::SensitivitiesOdeSolverMethod;
@@ -2063,8 +2063,12 @@ where
                 self.state.as_ref().y,
                 self.state.as_ref().t,
             );
-            if let Some((root, root_idx)) = ret {
+            if let Some((mut root, root_idx)) = ret {
                 debug!("Root found at time {}", root);
+                if let Some(tstop) = root_at_tstop(root, self.tstop, self.state.h) {
+                    self.state.t = tstop;
+                    root = tstop;
+                }
                 reason = Some(OdeSolverStopReason::RootFound(root, root_idx));
             }
         }

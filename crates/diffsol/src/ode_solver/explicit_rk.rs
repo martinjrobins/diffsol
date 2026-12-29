@@ -289,6 +289,9 @@ where
             }
             .into());
         }
+        if let Some(reason) = self.rk.check_tstop()? {
+            return Ok(reason);
+        }
         let mut h = self.rk.start_step()?;
         debug!(
             "Starting Explicit RK step at t = {:?} with h = {:?}",
