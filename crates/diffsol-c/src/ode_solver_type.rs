@@ -12,7 +12,7 @@ use diffsol::{
 use diffsol::{
     ode_solver_error, AdjointOdeSolverMethod, Checkpointing, CheckpointingPath, DefaultSolver,
     DenseVjpTape, OdeSolverMethod, OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution,
-    StepVjp,
+    StepVjp, VjpPass,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,32 @@ pub(crate) fn pending_root<V: DefaultDenseMatrix>(soln: &Solution<V>) -> Option<
     }
 }
 
+/// Handle the root at which a forward solve returned `state`: apply the reset, or truncate `soln`
+/// if the problem has none. Returns whether to continue the solve from `state`.
+fn continue_after_root<M, Eqn, S>(
+    problem: &mut OdeSolverProblem<Eqn>,
+    soln: &mut Solution<M::V>,
+    state: &mut S,
+) -> Result<bool, DiffsolError>
+where
+    M: Matrix<T: Scalar> + DefaultSolver,
+    M::V: DefaultDenseMatrix,
+    Eqn: OdeEquationsImplicit<M = M, T = M::T, V = M::V, C = M::C>,
+    S: OdeSolverState<M::V>,
+{
+    let Some(root_idx) = pending_root(soln) else {
+        return Ok(false);
+    };
+    if problem.eqn.reset().is_none() {
+        soln.truncate(problem, state.as_ref())?;
+        return Ok(false);
+    }
+    // the reset is for the new model
+    problem.eqn.set_model_index(root_idx);
+    state.as_mut().apply_reset_with_mass::<M::LS, _>(problem)?;
+    Ok(true)
+}
+
 /// The parameters of all the lanes, which a forward pass keeps for its backward pass.
 pub(crate) fn current_params<Eqn: OdeEquations>(problem: &OdeSolverProblem<Eqn>) -> Eqn::V {
     let mut params = Eqn::V::zeros(problem.eqn.nparams(), problem.context().clone());
@@ -93,17 +119,10 @@ where
 {
     let mut solver = Tag::solver::<LS>(problem)?;
     while !soln.is_complete() {
-        solver = solver.solve_soln(&mut soln)?;
-        let Some(root_idx) = pending_root(&soln) else {
-            continue;
-        };
-        if problem.eqn.reset().is_none() {
-            soln.truncate(problem, solver.state())?;
-            return Ok(soln);
+        let mut state = solver.solve_soln(&mut soln)?.into_state();
+        if !continue_after_root(problem, &mut soln, &mut state)? {
+            break;
         }
-        let mut state = solver.into_state();
-        problem.eqn.set_model_index(root_idx);
-        state.as_mut().apply_reset_with_mass::<M::LS, _>(problem)?;
         solver = Tag::solver_with_state::<LS>(problem, state)?;
     }
     Ok(soln)
@@ -162,17 +181,12 @@ where
     let mut solver = Tag::solver::<LS>(problem)?;
     let mut checkpointing = Vec::new();
     while !soln.is_complete() {
-        solver = solver.solve_soln_with_checkpointing(&mut soln, &mut checkpointing, None)?;
-        let Some(root_idx) = pending_root(&soln) else {
-            continue;
-        };
-        if problem.eqn.reset().is_none() {
-            soln.truncate(problem, solver.state())?;
-            return Ok((soln, checkpointing));
+        let mut state = solver
+            .solve_soln_with_checkpointing(&mut soln, &mut checkpointing, None)?
+            .into_state();
+        if !continue_after_root(problem, &mut soln, &mut state)? {
+            break;
         }
-        let mut state = solver.into_state();
-        problem.eqn.set_model_index(root_idx);
-        state.as_mut().apply_reset_with_mass::<M::LS, _>(problem)?;
         solver = Tag::solver_with_state::<LS>(problem, state)?;
     }
     Ok((soln, checkpointing))
@@ -462,12 +476,18 @@ where
     Tag::State: Send,
 {
     let params = current_params(problem);
-    let (ys, tape) = Tag::solver_vjp::<LS>(problem)?.solve_dense_vjp_fwd(t_eval)?;
     let mut soln = Solution::new_dense(t_eval.to_vec())?;
-    soln.ys = ys;
-    soln.stop_reason = Some(OdeSolverStopReason::TstopReached);
+    let mut solver = Tag::solver_vjp::<LS>(problem)?;
+    let mut tape = DenseVjpTape::new(&solver);
+    while !soln.is_complete() {
+        let mut state = solver.solve_soln_vjp(&mut soln, &mut tape)?.into_state();
+        if !continue_after_root(problem, &mut soln, &mut state)? {
+            break;
+        }
+        solver = Tag::solver_vjp_with_state::<LS>(problem, state)?;
+    }
     let checkpoint =
-        Checkpoint::new::<Eqn, Tag, _>(params, tape, t_eval.len(), method, linear_solver);
+        Checkpoint::new::<Eqn, Tag, _>(params, tape, soln.ts.len(), method, linear_solver);
     Ok((soln, checkpoint))
 }
 
@@ -486,10 +506,19 @@ where
     let data = checkpoint.data::<Eqn, Tag, DenseVjpTape<M::V, Tag::State>>()?;
     // use the parameters of the forward pass
     problem.eqn.set_params(&data.params);
-    // a solver at the end of the forward pass, where the backward pass starts, so that its
-    // Newton matrix is a good preconditioner for the first transposed solves
-    let mut solver = Tag::solver_vjp_with_state::<LS>(problem, data.payload.end().clone())?;
-    solver.solve_dense_vjp_bkwd(&data.payload, dgdu_eval)
+    let tape = &data.payload;
+    let mut pass = VjpPass::new(problem, tape, dgdu_eval)?;
+    while let Some(segment) = pass.next_segment() {
+        // the model index is 0 before the first reset
+        let model_index = tape.reset_root_idx(segment).unwrap_or(0);
+        problem.eqn.set_model_index(model_index);
+        // a solver at the end of the segment, where its backward pass starts, so that its Newton
+        // matrix is a good preconditioner for the first transposed solves
+        let state = tape.segment_end(segment).clone();
+        let mut solver = Tag::solver_vjp_with_state::<LS>(problem, state)?;
+        solver.solve_dense_vjp_bkwd_segment(&mut pass)?;
+    }
+    pass.into_gradient()
 }
 
 impl OdeSolverType {

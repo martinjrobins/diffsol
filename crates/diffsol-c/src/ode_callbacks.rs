@@ -1191,7 +1191,7 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
                 (has_reset, "reset_sens", cb.reset_sens.is_some()),
             ]
         };
-        let vjp = |method| {
+        let adjoint = |method| {
             vec![
                 (needs_rhs_jac(method), "rhs_jac", cb.rhs_jac.is_some()),
                 (true, "rhs_adjoint", cb.rhs_adjoint.is_some()),
@@ -1200,11 +1200,6 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
                 (cb.mass.is_some(), "mass_adjoint", cb.mass_adjoint.is_some()),
                 (has_out, "out_adjoint", cb.out_adjoint.is_some()),
                 (has_out, "out_sens_adjoint", cb.out_sens_adjoint.is_some()),
-            ]
-        };
-        let adjoint = |method| {
-            let mut rows = vjp(method);
-            rows.extend([
                 (has_root, "root_jac", cb.root_jac.is_some()),
                 (has_root, "root_adjoint", cb.root_adjoint.is_some()),
                 (
@@ -1219,8 +1214,7 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
                     "reset_sens_adjoint",
                     cb.reset_sens_adjoint.is_some(),
                 ),
-            ]);
-            rows
+            ]
         };
         let (operation, rows) = match requirement {
             EqnRequirement::Solve(method) => (
@@ -1229,8 +1223,7 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
             ),
             EqnRequirement::FwdSens => ("a forward sensitivity solve", fwd_sens()),
             EqnRequirement::Adjoint(method) => ("an adjoint solve", adjoint(method)),
-            // roots and resets are not supported, see GenericSolve::solve_vjp_fwd
-            EqnRequirement::Vjp(method) => ("a VJP solve", vjp(method)),
+            EqnRequirement::Vjp(method) => ("a VJP solve", adjoint(method)),
             EqnRequirement::FwdSens2 => {
                 let mut rows = fwd_sens();
                 rows.extend([

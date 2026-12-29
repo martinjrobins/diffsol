@@ -26,10 +26,14 @@ where
 {
     let aug_eqn = solver.augmented_eqn().unwrap();
     let last = aug_eqn.checkpointing_len() - 1;
-    let SegmentEnd::Stop { root_idx, .. } = aug_eqn.checkpointing_end(last) else {
+    let SegmentEnd::Stop { root_idx, tstop } = aug_eqn.checkpointing_end(last) else {
         return (None, None);
     };
     let (_, t_stop) = aug_eqn.checkpointing_bounds(last);
+    // a staged solve that reached the last time at a reset: the end time is fixed
+    if t_stop == tstop && solver.problem().eqn.reset().is_some() {
+        return (None, None);
+    }
     // the rounding tolerance within which a time is at the stop time (see
     // [crate::Checkpointing::roundoff])
     let tol = aug_eqn.checkpointing_roundoff(last, t_stop);

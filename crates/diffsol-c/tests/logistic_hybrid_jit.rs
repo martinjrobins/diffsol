@@ -474,8 +474,8 @@ fn logistic_hybrid_split_adjoint_matches_analytical_gradient() {
     }
 }
 
-/// The forward sensitivities and the two adjoint gradients of a model that changes with `N` in
-/// all its functions, against central differences of the solution.
+/// The forward sensitivities, the VJP and the two adjoint gradients of a model that changes with `N`
+/// in all its functions, against central differences of the solution.
 #[cfg(feature = "diffsl-llvm")]
 #[test]
 fn model_index_sensitivities_match_finite_differences() {
@@ -546,6 +546,9 @@ fn model_index_sensitivities_match_finite_differences() {
                 )
                 .unwrap();
             let split = lane_matrix(&split, 0);
+
+            let label = format!("{ode_solver:?} VJP");
+            common::assert_vjp_matches_fwd_sens(&ode, &P, &t_eval, 1e-4, &label);
 
             for k in 0..P.len() {
                 let (mut plus, mut minus) = (P, P);

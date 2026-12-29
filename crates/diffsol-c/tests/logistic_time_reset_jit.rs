@@ -420,3 +420,27 @@ fn logistic_time_reset_split_adjoint_matches_analytical_gradient() {
         }
     }
 }
+
+#[cfg(feature = "diffsl-llvm")]
+#[test]
+fn logistic_time_reset_vjp_matches_forward_sensitivities() {
+    // also with a time at the reset, and with the reset at the last time
+    for t_eval in [
+        &[0.25, 0.75, 1.0][..],
+        &[0.25, RESET_TIME, 0.8],
+        &[0.25, RESET_TIME],
+    ] {
+        for (matrix_type, ode_solver, linear_solver) in matrix_solver_cases() {
+            let ode = make_time_reset_ode(
+                JitBackendType::Llvm,
+                ScalarType::F64,
+                matrix_type,
+                ode_solver,
+                linear_solver,
+            );
+            let label = format!("{matrix_type:?} {ode_solver:?} {linear_solver:?} VJP");
+            let nt = common::assert_vjp_matches_fwd_sens(&ode, &[2.0], t_eval, 1e-4, &label);
+            assert_eq!(nt, t_eval.len());
+        }
+    }
+}

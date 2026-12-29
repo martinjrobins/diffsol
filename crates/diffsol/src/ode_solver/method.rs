@@ -1099,21 +1099,36 @@ fn dense_write_out<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
 where
     Eqn::V: DefaultDenseMatrix,
 {
-    let mut y_out = y_out.column_mut(i);
     if s.problem().integrate_out {
         s.interpolate_out_inplace(t, tmp_nout)?;
-        y_out.copy_from(tmp_nout);
+        y_out.column_mut(i).copy_from(tmp_nout);
     } else {
         s.interpolate_inplace(t, tmp_nstates)?;
-        match s.problem().eqn.out() {
-            Some(out) => {
-                out.call_inplace(tmp_nstates, t, tmp_nout);
-                y_out.copy_from(tmp_nout)
-            }
-            None => y_out.copy_from(tmp_nstates),
-        }
+        write_output(&s.problem().eqn, tmp_nstates, t, y_out, i, tmp_nout);
     }
     Ok(())
+}
+
+/// Write the output at `(y, t)`, or `y` if the model has no output function, to column `col`.
+pub(crate) fn write_output<Eqn>(
+    eqn: &Eqn,
+    y: &Eqn::V,
+    t: Eqn::T,
+    y_out: &mut <Eqn::V as DefaultDenseMatrix>::M,
+    col: usize,
+    tmp_nout: &mut Eqn::V,
+) where
+    Eqn: OdeEquations,
+    Eqn::V: DefaultDenseMatrix,
+{
+    let mut y_out_col = y_out.column_mut(col);
+    match eqn.out() {
+        Some(out) => {
+            out.call_inplace(y, t, tmp_nout);
+            y_out_col.copy_from(tmp_nout);
+        }
+        None => y_out_col.copy_from(y),
+    }
 }
 
 pub(crate) fn write_state_out<Eqn>(
@@ -1126,23 +1141,10 @@ pub(crate) fn write_state_out<Eqn>(
     Eqn: OdeEquations,
     Eqn::V: DefaultDenseMatrix,
 {
-    let mut y_out_col = y_out.column_mut(col);
-    match problem.eqn.out() {
-        Some(out) => {
-            if problem.integrate_out {
-                y_out_col.copy_from(state.g);
-            } else {
-                out.call_inplace(state.y, state.t, tmp_nout);
-                y_out_col.copy_from(tmp_nout);
-            }
-        }
-        None => {
-            if problem.integrate_out {
-                y_out_col.copy_from(state.g);
-            } else {
-                y_out_col.copy_from(state.y);
-            }
-        }
+    if problem.integrate_out {
+        y_out.column_mut(col).copy_from(state.g);
+    } else {
+        write_output(&problem.eqn, state.y, state.t, y_out, col, tmp_nout);
     }
 }
 

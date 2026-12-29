@@ -239,3 +239,51 @@ pub const MODEL_INDEX_DAE: &str = "
     reset_i { y * (1 + 0.1 * in_i[N]) + 0.05 * q * t + 0.01 * z, z }
     out_i { in_i[N] * z + 0.1 * q * y * y }
 ";
+
+/// Compare the gradients of a VJP solve with the forward sensitivities, for two losses that are
+/// weighted sums of the output (one row). The two backward passes use the same checkpoint, after a
+/// solve with other parameters. Returns the number of times of the solution.
+pub fn assert_vjp_matches_fwd_sens(
+    ode: &OdeWrapper,
+    params: &[f64],
+    t_eval: &[f64],
+    tol: f64,
+    label: &str,
+) -> usize {
+    let (params_t, t_eval_t) = (vector_tensor(params), vector_tensor(t_eval));
+    let forward = ode
+        .solve_fwd_sens(params_t.view(), t_eval_t.view(), None)
+        .unwrap();
+    let sens = forward.get_sens().unwrap();
+    let (solution, checkpoint) = ode.solve_vjp_fwd(params_t.view(), t_eval_t.view()).unwrap();
+    let forward_ts = lane_f64(&forward.get_ts().unwrap(), 0);
+    let ts = lane_f64(&solution.get_ts().unwrap(), 0);
+    let forward_ys = lane_matrix(&forward.get_ys().unwrap(), 0);
+    let ys = lane_matrix(&solution.get_ys().unwrap(), 0);
+    let nt = ts.len();
+    assert_eq!((forward_ts.len(), ys.dim()), (nt, (1, nt)), "{label}");
+    for i in 0..nt {
+        assert_close(ts[i], forward_ts[i], tol, &format!("{label} time {i}"));
+        let what = format!("{label} value {i}");
+        assert_close(ys[(0, i)], forward_ys[(0, i)], tol, &what);
+    }
+
+    let other: Vec<f64> = params.iter().map(|p| 1.1 * p).collect();
+    ode.solve_dense(vector_tensor(&other).view(), t_eval_t.view())
+        .unwrap();
+    for (loss, (w0, w1)) in [(0.4, 0.3), (1.0, -0.7)].into_iter().enumerate() {
+        let weights: Vec<f64> = (0..nt).map(|i| w0 + w1 * i as f64).collect();
+        let gradient = ode
+            .solve_vjp_bkwd(&checkpoint, matrix_tensor(1, nt, &weights).view())
+            .unwrap();
+        let gradient = lane_matrix(&gradient, 0);
+        assert_eq!(gradient.dim(), (params.len(), 1), "{label}");
+        for (j, sens) in sens.iter().enumerate() {
+            let sens = lane_matrix(sens, 0);
+            let expected: f64 = (0..nt).map(|i| weights[i] * sens[(0, i)]).sum();
+            let what = format!("{label} loss {loss} gradient {j}");
+            assert_close(gradient[(j, 0)], expected, tol, &what);
+        }
+    }
+    nt
+}

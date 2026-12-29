@@ -199,3 +199,16 @@ fn hybrid_forward_sensitivities_match_piecewise_logistic_diffsl_model() {
         assert_hybrid_forward_sensitivities_match_piecewise_logistic_diffsl_model(ode_solver);
     }
 }
+
+#[cfg(feature = "diffsl-llvm")]
+#[test]
+fn hybrid_vjp_matches_forward_sensitivities() {
+    let t_eval = hybrid_t_eval();
+    for ode_solver in all_ode_solvers() {
+        let ode = make_hybrid_ode(JitBackendType::Llvm, MatrixType::NalgebraDense, ode_solver);
+        common::set_tolerances(&ode, 1e-8, 1e-8, 1e-8);
+        let label = format!("{ode_solver:?} hybrid VJP");
+        let nt = common::assert_vjp_matches_fwd_sens(&ode, &[2.0], &t_eval, 1e-4, &label);
+        assert_eq!(nt, t_eval.len());
+    }
+}
