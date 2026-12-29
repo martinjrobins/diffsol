@@ -9,6 +9,7 @@ use crate::checkpoint::SharedCheckpoint;
 use crate::error::DiffsolRtError;
 use crate::scalar_type::Scalar;
 use crate::tensor::{host_values, FromTensor, Tensor, TensorLayout, TensorView, ToTensor};
+use crate::vjp2_checkpoint::Vjp2CheckpointWrapper;
 use crate::vjp_checkpoint::VjpCheckpointWrapper;
 use crate::{
     generate_ic_option_accessors, generate_ode_option_accessors, generate_option_accessors,
@@ -180,6 +181,22 @@ pub(crate) trait Solve: Send {
     fn solve_adjoint2_bkwd(
         &mut self,
         checkpoint: &Adjoint2CheckpointWrapper,
+        dgdu_eval: TensorView<'_>,
+        d2gdu2_eval: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError>;
+
+    fn solve_vjp2_fwd(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Arc<dyn Solution>, Vjp2CheckpointWrapper), DiffsolRtError>;
+
+    fn solve_vjp2_bkwd(
+        &mut self,
+        checkpoint: &Vjp2CheckpointWrapper,
         dgdu_eval: TensorView<'_>,
         d2gdu2_eval: TensorView<'_>,
     ) -> Result<(Tensor, Tensor), DiffsolRtError>;
@@ -398,6 +415,17 @@ where
         let result = solve(&mut self.problem);
         self.problem.sens_seed = None;
         self.finish(result)
+    }
+
+    /// The reverse-mode solves cannot integrate the output.
+    fn check_no_integrate_out(&self) -> Result<(), DiffsolRtError> {
+        if self.problem.integrate_out {
+            return Err(DiffsolError::Other(
+                "A VJP solve does not support integrating the output".to_string(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Return the error recorded by the equations during the last evaluation, if any.
@@ -878,12 +906,7 @@ where
         self.problem
             .eqn
             .check_requirement(EqnRequirement::Vjp(method))?;
-        if self.problem.integrate_out {
-            return Err(DiffsolError::Other(
-                "A VJP solve does not support integrating the output".to_string(),
-            )
-            .into());
-        }
+        self.check_no_integrate_out()?;
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
@@ -1006,6 +1029,63 @@ where
         let d2gdu2_eval: <M::V as DefaultDenseMatrix>::M =
             self.read_input(d2gdu2_eval, &[nout, nout * nt], "d2gdu2_eval")?;
         let result = ode_solver_type2::solve_adjoint2_bkwd(
+            &mut self.problem,
+            &checkpoint,
+            &dgdu_eval,
+            &d2gdu2_eval,
+        );
+        let (gradient, products) = self.finish(result)?;
+        // there is one loss, so the lanes of the products are the directions
+        Ok((
+            self.gradient_to_tensor(gradient),
+            self.gradient_to_tensor(products),
+        ))
+    }
+
+    fn solve_vjp2_fwd(
+        &mut self,
+        method: OdeSolverType,
+        linear_solver: LinearSolverType,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(Arc<dyn Solution>, Vjp2CheckpointWrapper), DiffsolRtError> {
+        self.problem
+            .eqn
+            .check_requirement(EqnRequirement::Vjp2(method))?;
+        self.check_no_integrate_out()?;
+        self.setup_problem(params)?;
+
+        let t_eval: Vec<M::T> = read_times(t_eval)?;
+        // the checkpoint keeps the seed for the backward pass
+        let (soln, checkpoint) = self.solve_with_seed(seed, |problem| {
+            ode_solver_type2::solve_vjp2_fwd(problem, method, linear_solver, &t_eval)
+        })?;
+        Ok((
+            Arc::new(soln),
+            Vjp2CheckpointWrapper(SharedCheckpoint::new(checkpoint)),
+        ))
+    }
+
+    fn solve_vjp2_bkwd(
+        &mut self,
+        checkpoint: &Vjp2CheckpointWrapper,
+        dgdu_eval: TensorView<'_>,
+        d2gdu2_eval: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError> {
+        let checkpoint = checkpoint.0.guard()?;
+        self.problem
+            .eqn
+            .check_requirement(EqnRequirement::Vjp2(checkpoint.method()))?;
+        // the backward pass sets the parameters and the seed that the checkpoint holds
+        self.reset_eval_state();
+
+        let (nout, nt) = (self.problem.eqn.nout(), checkpoint.nt());
+        let dgdu_eval: <M::V as DefaultDenseMatrix>::M =
+            self.read_input(dgdu_eval, &[nout, nt], "dgdu_eval")?;
+        let d2gdu2_eval: <M::V as DefaultDenseMatrix>::M =
+            self.read_input(d2gdu2_eval, &[nout, nout * nt], "d2gdu2_eval")?;
+        let result = ode_solver_type2::solve_vjp2_bkwd(
             &mut self.problem,
             &checkpoint,
             &dgdu_eval,

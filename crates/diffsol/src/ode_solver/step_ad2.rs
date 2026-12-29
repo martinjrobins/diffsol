@@ -63,6 +63,7 @@ use super::step_ad::{
     ConsistentStateVjp, DenseVjpTape, StepVjp, TapeRecord,
 };
 use super::{
+    adjoint::scatter_channels,
     adjoint2::{output_derivative, JumpLs},
     adjoint2_reset::Adjoint2ResetPlus,
     adjoint2_stop::stop_data_jump,
@@ -287,7 +288,8 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
     ///
     /// `soln` also gets the derivatives of the output `du/dp v_k`, one matrix for each direction in
     /// [Solution::y_sens]. If the problem has no reset and the solve stops at a root, write the stop
-    /// column with [Solution::truncate_sens].
+    /// column with [Solution::truncate_sens]. For one loss, [loss_hessian_products] then gives the
+    /// `d2gdu_eval` of the backward pass.
     ///
     /// Between two stages, apply the reset to the state and to its sensitivities, with
     /// [StateRefMut::reset_event_sens] (the equations before the reset) and
@@ -464,6 +466,69 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         pass.nsegments = segment;
         Ok(())
     }
+}
+
+/// The argument `d2gdu_eval` of [VjpPass2::new] for one loss, from the Hessians of the loss and the
+/// derivatives of the output.
+///
+/// `d2gdu2_eval` is a `[nout, nout * nt]` matrix, with one lane for each batch: columns `j * nout` to
+/// `(j + 1) * nout` are the Hessian of the loss with respect to `u(t_j)`. `y_sens` has one
+/// `[nout, nt]` matrix for each direction, with the same lanes, as [Solution::y_sens] after
+/// [StepVjp2::solve_soln_vjp2].
+pub fn loss_hessian_products<M: DenseMatrix>(
+    d2gdu2_eval: &M,
+    y_sens: &[M],
+) -> Result<M, DiffsolError> {
+    let Some(first) = y_sens.first() else {
+        return Err(ode_solver_error!(
+            Other,
+            "y_sens should have one matrix for each direction, got none"
+        ));
+    };
+    let (nout, nt, ndirections) = (first.nrows(), first.ncols(), y_sens.len());
+    let ctx = first.context();
+    let base_lanes = ctx.nbatch();
+    let same_lanes = |m: &M| m.context().nbatch() == base_lanes;
+    if !y_sens
+        .iter()
+        .all(|s| s.nrows() == nout && s.ncols() == nt && same_lanes(s))
+    {
+        return Err(ode_solver_error!(
+            Other,
+            "the matrices of y_sens should have the same size and lanes"
+        ));
+    }
+    if d2gdu2_eval.nrows() != nout || d2gdu2_eval.ncols() != nout * nt || !same_lanes(d2gdu2_eval) {
+        return Err(ode_solver_error!(
+            Other,
+            format!(
+                "d2gdu2_eval should have {nout} rows, {} columns and {base_lanes} lanes, got {} rows, {} columns and {} lanes",
+                nout * nt,
+                d2gdu2_eval.nrows(),
+                d2gdu2_eval.ncols(),
+                d2gdu2_eval.context().nbatch()
+            )
+        ));
+    }
+    let ctx2 = ctx.clone_with_nbatch(base_lanes * ndirections)?;
+    let mut ret = M::zeros(nout, nt, ctx2.clone());
+    let mut du = M::V::zeros(nout, ctx2.clone());
+    let mut hessian_col = du.clone();
+    let mut product = du.clone();
+    let mut du_c = M::V::zeros(1, ctx2);
+    for j in 0..nt {
+        scatter_channels(y_sens.iter().map(|s| s.column(j)), ndirections, &mut du);
+        product.fill(M::T::zero());
+        for c in 0..nout {
+            // the same column for all the directions
+            let cols = (0..ndirections).map(|_| d2gdu2_eval.column(j * nout + c));
+            scatter_channels(cols, ndirections, &mut hessian_col);
+            du_c.for_each_batch([&du], move |du_c, [du], _| du_c[0] = du[c]);
+            product.batched_axpy(&du_c, &hessian_col, M::T::one());
+        }
+        ret.column_mut(j).copy_from(&product);
+    }
+    Ok(ret)
 }
 
 /// The state of a second-order backward pass over a [DenseVjpTape], one segment between two resets
@@ -994,6 +1059,7 @@ pub(crate) fn check_step_vjp2_inputs<Eqn: OdeEquations>(
 pub(crate) mod tests {
     //! The reference is the second-order forward sensitivities, which differentiate the same steps.
 
+    use super::loss_hessian_products;
     use super::{reset_vjp2_minus, reset_vjp2_plus, stop_vjp2};
     use crate::{
         error::{DiffsolError, OdeSolverError},
@@ -1007,10 +1073,11 @@ pub(crate) mod tests {
                 Robertson,
             },
         },
-        scale, Context, DefaultSolver, DenseMatrix, DenseVjpTape, Matrix, MatrixCommon, NalgebraLU,
-        NalgebraMat, NalgebraVec, OdeEquations, OdeEquationsImplicitSecondOrderAdjoint,
-        OdeSolverMethod, OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, Scalar,
-        Sensitivities2OdeSolverMethod, Solution, StepVjp, StepVjp2, Vector, VectorView, VjpPass2,
+        scale, Context, DefaultSolver, DenseMatrix, DenseVjpTape, Matrix, MatrixCommon,
+        NalgebraContext, NalgebraLU, NalgebraMat, NalgebraVec, OdeEquations,
+        OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
+        OdeSolverStopReason, Op, Scalar, Sensitivities2OdeSolverMethod, Solution, StepVjp,
+        StepVjp2, Vector, VectorView, VectorViewMut, VjpPass2,
     };
 
     const P: [f64; 3] = [1.5, 3.0, 1.0];
@@ -1844,6 +1911,58 @@ pub(crate) mod tests {
             LogisticDaeRoot, bdf_sens::<LS>, bdf_solver_sens, bdf_solver, STOP_T_EVAL;
             LogisticDaeRoot, tr_bdf2_sens::<LS>, tr_bdf2_solver_sens, tr_bdf2_solver, STOP_T_EVAL;
         }
+    }
+
+    #[test]
+    fn loss_hessian_products_match_a_direct_sum() {
+        const NT: usize = 2;
+        const NBATCH: usize = 2;
+        const NDIR: usize = 3;
+        let ctx = NalgebraContext::new().clone_with_nbatch(NBATCH).unwrap();
+        let hess = |b: usize, j: usize, r: usize, c: usize| {
+            1.0 + (r + c) as f64 + 0.5 * (r * c) as f64 - 0.3 * j as f64 + 0.7 * b as f64
+        };
+        let du = |b: usize, k: usize, r: usize, j: usize| {
+            (1 + r + 2 * j) as f64 * 0.2 - 0.4 * k as f64 + 0.1 * (b * (r + 1)) as f64
+        };
+        let matrix = |ncols: usize, f: &dyn Fn(usize, usize, usize) -> f64| {
+            let mut m = M::zeros(2, ncols, ctx);
+            for j in 0..ncols {
+                let lanes = (0..NBATCH).flat_map(|b| (0..2).map(move |r| (b, r)));
+                let values = lanes.map(|(b, r)| f(b, r, j)).collect();
+                m.column_mut(j).copy_from(&V::from_vec(values, ctx));
+            }
+            m
+        };
+        let d2gdu2 = matrix(2 * NT, &|b, r, j| hess(b, j / 2, r, j % 2));
+        let y_sens: Vec<M> = (0..NDIR)
+            .map(|k| matrix(NT, &|b, r, j| du(b, k, r, j)))
+            .collect();
+        let products = loss_hessian_products(&d2gdu2, &y_sens).unwrap();
+        assert_eq!((products.nrows(), products.ncols()), (2, NT));
+        assert_eq!(products.context().nbatch(), NBATCH * NDIR);
+        for j in 0..NT {
+            let column = products.column(j).into_owned();
+            for b in 0..NBATCH {
+                for k in 0..NDIR {
+                    let expected: Vec<f64> = (0..2)
+                        .map(|r| (0..2).map(|c| hess(b, j, r, c) * du(b, k, c, j)).sum())
+                        .collect();
+                    let actual = lane(&column, b * NDIR + k).clone_as_vec();
+                    assert_close(&actual, &expected, 1e-14, "product");
+                }
+            }
+        }
+
+        let one_lane = M::zeros(2, 2 * NT, NalgebraContext::new());
+        for d2gdu2 in [&y_sens[0], &one_lane] {
+            let err = loss_hessian_products(d2gdu2, &y_sens).unwrap_err();
+            assert!(err.to_string().contains("d2gdu2_eval should"), "{err}");
+        }
+        let err = loss_hessian_products(&d2gdu2, &[]).unwrap_err();
+        assert!(err.to_string().contains("got none"), "{err}");
+        let err = loss_hessian_products(&d2gdu2, &[y_sens[0].clone(), d2gdu2.clone()]);
+        assert!(err.unwrap_err().to_string().contains("the same size"));
     }
 
     #[test]

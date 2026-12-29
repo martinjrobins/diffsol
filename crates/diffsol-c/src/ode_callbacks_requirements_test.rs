@@ -458,6 +458,7 @@ enum Operation {
     FwdSens2,
     ContinuousAdjoint2,
     SplitAdjoint2,
+    Vjp2,
 }
 
 impl Operation {
@@ -469,6 +470,7 @@ impl Operation {
                 EqnRequirement::Adjoint(method)
             }
             Operation::Vjp => EqnRequirement::Vjp(method),
+            Operation::Vjp2 => EqnRequirement::Vjp2(method),
             Operation::FwdSens2 => EqnRequirement::FwdSens2,
             Operation::ContinuousAdjoint2 => EqnRequirement::Adjoint2 {
                 method,
@@ -581,6 +583,23 @@ fn run(
             )
             .is_ok()
         }
+        Operation::Vjp2 => {
+            let fwd =
+                ode_solver_type2::solve_vjp2_fwd(&mut problem, method, linear_solver, &T_EVAL);
+            let error = problem.eqn.take_callback_error();
+            let (nt, checkpoint) = match (fwd, error) {
+                (Ok((soln, checkpoint)), None) => (soln.ts.len(), checkpoint),
+                (fwd, error) => return (fwd.is_ok(), error),
+            };
+            let nout = problem.eqn.nout();
+            ode_solver_type2::solve_vjp2_bkwd(
+                &mut problem,
+                &checkpoint,
+                &ones(nout, nt),
+                &ones(nout, nout * nt),
+            )
+            .is_ok()
+        }
     };
     (ok, problem.eqn.take_callback_error())
 }
@@ -592,7 +611,7 @@ const METHODS: [OdeSolverType; 4] = [
     OdeSolverType::Tsit45,
 ];
 
-const OPERATIONS: [Operation; 8] = [
+const OPERATIONS: [Operation; 9] = [
     Operation::Solve,
     Operation::FwdSens,
     Operation::ContinuousAdjoint,
@@ -601,6 +620,7 @@ const OPERATIONS: [Operation; 8] = [
     Operation::FwdSens2,
     Operation::ContinuousAdjoint2,
     Operation::SplitAdjoint2,
+    Operation::Vjp2,
 ];
 
 /// Compare the requirement table with the callbacks that each solve of the model `full` calls.

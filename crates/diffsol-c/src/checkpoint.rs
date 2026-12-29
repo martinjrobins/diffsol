@@ -1,7 +1,7 @@
 //! The data that a forward pass keeps for its backward pass, with the concrete types erased.
 //!
-//! The public wrappers ([crate::AdjointCheckpointWrapper], [crate::VjpCheckpointWrapper] and
-//! [crate::Adjoint2CheckpointWrapper]) each hold a [SharedCheckpoint]. They differ only in the
+//! The public wrappers ([crate::AdjointCheckpointWrapper], [crate::VjpCheckpointWrapper],
+//! [crate::Adjoint2CheckpointWrapper] and [crate::Vjp2CheckpointWrapper]) each hold a [SharedCheckpoint]. They differ only in the
 //! payload of [CheckpointData].
 
 use std::{

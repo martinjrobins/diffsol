@@ -7,7 +7,8 @@ use common::{
     assert_close, batched_vector_tensor, err_string, lane_matrix, matrix_tensor,
     second_order::{
         check, check_continuous_adjoint, check_finite_differences, check_forward,
-        check_logistic_ode, check_split_adjoint, exact, loss_inputs, P, SEED, T_EVAL,
+        check_logistic_ode, check_split_adjoint, exact, loss_inputs, Split, P, SEED, SPLITS,
+        T_EVAL,
     },
     set_tolerances, value_f64, vector_tensor, MODEL_INDEX_DAE, MODEL_INDEX_ODE,
 };
@@ -116,27 +117,30 @@ fn stop_at_a_root_dae_matches_finite_differences() {
 
 #[test]
 fn backward_pass_uses_the_forward_method_and_seed() {
-    let ode = logistic(OdeSolverType::Bdf);
-    let (params, times) = (vector_tensor(&P), vector_tensor(&T_EVAL));
-    let seed = batched_vector_tensor(&[&SEED[1]]);
-    let (solution, checkpoint) = ode
-        .solve_adjoint2_fwd(params.view(), times.view(), Some(seed.view()))
-        .unwrap();
-    let (dgdu, d2gdu2) = loss_inputs(&lane_matrix(&solution.get_ys().unwrap(), 0));
-    let dgdu = matrix_tensor(2, T_EVAL.len(), &dgdu);
-    let d2gdu2 = matrix_tensor(2, 2 * T_EVAL.len(), &d2gdu2);
-    let backward = || {
-        ode.solve_adjoint2_bkwd(&checkpoint, dgdu.view(), d2gdu2.view())
-            .unwrap()
-    };
-    let (_, expected) = backward();
-    // other solves and options of the ODE do not change the result
-    ode.set_ode_solver(OdeSolverType::Tsit45).unwrap();
-    ode.solve_dense(vector_tensor(&[1.0, 0.3]).view(), times.view())
-        .unwrap();
-    let (_, actual) = backward();
-    assert_eq!(actual.shape(), &[2, 1, 1]);
-    assert_eq!(lane_matrix(&actual, 0), lane_matrix(&expected, 0));
+    for split in SPLITS {
+        let ode = logistic(OdeSolverType::Bdf);
+        let (params, times) = (vector_tensor(&P), vector_tensor(&T_EVAL));
+        let seed = batched_vector_tensor(&[&SEED[1]]);
+        let (solution, checkpoint) = split
+            .forward(&ode, params.view(), times.view(), Some(seed.view()))
+            .unwrap();
+        let (dgdu, d2gdu2) = loss_inputs(&lane_matrix(&solution.get_ys().unwrap(), 0));
+        let dgdu = matrix_tensor(2, T_EVAL.len(), &dgdu);
+        let d2gdu2 = matrix_tensor(2, 2 * T_EVAL.len(), &d2gdu2);
+        let backward = || {
+            checkpoint
+                .backward(&ode, dgdu.view(), d2gdu2.view())
+                .unwrap()
+        };
+        let (_, expected) = backward();
+        // other solves and options of the ODE do not change the result
+        ode.set_ode_solver(OdeSolverType::Tsit45).unwrap();
+        ode.solve_dense(vector_tensor(&[1.0, 0.3]).view(), times.view())
+            .unwrap();
+        let (_, actual) = backward();
+        assert_eq!(actual.shape(), &[2, 1, 1]);
+        assert_eq!(lane_matrix(&actual, 0), lane_matrix(&expected, 0));
+    }
 }
 
 /// A solve with more steps than one checkpoint interval (500 steps): the backward passes solve
@@ -184,28 +188,34 @@ fn errors_leave_the_ode_usable() {
         assert!(err.contains("Invalid sensitivity pairs"), "{err}");
     }
     let bad_seed = vector_tensor(&[1.0; 3]);
-    let err =
-        err_string(ode.solve_adjoint2_fwd(params.view(), times.view(), Some(bad_seed.view())));
-    assert!(err.contains("seed"), "{err}");
+    for split in SPLITS {
+        let err =
+            err_string(split.forward(&ode, params.view(), times.view(), Some(bad_seed.view())));
+        assert!(err.contains("seed"), "{err}");
 
-    let (_, checkpoint) = ode
-        .solve_adjoint2_fwd(params.view(), times.view(), Some(seed.view()))
-        .unwrap();
-    let dgdu = matrix_tensor(2, 3, &[1.0; 6]);
-    let d2gdu2 = matrix_tensor(2, 6, &[1.0; 12]);
-    let err = err_string(ode.solve_adjoint2_bkwd(&checkpoint, dgdu.view(), dgdu.view()));
-    assert!(err.contains("d2gdu2_eval"), "{err}");
-    let err = err_string(ode.solve_adjoint2_bkwd(&checkpoint, d2gdu2.view(), d2gdu2.view()));
-    assert!(err.contains("dgdu_eval"), "{err}");
-    let other = new_ode(
-        LOGISTIC,
-        MatrixType::FaerDense,
-        LinearSolverType::Default,
-        OdeSolverType::Bdf,
-        true,
-    );
-    let err = err_string(other.solve_adjoint2_bkwd(&checkpoint, dgdu.view(), d2gdu2.view()));
-    assert!(err.contains("incompatible"), "{err}");
+        let (_, checkpoint) = split
+            .forward(&ode, params.view(), times.view(), Some(seed.view()))
+            .unwrap();
+        let dgdu = matrix_tensor(2, 3, &[1.0; 6]);
+        let d2gdu2 = matrix_tensor(2, 6, &[1.0; 12]);
+        let err = err_string(checkpoint.backward(&ode, dgdu.view(), dgdu.view()));
+        assert!(err.contains("d2gdu2_eval"), "{err}");
+        let err = err_string(checkpoint.backward(&ode, d2gdu2.view(), d2gdu2.view()));
+        assert!(err.contains("dgdu_eval"), "{err}");
+        let other = new_ode(
+            LOGISTIC,
+            MatrixType::FaerDense,
+            LinearSolverType::Default,
+            OdeSolverType::Bdf,
+            true,
+        );
+        let err = err_string(checkpoint.backward(&other, dgdu.view(), d2gdu2.view()));
+        assert!(err.contains("incompatible"), "{err}");
+    }
+    ode.set_integrate_out(true).unwrap();
+    let err = err_string(Split::Vjp2.forward(&ode, params.view(), times.view(), None));
+    assert!(err.contains("integrating the output"), "{err}");
+    ode.set_integrate_out(false).unwrap();
 
     // the seed and the pairs of the failed solves are not kept
     let solution = ode
@@ -237,6 +247,7 @@ fn second_order_solves_need_the_second_order_option() {
     for err in [
         err_string(ode.solve_fwd_sens2(params.view(), times.view(), None, None)),
         err_string(ode.solve_adjoint2_fwd(params.view(), times.view(), None)),
+        err_string(ode.solve_vjp2_fwd(params.view(), times.view(), None)),
         err_string(ode.solve_continuous_adjoint2(params.view(), 1.0, None)),
     ] {
         assert!(err.contains("second_order"), "{err}");

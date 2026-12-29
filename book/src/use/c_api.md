@@ -174,6 +174,8 @@ The functions are in these modules of the crate documentation:
   free the checkpoint of an adjoint solve.
 - [adjoint2_checkpoint_c](https://docs.rs/diffsol-c/latest/diffsol_c/adjoint2_checkpoint_c/index.html):
   free the checkpoint of a second-order adjoint solve.
+- [vjp2_checkpoint_c](https://docs.rs/diffsol-c/latest/diffsol_c/vjp2_checkpoint_c/index.html):
+  free the checkpoint of a second-order discrete adjoint solve.
 - [tensor_c](https://docs.rs/diffsol-c/latest/diffsol_c/tensor_c/index.html): read and
   free `Tensor` data.
 - [error_c](https://docs.rs/diffsol-c/latest/diffsol_c/error_c/index.html): get and clear the
@@ -303,6 +305,10 @@ outputs:
 ```c
 {{#include ../../../examples/diffsol-c-logistic/c/logistic_second_order.c:solve}}
 ```
+
+`diffsol_ode_solve_vjp2_fwd` and `diffsol_ode_solve_vjp2_bkwd` have the same arguments and outputs,
+but use the [discrete adjoint](../solve/adjoint_sens.md). They are usually faster, but they use more
+memory if the solve has many steps. Free their checkpoint with `diffsol_vjp2_checkpoint_free`.
 
 `diffsol_ode_solve_continuous_adjoint2` gives the same for the integral of each output, and
 `diffsol_ode_solve_fwd_sens2` gives the second-order sensitivities of the outputs (read them with

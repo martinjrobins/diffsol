@@ -517,7 +517,7 @@ pub use ode_solver::{
     solution::Solution,
     state::OdeSolverState,
     step_ad::{DenseVjpTape, StepVjp, VjpPass},
-    step_ad2::{StepVjp2, VjpPass2},
+    step_ad2::{loss_hessian_products, StepVjp2, VjpPass2},
     tableau::Tableau,
     tableau::{TableauMat, TableauVec},
 };

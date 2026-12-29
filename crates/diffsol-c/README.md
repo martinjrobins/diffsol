@@ -13,8 +13,8 @@ The crate is built as a C dynamic library and a Rust library
 
 - Runtime selection of scalar / matrix / linear-solver / ODE-solver types.
 - A C API for building and solving ODE/DAE problems.
-- First-order sensitivities and adjoints, and second-order ones (Hessians and Hessian-vector
-  products) with the LLVM backend or C callbacks.
+- First-order sensitivities and adjoints (continuous and discrete), and second-order ones (Hessians
+  and Hessian-vector products) with the LLVM backend or C callbacks.
 - Integration with the [DiffSL](https://martinjrobins.github.io/diffsl/) DSL for
   specifying equations.
 

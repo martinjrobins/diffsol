@@ -54,7 +54,8 @@
 //!
 //! The adoint solve methods involve an [AdjointCheckpointWrapper] that stores forward-pass
 //! checkpoint data required for the backward pass. The VJP solve methods use a
-//! [VjpCheckpointWrapper] in the same way.
+//! [VjpCheckpointWrapper] in the same way, and the second-order solves an
+//! [Adjoint2CheckpointWrapper] or a [Vjp2CheckpointWrapper].
 //!
 //! ### Runtime configuration types
 //!
@@ -88,6 +89,7 @@
 //! - [adjoint_checkpoint_c] — destroy [AdjointCheckpointWrapper] handles.
 //! - [vjp_checkpoint_c] — destroy [VjpCheckpointWrapper] handles.
 //! - [adjoint2_checkpoint_c] — destroy [Adjoint2CheckpointWrapper] handles.
+//! - [vjp2_checkpoint_c] — destroy [Vjp2CheckpointWrapper] handles.
 //! - [ode_options_c] — get/set solver convergence and performance options.
 //! - [initial_condition_options_c] — get/set initial condition solver options.
 //! - [matrix_type_c], [scalar_type_c], [linear_solver_type_c],
@@ -364,6 +366,8 @@ pub mod matrix_type_c;
 /// - [OdeWrapper::solve_fwd_sens2] — first- and second-order forward sensitivities.
 /// - [OdeWrapper::solve_adjoint2_fwd] / [OdeWrapper::solve_adjoint2_bkwd] and
 ///   [OdeWrapper::solve_continuous_adjoint2] — adjoint gradients and Hessian-vector products.
+/// - [OdeWrapper::solve_vjp2_fwd] / [OdeWrapper::solve_vjp2_bkwd] — the same through the solver
+///   steps.
 ///
 /// # Low-level evaluation
 /// - [OdeWrapper::y0] — compute initial state.
@@ -389,8 +393,9 @@ pub mod ode;
 /// - `diffsol_ode_solve_vjp_fwd`, `diffsol_ode_solve_vjp_bkwd` — reverse mode
 ///   through the solver steps, with a [VjpCheckpointWrapper] between the two passes.
 /// - `diffsol_ode_solve_fwd_sens2`, `diffsol_ode_solve_adjoint2_fwd`,
-///   `diffsol_ode_solve_adjoint2_bkwd`, `diffsol_ode_solve_continuous_adjoint2` — second-order
-///   sensitivities and Hessian-vector products.
+///   `diffsol_ode_solve_adjoint2_bkwd`, `diffsol_ode_solve_continuous_adjoint2`,
+///   `diffsol_ode_solve_vjp2_fwd`, `diffsol_ode_solve_vjp2_bkwd` — second-order sensitivities and
+///   Hessian-vector products.
 /// - `diffsol_ode_wrapper_free` — free an `OdeWrapper`.
 /// - Serialization: `diffsol_ode_wrapper_serialize`, `diffsol_ode_wrapper_deserialize`.
 #[path = "ode_c.rs"]
@@ -608,6 +613,21 @@ pub mod utils;
 /// `suitesparse` feature is enabled. Uses `LuValidator<M>` and `KluValidator<M>` traits
 /// to associate each matrix type with its valid linear solver implementations.
 pub mod valid_linear_solver;
+/// Second-order VJP checkpoint wrapper for keeping the forward pass of a reverse-mode solve for
+/// Hessian-vector products.
+///
+/// This module provides [Vjp2CheckpointWrapper], a thread-safe checkpoint. It is created by
+/// [OdeWrapper::solve_vjp2_fwd] and used by one or more backward passes (via
+/// [OdeWrapper::solve_vjp2_bkwd]).
+///
+/// It holds the solver state and its sensitivities after each step of the forward solve, the
+/// derivatives of the output, and the parameters, the directions, the method and the linear solver
+/// of the forward pass.
+pub mod vjp2_checkpoint;
+/// C FFI function for freeing [Vjp2CheckpointWrapper] objects, which
+/// `diffsol_ode_solve_vjp2_fwd` returns.
+#[path = "vjp2_checkpoint_c.rs"]
+pub mod vjp2_checkpoint_c;
 /// VJP checkpoint wrapper for keeping the forward pass of a reverse-mode solve.
 ///
 /// This module provides [VjpCheckpointWrapper], a thread-safe checkpoint. It is created by the
@@ -649,4 +669,5 @@ pub use scalar_type::{Scalar, ScalarType, ToScalarType};
 pub use solution_wrapper::SolutionWrapper;
 pub use tensor::{Tensor, TensorView, TensorViewMut};
 pub use utils::{is_klu_available, version};
+pub use vjp2_checkpoint::Vjp2CheckpointWrapper;
 pub use vjp_checkpoint::VjpCheckpointWrapper;

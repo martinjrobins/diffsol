@@ -12,6 +12,7 @@ use crate::ode_solver_type_c::{ode_solver_from_i32, ode_solver_to_i32};
 use crate::solution_wrapper::SolutionWrapper;
 use crate::solution_wrapper_c::write_tensor_list;
 use crate::tensor::{Tensor, TensorView};
+use crate::vjp2_checkpoint::Vjp2CheckpointWrapper;
 use crate::vjp_checkpoint::VjpCheckpointWrapper;
 use crate::{c_error, c_invalid_arg};
 
@@ -649,6 +650,74 @@ pub unsafe extern "C" fn diffsol_ode_solve_adjoint2_bkwd(
     // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
     let checkpoint = unsafe { &*checkpoint };
     let result = ode.solve_adjoint2_bkwd(checkpoint, dgdu, d2gdu2);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_gradient, out_products) }
+}
+
+/// The forward pass of `diffsol_ode_solve_adjoint2_fwd`, with the same arguments, for a later
+/// second-order reverse-mode pass back through the steps with `diffsol_ode_solve_vjp2_bkwd`.
+///
+/// The reverse-mode pass differentiates the steps that the solver took, as
+/// `diffsol_ode_solve_vjp_bkwd` does for the gradient alone. It is usually faster than
+/// `diffsol_ode_solve_adjoint2_bkwd`, but the checkpoint holds the solver state after each step, so
+/// it uses more memory. The integration of the output is not supported.
+///
+/// On success, `out_solution` receives a solution (free it with `diffsol_solution_wrapper_free`)
+/// and `out_checkpoint` a checkpoint (free it with `diffsol_vjp2_checkpoint_free`).
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_solution` and `out_checkpoint` writable. `seed` can be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_vjp2_fwd(
+    ode: *mut OdeWrapper,
+    params: *const TensorView,
+    t_eval: *const TensorView,
+    seed: *const TensorView,
+    out_solution: *mut *mut SolutionWrapper,
+    out_checkpoint: *mut *mut Vjp2CheckpointWrapper,
+) -> i32 {
+    if ode.is_null() || out_solution.is_null() || out_checkpoint.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_vjp2_fwd");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_vjp2_fwd", params, t_eval);
+    let seed = read_optional_view!("diffsol_ode_solve_vjp2_fwd", seed);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    let result = ode.solve_vjp2_fwd(params, t_eval, seed);
+    // SAFETY: the outputs are not null (checked above) and writable
+    unsafe { write_boxed_pair(result, out_solution, out_checkpoint) }
+}
+
+/// The backward pass for a forward pass of `diffsol_ode_solve_vjp2_fwd`: the gradient of a scalar
+/// objective, and the products of its Hessian with the directions of the forward pass.
+///
+/// `dgdu`, `d2gdu2` and the outputs are as for `diffsol_ode_solve_adjoint2_bkwd`. The backward pass
+/// uses the method and the linear solver of the forward pass. The checkpoint does not change, so it
+/// can be used again.
+///
+/// # Safety
+/// As for `diffsol_ode_y0`, with `out_gradient` and `out_products` writable, and `checkpoint` must
+/// be a valid pointer returned by `diffsol_ode_solve_vjp2_fwd` for this ODE.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn diffsol_ode_solve_vjp2_bkwd(
+    ode: *mut OdeWrapper,
+    checkpoint: *const Vjp2CheckpointWrapper,
+    dgdu: *const TensorView,
+    d2gdu2: *const TensorView,
+    out_gradient: *mut *mut Tensor,
+    out_products: *mut *mut Tensor,
+) -> i32 {
+    if ode.is_null() || checkpoint.is_null() || out_gradient.is_null() || out_products.is_null() {
+        c_invalid_arg!("invalid arguments to diffsol_ode_solve_vjp2_bkwd");
+        return DIFFSOL_BAD_ARG;
+    }
+    read_views!("diffsol_ode_solve_vjp2_bkwd", dgdu, d2gdu2);
+    // SAFETY: `ode` is not null (checked above), and the caller guarantees that it is valid
+    let ode = unsafe { &*ode };
+    // SAFETY: `checkpoint` is not null (checked above), and the caller guarantees that it is valid
+    let checkpoint = unsafe { &*checkpoint };
+    let result = ode.solve_vjp2_bkwd(checkpoint, dgdu, d2gdu2);
     // SAFETY: the outputs are not null (checked above) and writable
     unsafe { write_boxed_pair(result, out_gradient, out_products) }
 }
@@ -2665,6 +2734,7 @@ mod jit_tests {
     fn c_api_second_order_lifecycle_matches_the_logistic_model() {
         use crate::adjoint2_checkpoint_c::diffsol_adjoint2_checkpoint_free;
         use crate::solution_wrapper_c::diffsol_solution_wrapper_get_sens2;
+        use crate::vjp2_checkpoint_c::diffsol_vjp2_checkpoint_free;
         clear_last_error();
         let r = 2.0;
         let (params, seed) = ([r], [3.0_f64]);
@@ -2718,53 +2788,60 @@ mod jit_tests {
                 ffi_free_solution(solution);
             }
 
-            // the loss is the half sum of squares
-            let (mut solution, mut checkpoint) = (ptr::null_mut(), ptr::null_mut());
-            assert_eq!(
-                diffsol_ode_solve_adjoint2_fwd(
-                    ode,
-                    &params,
-                    &times,
-                    &seed,
-                    &mut solution,
-                    &mut checkpoint,
-                ),
-                DIFFSOL_OK
-            );
-            let mut ys = ptr::null_mut();
-            assert_eq!(
-                diffsol_solution_wrapper_get_ys(solution, &mut ys),
-                DIFFSOL_OK
-            );
-            let (_, _, ys) = ffi_read_tensor_matrix(ys);
-            let ones = [1.0_f64; 3];
-            let (mut gradient, mut products) = (ptr::null_mut(), ptr::null_mut());
-            assert_eq!(
-                diffsol_ode_solve_adjoint2_bkwd(
-                    ode,
-                    checkpoint,
-                    &TensorView::from_slice(&ys, &[1, 3, 1]),
-                    &TensorView::from_slice(&ones, &[1, 3, 1]),
-                    &mut gradient,
-                    &mut products,
-                ),
-                DIFFSOL_OK
-            );
-            let (mut expected_gradient, mut expected_hessian) = (0.0, 0.0);
-            for &t in &t_eval {
-                let y = logistic_state(LOGISTIC_X0, r, t);
-                let dy = logistic_state_dr(LOGISTIC_X0, r, t);
-                expected_gradient += y * dy;
-                expected_hessian += dy * dy + y * logistic_state_d2r(r, t);
+            macro_rules! check_split {
+                ($fwd:ident, $bkwd:ident, $free:ident) => {{
+                    // the loss is the half sum of squares
+                    let (mut solution, mut checkpoint) = (ptr::null_mut(), ptr::null_mut());
+                    assert_eq!(
+                        $fwd(ode, &params, &times, &seed, &mut solution, &mut checkpoint,),
+                        DIFFSOL_OK
+                    );
+                    let mut ys = ptr::null_mut();
+                    assert_eq!(
+                        diffsol_solution_wrapper_get_ys(solution, &mut ys),
+                        DIFFSOL_OK
+                    );
+                    let (_, _, ys) = ffi_read_tensor_matrix(ys);
+                    let ones = [1.0_f64; 3];
+                    let (mut gradient, mut products) = (ptr::null_mut(), ptr::null_mut());
+                    assert_eq!(
+                        $bkwd(
+                            ode,
+                            checkpoint,
+                            &TensorView::from_slice(&ys, &[1, 3, 1]),
+                            &TensorView::from_slice(&ones, &[1, 3, 1]),
+                            &mut gradient,
+                            &mut products,
+                        ),
+                        DIFFSOL_OK
+                    );
+                    let (mut expected_gradient, mut expected_hessian) = (0.0, 0.0);
+                    for &t in &t_eval {
+                        let y = logistic_state(LOGISTIC_X0, r, t);
+                        let dy = logistic_state_dr(LOGISTIC_X0, r, t);
+                        expected_gradient += y * dy;
+                        expected_hessian += dy * dy + y * logistic_state_d2r(r, t);
+                    }
+                    let gradient = ffi_read_tensor_matrix(gradient);
+                    assert_eq!((gradient.0, gradient.1), (1, 1));
+                    assert_close(gradient.2[0], expected_gradient, 1e-4, "ffi gradient");
+                    let products = ffi_read_tensor_matrix(products);
+                    assert_eq!((products.0, products.1), (1, 1));
+                    assert_close(products.2[0], 3.0 * expected_hessian, 1e-4, "ffi product");
+                    $free(checkpoint);
+                    ffi_free_solution(solution);
+                }};
             }
-            let gradient = ffi_read_tensor_matrix(gradient);
-            assert_eq!((gradient.0, gradient.1), (1, 1));
-            assert_close(gradient.2[0], expected_gradient, 1e-4, "ffi gradient");
-            let products = ffi_read_tensor_matrix(products);
-            assert_eq!((products.0, products.1), (1, 1));
-            assert_close(products.2[0], 3.0 * expected_hessian, 1e-4, "ffi product");
-            diffsol_adjoint2_checkpoint_free(checkpoint);
-            ffi_free_solution(solution);
+            check_split!(
+                diffsol_ode_solve_adjoint2_fwd,
+                diffsol_ode_solve_adjoint2_bkwd,
+                diffsol_adjoint2_checkpoint_free
+            );
+            check_split!(
+                diffsol_ode_solve_vjp2_fwd,
+                diffsol_ode_solve_vjp2_bkwd,
+                diffsol_vjp2_checkpoint_free
+            );
 
             // with no seed, the product is the second derivative of the integral
             let (mut integral, mut gradient) = (ptr::null_mut(), ptr::null_mut());
@@ -2812,6 +2889,7 @@ mod jit_tests {
     fn c_api_second_order_rejects_bad_arguments() {
         use crate::adjoint2_checkpoint_c::diffsol_adjoint2_checkpoint_free;
         use crate::solution_wrapper_c::diffsol_solution_wrapper_get_sens2;
+        use crate::vjp2_checkpoint_c::diffsol_vjp2_checkpoint_free;
         let code = logistic_diffsl_code_cstring();
         let values = [1.0_f64];
         let view = lanes(&values);
@@ -2836,6 +2914,7 @@ mod jit_tests {
             );
             let mut solution = ptr::null_mut();
             let mut checkpoint = ptr::null_mut();
+            let mut vjp2_checkpoint = ptr::null_mut();
             let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
             let (mut list, mut len) = (ptr::null_mut(), 0_usize);
 
@@ -2874,6 +2953,21 @@ mod jit_tests {
                 DIFFSOL_BAD_ARG
             );
             assert_eq!(
+                diffsol_ode_solve_vjp2_fwd(
+                    ode,
+                    &view,
+                    &view,
+                    ptr::null(),
+                    &mut solution,
+                    ptr::null_mut(),
+                ),
+                DIFFSOL_BAD_ARG
+            );
+            assert_eq!(
+                diffsol_ode_solve_vjp2_bkwd(ode, ptr::null(), &view, &view, &mut a, &mut b),
+                DIFFSOL_BAD_ARG
+            );
+            assert_eq!(
                 diffsol_ode_solve_continuous_adjoint2(
                     ode,
                     &view,
@@ -2906,9 +3000,26 @@ mod jit_tests {
             );
             assert!(last_error_message().contains(NO_SECOND_ORDER_ERROR));
             assert!(solution.is_null() && checkpoint.is_null());
+            clear_last_error();
+            assert_eq!(
+                diffsol_ode_solve_vjp2_fwd(
+                    ode,
+                    &view,
+                    &view,
+                    ptr::null(),
+                    &mut solution,
+                    &mut vjp2_checkpoint,
+                ),
+                DIFFSOL_ERR
+            );
+            assert!(last_error_message().contains(NO_SECOND_ORDER_ERROR));
+            assert!(solution.is_null() && vjp2_checkpoint.is_null());
 
             clear_last_error();
             diffsol_adjoint2_checkpoint_free(ptr::null_mut());
+            assert!(last_error_message().contains("checkpoint is null"));
+            clear_last_error();
+            diffsol_vjp2_checkpoint_free(ptr::null_mut());
             assert!(last_error_message().contains("checkpoint is null"));
             diffsol_ode_free(ode);
         }

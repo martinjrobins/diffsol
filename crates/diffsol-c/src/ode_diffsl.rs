@@ -91,7 +91,8 @@ impl OdeWrapper {
     /// Construct an ODE solver by JIT-compiling DiffSL code immediately.
     ///
     /// With `second_order`, the second derivatives are also compiled, for
-    /// [Self::solve_fwd_sens2], [Self::solve_adjoint2_fwd] and [Self::solve_continuous_adjoint2].
+    /// [Self::solve_fwd_sens2], [Self::solve_adjoint2_fwd], [Self::solve_continuous_adjoint2] and
+    /// [Self::solve_vjp2_fwd].
     /// This makes the compilation slower, and only the LLVM backend supports it.
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     pub fn new_jit(
@@ -356,7 +357,7 @@ fn check_diffsl_requirement(
     }
     let needs_second_order = matches!(
         requirement,
-        EqnRequirement::FwdSens2 | EqnRequirement::Adjoint2 { .. }
+        EqnRequirement::FwdSens2 | EqnRequirement::Adjoint2 { .. } | EqnRequirement::Vjp2(_)
     );
     if needs_second_order && !second_order {
         return unsupported(NO_SECOND_ORDER);

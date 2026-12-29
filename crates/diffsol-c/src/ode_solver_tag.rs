@@ -5,7 +5,7 @@ use diffsol::{
     LinearSolver, Matrix, OdeEquations, OdeEquationsImplicitAdjoint,
     OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeSolverMethod,
     OdeSolverProblem, OdeSolverState, RkState, Sdirk, Sens2Equations, SensEquations,
-    Sensitivities2OdeSolverMethod, SensitivitiesOdeSolverMethod, StepVjp, VectorRef,
+    Sensitivities2OdeSolverMethod, SensitivitiesOdeSolverMethod, StepVjp, StepVjp2, VectorRef,
 };
 
 use crate::scalar_type::Scalar;
@@ -745,6 +745,32 @@ where
         LS: LinearSolver<M>,
         S: OdeSolverMethod<'a, Eqn>;
 
+    /// The solver of [OdeSolverMethodTag::SensOdeSolverMethod], for the two passes of a
+    /// second-order reverse-mode solve with [StepVjp2].
+    type Vjp2OdeSolverMethod<'a, LS>: StepVjp2<'a, Eqn>
+        + OdeSolverMethod<'a, Eqn, State = Self::State>
+    where
+        M: 'a,
+        Eqn: 'a,
+        LS: LinearSolver<M>;
+
+    fn solver_vjp2<'a, LS>(
+        problem: &'a OdeSolverProblem<Eqn>,
+    ) -> Result<Self::Vjp2OdeSolverMethod<'a, LS>, DiffsolError>
+    where
+        M: 'a,
+        Eqn: 'a,
+        LS: LinearSolver<M>;
+
+    fn solver_vjp2_with_state<'a, LS>(
+        problem: &'a OdeSolverProblem<Eqn>,
+        state: Self::State,
+    ) -> Result<Self::Vjp2OdeSolverMethod<'a, LS>, DiffsolError>
+    where
+        M: 'a,
+        Eqn: 'a,
+        LS: LinearSolver<M>;
+
     /// A solver of the first-order sensitivities that gets its state later: the replay solver of
     /// the backward pass. There is no solve for the initial conditions, because the model index
     /// can be different from that of the first segment.
@@ -843,6 +869,36 @@ macro_rules! impl_tag2 {
                 Eqn: 'a,
                 LS: LinearSolver<M>,
                 S: OdeSolverMethod<'a, Eqn>;
+
+            type Vjp2OdeSolverMethod<'a, LS>
+                = <Self as OdeSolverMethodTag<M, Eqn>>::SensOdeSolverMethod<'a, LS>
+            where
+                M: 'a,
+                Eqn: 'a,
+                LS: LinearSolver<M>;
+
+            fn solver_vjp2<'a, LS>(
+                problem: &'a OdeSolverProblem<Eqn>,
+            ) -> Result<Self::Vjp2OdeSolverMethod<'a, LS>, DiffsolError>
+            where
+                M: 'a,
+                Eqn: 'a,
+                LS: LinearSolver<M>,
+            {
+                <Self as OdeSolverMethodTag<M, Eqn>>::solver_sens::<LS>(problem)
+            }
+
+            fn solver_vjp2_with_state<'a, LS>(
+                problem: &'a OdeSolverProblem<Eqn>,
+                state: Self::State,
+            ) -> Result<Self::Vjp2OdeSolverMethod<'a, LS>, DiffsolError>
+            where
+                M: 'a,
+                Eqn: 'a,
+                LS: LinearSolver<M>,
+            {
+                <Self as OdeSolverMethodTag<M, Eqn>>::solver_sens_with_state::<LS>(problem, state)
+            }
 
             fn solver_sens2<'a, LS>(
                 problem: &'a OdeSolverProblem<Eqn>,

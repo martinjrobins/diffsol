@@ -6,7 +6,11 @@ use super::{
     all_ode_solvers, assert_close, batched_vector_tensor, lane_f64, lane_matrix, matrix_tensor,
     set_tolerances, value_f64, vector_tensor,
 };
-use diffsol_c::{tensor::Tensor, OdeSolverType, OdeWrapper};
+use diffsol_c::{
+    tensor::{Tensor, TensorView},
+    Adjoint2CheckpointWrapper, DiffsolRtError, OdeSolverType, OdeWrapper, SolutionWrapper,
+    Vjp2CheckpointWrapper,
+};
 use ndarray::Array2;
 
 // The logistic equation `dy/dt = r y (1 - y)`, `y(0) = y0`, with the parameters `(r, y0)` and the
@@ -119,11 +123,71 @@ pub fn loss_inputs(ys: &Array2<f64>) -> (Vec<f64>, Vec<f64>) {
     (dgdu, d2gdu2)
 }
 
-/// Check the gradient and the products of the loss of [exact_loss_derivatives].
+/// The two methods for the gradient and the Hessian-vector products of a loss on the outputs. They
+/// have the same arguments and results.
+#[derive(Clone, Copy, Debug)]
+pub enum Split {
+    /// the continuous adjoint
+    Adjoint2,
+    /// back through the solver steps
+    Vjp2,
+}
+
+pub const SPLITS: [Split; 2] = [Split::Adjoint2, Split::Vjp2];
+
+pub enum SplitCheckpoint {
+    Adjoint2(Adjoint2CheckpointWrapper),
+    Vjp2(Vjp2CheckpointWrapper),
+}
+
+impl Split {
+    pub fn forward(
+        self,
+        ode: &OdeWrapper,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(SolutionWrapper, SplitCheckpoint), DiffsolRtError> {
+        Ok(match self {
+            Split::Adjoint2 => {
+                let (solution, checkpoint) = ode.solve_adjoint2_fwd(params, t_eval, seed)?;
+                (solution, SplitCheckpoint::Adjoint2(checkpoint))
+            }
+            Split::Vjp2 => {
+                let (solution, checkpoint) = ode.solve_vjp2_fwd(params, t_eval, seed)?;
+                (solution, SplitCheckpoint::Vjp2(checkpoint))
+            }
+        })
+    }
+}
+
+impl SplitCheckpoint {
+    pub fn backward(
+        &self,
+        ode: &OdeWrapper,
+        dgdu: TensorView<'_>,
+        d2gdu2: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError> {
+        match self {
+            SplitCheckpoint::Adjoint2(c) => ode.solve_adjoint2_bkwd(c, dgdu, d2gdu2),
+            SplitCheckpoint::Vjp2(c) => ode.solve_vjp2_bkwd(c, dgdu, d2gdu2),
+        }
+    }
+}
+
+/// Check the gradient and the products of the loss of [exact_loss_derivatives], for the two
+/// methods.
 pub fn check_split_adjoint(ode: &OdeWrapper, seed: Option<&[[f64; 2]]>, label: &str) {
+    for split in SPLITS {
+        check_split(ode, split, seed, &format!("{label} {split:?}"));
+    }
+}
+
+fn check_split(ode: &OdeWrapper, split: Split, seed: Option<&[[f64; 2]]>, label: &str) {
     let seed_tensor = seed_tensor(seed);
-    let (solution, checkpoint) = ode
-        .solve_adjoint2_fwd(
+    let (solution, checkpoint) = split
+        .forward(
+            ode,
             vector_tensor(&P).view(),
             vector_tensor(&T_EVAL).view(),
             seed_tensor.as_ref().map(|s| s.view()),
@@ -136,9 +200,9 @@ pub fn check_split_adjoint(ode: &OdeWrapper, seed: Option<&[[f64; 2]]>, label: &
     let directions = seed.unwrap_or(&UNIT);
     // the checkpoint can be used again
     for _ in 0..2 {
-        let (actual_gradient, products) = ode
-            .solve_adjoint2_bkwd(
-                &checkpoint,
+        let (actual_gradient, products) = checkpoint
+            .backward(
+                ode,
                 matrix_tensor(2, T_EVAL.len(), &dgdu).view(),
                 matrix_tensor(2, 2 * T_EVAL.len(), &d2gdu2).view(),
             )
@@ -350,20 +414,23 @@ pub fn check_finite_differences(ode: &OdeWrapper, p: &[f64; 4], has_mass: bool, 
         let sens2 = forward.get_sens2().unwrap();
         assert_eq!(sens2.len(), pairs.len());
 
-        let (solution, checkpoint) = ode
-            .solve_adjoint2_fwd(params.view(), times.view(), None)
-            .unwrap();
-        let dgdu: Vec<f64> = lane_matrix(&solution.get_ys().unwrap(), 0)
-            .into_iter()
-            .collect();
-        assert_eq!(dgdu.len(), nt);
-        let (gradient, products) = ode
-            .solve_adjoint2_bkwd(
-                &checkpoint,
-                matrix_tensor(1, nt, &dgdu).view(),
-                matrix_tensor(1, nt, &vec![1.0; nt]).view(),
-            )
-            .unwrap();
+        let split_results = SPLITS.map(|split| {
+            let (solution, checkpoint) = split
+                .forward(ode, params.view(), times.view(), None)
+                .unwrap();
+            let dgdu: Vec<f64> = lane_matrix(&solution.get_ys().unwrap(), 0)
+                .into_iter()
+                .collect();
+            assert_eq!(dgdu.len(), nt);
+            let (gradient, products) = checkpoint
+                .backward(
+                    ode,
+                    matrix_tensor(1, nt, &dgdu).view(),
+                    matrix_tensor(1, nt, &vec![1.0; nt]).view(),
+                )
+                .unwrap();
+            (split, gradient, products)
+        });
         let (integral, integral_gradient, integral_products) = ode
             .solve_continuous_adjoint2(params.view(), final_time, None)
             .unwrap();
@@ -381,7 +448,10 @@ pub fn check_finite_differences(ode: &OdeWrapper, p: &[f64; 4], has_mass: bool, 
         );
         let split = first_order_split(ode, p, &t_eval);
         for (k, &split) in split.iter().enumerate() {
-            check(value_f64(&gradient, &[k, 0, 0]), split, "gradient");
+            for (method, gradient, _) in &split_results {
+                let what = format!("{method:?} gradient");
+                check(value_f64(gradient, &[k, 0, 0]), split, &what);
+            }
             let expected = value_f64(&expected_gradient, &[k, 0, 0]);
             check(
                 value_f64(&integral_gradient, &[k, 0, 0]),
@@ -402,14 +472,16 @@ pub fn check_finite_differences(ode: &OdeWrapper, p: &[f64; 4], has_mass: bool, 
                     let sens = |i: usize| value_f64(&sens[i], &[0, col, 0]);
                     loss += sens(k) * sens(l) + ys[(0, col)] * actual;
                 }
-                let product = value_f64(&products, &[k, l, 0]);
-                check(
-                    product,
-                    diff(plus.1[k], minus.1[k]),
-                    &format!("split ({k}, {l})"),
-                );
-                // the two methods agree
-                check(product, loss, &format!("forward and split ({k}, {l})"));
+                for (method, _, products) in &split_results {
+                    let product = value_f64(products, &[k, l, 0]);
+                    check(
+                        product,
+                        diff(plus.1[k], minus.1[k]),
+                        &format!("{method:?} ({k}, {l})"),
+                    );
+                    // the forward and the reverse methods agree
+                    check(product, loss, &format!("forward and {method:?} ({k}, {l})"));
+                }
                 let actual = value_f64(&integral_products[0], &[k, l, 0]);
                 let expected = diff(plus.2[(k, 0)], minus.2[(k, 0)]);
                 check(actual, expected, &format!("continuous ({k}, {l})"));
