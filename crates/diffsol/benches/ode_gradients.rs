@@ -11,6 +11,8 @@
 //! second-order adjoint (`<name>_adjoint2`) and `StepVjp2::solve_dense_vjp2`
 //! (`<name>_step_vjp2`). The methods use the same tolerances, which does not mean that their
 //! errors are the same.
+//!
+//! The `logistic_reset` groups measure solves that go through resets.
 
 use std::time::Duration;
 
@@ -46,7 +48,7 @@ type LS = NalgebraLU<f64>;
 /// The parameters `(r, k, y0)` of the logistic models with resets, and their solver tolerance.
 const RESET_P: [f64; 3] = [2.0, 2.0, 1.0];
 const RESET_TOL: f64 = 1e-8;
-/// The times of the loss: the forward solves apply two resets before the last time.
+/// The times of the loss: the forward solves apply three resets before the last time.
 const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
 
 /// The parameters `(r, k, y0)` and the times of the loss of the logistic model with no resets.
@@ -237,15 +239,16 @@ macro_rules! bench_hessians {
     }};
 }
 
-/// The Hessian benchmarks of `problem`, for BDF and ESDIRK34.
+/// The Hessian benchmarks of `problem`, for BDF and ESDIRK34, with names that start with `prefix`.
 fn implicit_hessians<D: HessModel>(
     g: &mut BenchmarkGroup<'_, WallTime>,
+    prefix: &str,
     problem: &OdeSolverProblem<ModelEqn<D, M>>,
     t_eval: &[f64],
 ) {
     bench_hessians!(
         g,
-        "bdf",
+        format!("{prefix}bdf"),
         problem,
         t_eval,
         sens = { bdf_sens::<LS> },
@@ -254,7 +257,7 @@ fn implicit_hessians<D: HessModel>(
     );
     bench_hessians!(
         g,
-        "esdirk34",
+        format!("{prefix}esdirk34"),
         problem,
         t_eval,
         sens = { esdirk34_sens::<LS> },
@@ -358,10 +361,11 @@ fn criterion_benchmark(c: &mut Criterion) {
     }
 
     // -------------------------------------------------------------------------
-    // Logistic growth with two resets (see the hessian test models): as a DAE whose root and
+    // Logistic growth with three resets (see the hessian test models): as a DAE whose root and
     // reset depend on the algebraic state, and as the ODE with the same solution, root and
-    // resets. The difference is the cost of the mass matrix and the algebraic state, with the
-    // adjoint reset of a DAE.
+    // resets. The difference is mostly the cost of the mass matrix and the algebraic state, with
+    // the adjoint reset of a DAE. The losses are not the same: the output of the ODE is `x^2`, and
+    // the DAE has no output function, so its loss uses the state.
     // -------------------------------------------------------------------------
     {
         let mut g = c.benchmark_group("logistic_reset_grad");
@@ -386,13 +390,13 @@ fn criterion_benchmark(c: &mut Criterion) {
     }
 
     // -------------------------------------------------------------------------
-    // Hessians: logistic growth (non-stiff), and Robertson as an ODE and as a DAE (stiff). The
-    // models have no roots, which the step derivatives do not support.
+    // Hessians: logistic growth (non-stiff), with no resets and with the resets of
+    // `logistic_reset_grad`, and Robertson as an ODE and as a DAE (stiff).
     // -------------------------------------------------------------------------
     {
         let mut g = c.benchmark_group("logistic_hess");
         let problem = model_problem::<Logistic, M>(&LOGISTIC_P, 1e-6, 1e-8);
-        implicit_hessians(&mut g, &problem, &LOGISTIC_T_EVAL);
+        implicit_hessians(&mut g, "", &problem, &LOGISTIC_T_EVAL);
         bench_hessians!(
             &mut g,
             "tsit45",
@@ -405,16 +409,33 @@ fn criterion_benchmark(c: &mut Criterion) {
         g.finish();
     }
     {
+        let mut g = c.benchmark_group("logistic_reset_hess");
+        let dae = model_problem::<LogisticDaeReset, M>(&RESET_P, RESET_TOL, RESET_TOL);
+        implicit_hessians(&mut g, "dae_", &dae, &RESET_T_EVAL);
+        let ode = model_problem::<LogisticReset, M>(&RESET_P, RESET_TOL, RESET_TOL);
+        implicit_hessians(&mut g, "ode_", &ode, &RESET_T_EVAL);
+        bench_hessians!(
+            &mut g,
+            "ode_tsit45",
+            &ode,
+            &RESET_T_EVAL,
+            sens = { tsit45_sens },
+            sens2 = { tsit45_sens2 },
+            adjoint2 = { tsit45_solver_adjoint2 }
+        );
+        g.finish();
+    }
+    {
         let mut g = c.benchmark_group("robertson_ode_hess");
         let problem = robertson_scaled::<false>(1e-8, 1e-12);
-        implicit_hessians(&mut g, &problem, &ROBERTSON_T_EVAL);
+        implicit_hessians(&mut g, "", &problem, &ROBERTSON_T_EVAL);
         g.finish();
     }
     {
         // the backward solve of the DAE takes too many steps at the tolerances of the ODE
         let mut g = c.benchmark_group("robertson_hess");
         let problem = robertson_scaled::<true>(1e-6, 1e-10);
-        implicit_hessians(&mut g, &problem, &ROBERTSON_T_EVAL);
+        implicit_hessians(&mut g, "", &problem, &ROBERTSON_T_EVAL);
         g.finish();
     }
 }
