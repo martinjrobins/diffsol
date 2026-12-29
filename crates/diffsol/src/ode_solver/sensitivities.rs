@@ -2,8 +2,9 @@ use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
     ode_solver::method::{
-        allocate_return, dense_allocate_return, solve, solve_dense, solve_soln_checkpointed,
-        write_state_out, CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
+        allocate_return, dense_allocate_return, move_back_to_root, reset_time, solve, solve_dense,
+        solve_soln_checkpointed, within_step, write_state_out, CheckpointMode,
+        DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
     ode_solver::sensitivities_stop::write_stop_sens_out,
     ode_solver::solution::{Solution, SolutionMode},
@@ -327,6 +328,8 @@ where
 
 /// The step loop of the dense solvers: step the solver to `t_eval[t_eval.len()-1]`, and call
 /// `write` for each time in `t_eval` from column `start_col`, when the solver has passed it.
+/// `on_step` is called straight after each step, before the columns are written and before a root
+/// moves the solver back.
 ///
 /// At a root, the columns up to the root time are written and the solver is moved back to the
 /// root time. With `reset`, the reset is then applied and the solve continues (or stops with
@@ -341,6 +344,7 @@ pub(crate) fn dense_loop<'a, Eqn, S>(
     s: &mut S,
     t_eval: &[Eqn::T],
     start_col: usize,
+    mut on_step: impl FnMut(&S, &OdeSolverStopReason<Eqn::T>) -> Result<(), DiffsolError>,
     mut write: impl FnMut(&S, Eqn::T, usize) -> Result<(), DiffsolError>,
     mut reset: Option<impl FnMut(&mut S, usize) -> Result<(), DiffsolError>>,
 ) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
@@ -353,8 +357,9 @@ where
     let mut col = start_col;
     loop {
         let stop_reason = s.step()?;
+        on_step(s, &stop_reason)?;
         let t_current = match stop_reason {
-            OdeSolverStopReason::RootFound(t, _) => t,
+            OdeSolverStopReason::RootFound(t, _) => reset_time(s, t, t_final),
             _ => s.state().t,
         };
         // at a stop (a root of a problem with no reset) a time at the root is the stop column,
@@ -363,7 +368,7 @@ where
             && s.problem().eqn.reset().is_none();
         while col < t_eval.len() && (t_eval[col] < t_current || (!stop && t_eval[col] == t_current))
         {
-            write(s, t_eval[col], col)?;
+            write(s, within_step(t_eval[col], s.state().t), col)?;
             col += 1;
         }
         match stop_reason {
@@ -376,9 +381,9 @@ where
                 return Ok((stop_reason, col));
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
-                s.state_mut_back(t_root)?;
+                move_back_to_root(s, t_root, t_current)?;
                 let Some(reset) = reset.as_mut() else {
-                    return Ok((stop_reason, col));
+                    return Ok((OdeSolverStopReason::RootFound(t_current, root_idx), col));
                 };
                 reset(s, root_idx)?;
                 if s.state().t < t_final {
@@ -426,7 +431,7 @@ where
         )
     };
     let reset = apply_resets.then_some(|s: &mut S, root_idx| s.apply_reset_with_sens(root_idx));
-    dense_loop(s, t_eval, start_col, write, reset)
+    dense_loop(s, t_eval, start_col, |_, _| Ok(()), write, reset)
 }
 
 #[allow(clippy::too_many_arguments)]

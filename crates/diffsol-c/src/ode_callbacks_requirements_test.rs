@@ -609,6 +609,10 @@ fn check_model(model_name: &str, full: OdeCallbacksDesc<f64>) -> (usize, Vec<Str
     let mut mismatches = Vec::new();
     let mut checked = 0;
     for op in OPERATIONS {
+        // OdeWrapper::solve_vjp_fwd rejects a model with a root before the solve
+        if full.root.is_some() && matches!(op, Operation::Vjp) {
+            continue;
+        }
         for method in METHODS {
             // only compare where the solve works with every callback provided
             let baseline = std::panic::catch_unwind(AssertUnwindSafe(|| run(full, op, method)));
@@ -617,8 +621,7 @@ fn check_model(model_name: &str, full: OdeCallbacksDesc<f64>) -> (usize, Vec<Str
                 Ok((_, error)) => {
                     let no_mass_support =
                         full.mass.is_some() && matches!(method, OdeSolverType::Tsit45);
-                    let no_root_support = full.root.is_some() && matches!(op, Operation::Vjp);
-                    if !no_mass_support && !no_root_support {
+                    if !no_mass_support {
                         mismatches.push(format!(
                             "{model_name}, {op:?}, {method:?}: fails with every callback \
                              ({error:?})"

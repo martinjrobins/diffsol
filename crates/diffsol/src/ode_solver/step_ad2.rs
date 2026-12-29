@@ -24,7 +24,8 @@
 //! call it for `lambda` and for `mu`.
 
 use super::step_ad::{
-    check_dense_cotangent, dense_forward_pass, pull_op, DenseVjpTape, InitialStateVjp, StepVjp,
+    check_dense_cotangent, check_initial_time, dense_forward_pass, pull_op, ConsistentStateVjp,
+    DenseVjpTape, StepVjp,
 };
 use super::{adjoint2::output_derivative, root_event::transpose_derivative};
 use crate::ode_equations::adjoint2_equations::Adjoint2Lanes;
@@ -83,7 +84,8 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         Eqn::M: DefaultSolver,
     {
         let problem = self.problem();
-        let init = InitialStateVjp::new(problem, start)?;
+        check_initial_time(problem, start)?;
+        let init = ConsistentStateVjp::new(problem, start);
         let (lambda_y, mu_y) = (lambda.as_ref().y, mu.as_ref().y);
         check_step_vjp2_inputs(problem, start.as_ref().s, true, lambda_y, mu_y)?;
         let rhs = problem.eqn.rhs();
@@ -123,12 +125,12 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         }
 
         let adj = init.residual_adjoint(lambda)?;
-        init.pull_residual(&adj, lambda, p_bar);
+        init.pull_residual(&adj, lambda.as_mut().y, p_bar);
         work.update(&rhs, y0, t0, &adj);
         mu.as_mut().y.sub_assign(work.y_term());
         p_bar2.sub_assign(work.p_term());
         let adj_mu = init.residual_adjoint(mu)?;
-        init.pull_residual(&adj_mu, mu, p_bar2);
+        init.pull_residual(&adj_mu, mu.as_mut().y, p_bar2);
 
         init.pull_init(lambda, p_bar);
         init.pull_init(mu, p_bar2);
@@ -212,6 +214,9 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
     /// Both are `[nout, nt]` matrices: the solution has the lanes of the state, and the
     /// derivatives have lane `b * K + k` for direction `k` of batch `b`. The tape can also be used
     /// for [StepVjp::solve_dense_vjp_bkwd].
+    ///
+    /// Unlike [StepVjp::solve_dense_vjp_fwd], this does not support roots: a step that finds one is
+    /// an error.
     #[allow(clippy::type_complexity)]
     fn solve_dense_vjp2_fwd(
         &mut self,
@@ -282,6 +287,12 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         let (nstates, nparams) = (eqn.rhs().nstates(), eqn.rhs().nparams());
         let nout = eqn.nout();
         let nt = tape.t_eval.len();
+        if !tape.events.is_empty() {
+            return Err(ode_solver_error!(
+                Other,
+                "the second-order discrete adjoint does not support roots"
+            ));
+        }
         let state_lanes = tape.start.as_ref().y.context().nbatch();
         check_sens(problem, tape.start.as_ref().s)?;
         let nlosses = check_dense_cotangent("dgdu_eval", dgdu_eval, nout, nt, state_lanes)?;
@@ -499,7 +510,7 @@ pub(crate) fn check_step_vjp2_inputs<Eqn: OdeEquations>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The reference is the second-order forward sensitivities, which differentiate the same steps.
 
     use crate::{
@@ -530,8 +541,8 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_close(actual: &[f64], expected: &[f64], rtol: f64, what: &str) {
-        assert_eq!(actual.len(), expected.len());
+    pub(crate) fn assert_close(actual: &[f64], expected: &[f64], rtol: f64, what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}");
         let scale = expected.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         assert!(scale > 0.0, "{what}: the reference is zero");
         for (a, e) in actual.iter().zip(expected) {
@@ -548,7 +559,7 @@ mod tests {
     }
 
     /// Zeros like `end`, with `y` and `dy` set.
-    fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
+    pub(crate) fn cotangent<V: Vector<T = f64>, S: OdeSolverState<V>>(end: &S, y: &V, dy: &V) -> S {
         let mut c = end
             .zeros_like_with_directions(y.context().nbatch())
             .unwrap();
