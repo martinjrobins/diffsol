@@ -169,17 +169,19 @@ where
     }
 }
 
-/// With a fixed step size, the backward solves take steps of `-h0`.
+/// With a fixed step size, the backward solves take the steps of the forward solve, which can be
+/// set on the state.
 fn check_fixed_step<Method>(method: &Method)
 where
     Method: OdeMethodSens<ModelEqn<Logistic, M>> + OdeMethodAdjoint2<ModelEqn<Logistic, M>>,
 {
     let mut problem = model_problem::<Logistic, M>(&P, 1e-6, 1e-6);
-    problem.h0 = 0.1;
     problem.ode_options.fixed_step = true;
     // a stop time cannot be set, so make the checkpoints from single steps
     let forward = || {
-        let mut solver = method.solver_sens(&problem).unwrap();
+        let mut state = method.state_sens(&problem).unwrap();
+        *state.as_mut().h = 0.1;
+        let mut solver = method.solver_sens_from_state(&problem, state).unwrap();
         let mut segment = HermiteInterpolator::empty(true);
         let start = solver.state_clone();
         segment.push(&solver.state());
@@ -205,6 +207,34 @@ where
     assert_eq!(adjoint2.state().h, -0.1);
     adjoint2.step().unwrap();
     assert_eq!(adjoint2.state().h, -0.1);
+}
+
+/// `h0 = 0` has no direction, so the backward solves take theirs from the forward solve.
+fn check_zero_h0<Method>(method: &Method)
+where
+    Method: OdeMethodSens<ModelEqn<Logistic, M>> + OdeMethodAdjoint2<ModelEqn<Logistic, M>>,
+{
+    let mut problem = model_problem::<Logistic, M>(&P, 1e-6, 1e-6);
+    problem.h0 = 0.0;
+    problem.integrate_out = true;
+
+    let mut solver = method.solver(&problem).unwrap();
+    let (path, ..) = solver.solve_dense_with_checkpointing(&[0.5], None).unwrap();
+    let adjoint = method
+        .solver_adjoint(&problem, path, Some(solver), None)
+        .unwrap();
+    assert!(adjoint.state().h < 0.0);
+    let (state, _) = adjoint.solve_adjoint_backwards_pass(&[], &[]).unwrap();
+    assert_eq!(state.as_ref().t, 0.0);
+
+    let mut solver = method.solver_sens(&problem).unwrap();
+    let (path, ..) = solver
+        .solve_dense_with_sens_checkpointing(&[0.5], None)
+        .unwrap();
+    let adjoint2 = method
+        .solver_adjoint2(&problem, path, Some(solver), None)
+        .unwrap();
+    assert!(adjoint2.state().h < 0.0);
 }
 
 #[test]
@@ -252,6 +282,11 @@ macro_rules! method_tests {
             #[test]
             fn fixed_step() {
                 check_fixed_step(&$method);
+            }
+
+            #[test]
+            fn zero_h0() {
+                check_zero_h0(&$method);
             }
 
             $(#[test]

@@ -199,7 +199,7 @@
 //! To provide the builder with the required equations, you can use the
 //! [OdeBuilder::rhs_adjoint_implicit], [OdeBuilder::init_adjoint], and
 //! [OdeBuilder::out_adjoint_implicit] methods, or your equations struct must implement the
-//! [OdeEquationsAdjoint] trait.
+//! [OdeEquationsImplicitAdjoint] trait.
 //!
 //! To obtain the adjoint solution, it is first required to generate a checkpointing struct using
 //! either [OdeSolverMethod::solve_with_checkpointing] or
