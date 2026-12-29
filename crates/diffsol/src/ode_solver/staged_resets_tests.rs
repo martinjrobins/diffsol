@@ -5,9 +5,9 @@ use crate::{
     ode_equations::diffsl::{DiffSl, DiffSlCompileOptions, DiffSlContext},
     ode_solver::adjoint_stop::terminal_root_tests::assert_close,
     Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, CheckpointingPath, DefaultSolver, DenseMatrix,
-    LlvmModule, Matrix, NalgebraMat, OdeBuilder, OdeEquations, OdeSolverMethod, OdeSolverProblem,
-    OdeSolverState, OdeSolverStopReason, SegmentEnd, SegmentStart, SensitivitiesOdeSolverMethod,
-    Solution, Vector,
+    DenseVjpTape, LlvmModule, Matrix, NalgebraMat, OdeBuilder, OdeEquations, OdeSolverMethod,
+    OdeSolverProblem, OdeSolverState, OdeSolverStopReason, SegmentEnd, SegmentStart,
+    SensitivitiesOdeSolverMethod, Solution, StepVjp, Vector, VjpPass,
 };
 
 type M = NalgebraMat<f64>;
@@ -520,6 +520,57 @@ fn adjoint_dae_stop() {
         let staged = bdf::adjoint2(&mut problem, &P, loss);
         assert_close("BDF gradient", &staged.grad, &expected.grad, 1e-5);
         assert_close("BDF Hessian-vector product", &staged.hv, &expected.hv, 1e-5);
+    }
+}
+
+/// The staged discrete adjoint of [crate::StepVjp], with a model index for each segment.
+#[test]
+fn discrete_adjoint_data() {
+    macro_rules! check {
+        ($($code:expr, $solver:ident $(::<$ls:ty>)?, $from_state:ident;)+) => {$({
+            let mut problem = problem($code, &P, false, Some(&DIR));
+            let expected = esdirk34::adjoint2(&mut problem, &P, Loss::Data(6)).grad;
+
+            restart(&mut problem, &P);
+            let mut soln = Solution::new_dense(T_EVAL[..6].to_vec()).unwrap();
+            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+            let mut tape = DenseVjpTape::new(&solver);
+            loop {
+                solver = solver.solve_soln_vjp(&mut soln, &mut tape).unwrap();
+                if soln.is_complete() {
+                    break;
+                }
+                let Some(OdeSolverStopReason::RootFound(_, root)) = soln.stop_reason else {
+                    panic!("the solve stopped before the last time with no root");
+                };
+                let mut state = solver.into_state();
+                problem.eqn_mut().set_model_index(root);
+                state.as_mut().apply_reset_with_mass::<Ls, _>(&problem).unwrap();
+                solver = problem.$from_state$(::<$ls>)?(state).unwrap();
+            }
+
+            drop(solver);
+            let mut pass = VjpPass::new(&problem, &tape, &soln.ys).unwrap();
+            assert_eq!(pass.next_segment(), Some(2));
+            while let Some(segment) = pass.next_segment() {
+                let root = tape.reset_root_idx(segment);
+                assert_eq!(root.unwrap_or(0), segment);
+                problem.eqn_mut().set_model_index(segment);
+                let end = tape.segment_end(segment).clone();
+                let mut solver = problem.$from_state$(::<$ls>)?(end).unwrap();
+                solver.solve_dense_vjp_bkwd_segment(&mut pass).unwrap();
+            }
+            let grad = pass.into_gradient().unwrap().clone_as_vec();
+            assert_close(stringify!($code $solver), &grad, &expected, 1e-5);
+        })+};
+    }
+    check! {
+        ODE, tsit45, tsit45_solver;
+        ODE, bdf::<Ls>, bdf_solver;
+        DAE, bdf::<Ls>, bdf_solver;
+        DAE, tr_bdf2::<Ls>, tr_bdf2_solver;
+        DAE, esdirk34::<Ls>, esdirk34_solver;
+        DAE_TENSOR, esdirk34::<Ls>, esdirk34_solver;
     }
 }
 

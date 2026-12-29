@@ -199,3 +199,16 @@ fn bdf_no_reset_stop_terminates_forward_solves_at_first_root() {
         );
     }
 }
+
+#[test]
+fn stop_vjp_matches_forward_sensitivities() {
+    let params = [2.0, 1.0, LOGISTIC_X0];
+    for ode_solver in common::all_ode_solvers() {
+        let ode = make_no_reset_stop_ode(ode_solver);
+        let t_eval = [0.5, 1.0, 1.5, 2.0];
+        let label = format!("{ode_solver:?} stop VJP");
+        let nt = common::assert_vjp_matches_fwd_sens(&ode, &params, &t_eval, 1e-4, &label);
+        // the stop is between the second and the third time
+        assert_eq!(nt, 3);
+    }
+}

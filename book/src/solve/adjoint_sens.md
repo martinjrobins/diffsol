@@ -158,6 +158,8 @@ The discrete adjoint does the same as `solve_dense` when it finds a root:
 
 The time of a root changes with the parameters, and the gradient includes this change. For this, the backwards pass uses the formula of the exact problem, the same as the forward sensitivities. Thus, with root events, the gradient agrees with the forward sensitivities, but with finite differences of the solve only to the solver tolerances.
 
+If the equations change at a reset (for example with `set_model_index`), each segment between two resets needs its own solver. Solve forwards with `solve_soln_vjp`, which returns at each root so that you can change the equations and apply the reset. Then go back through the segments with a `VjpPass` and `solve_dense_vjp_bkwd_segment`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad/index.html) shows the loop.
+
 ### Hessian-vector products
 
 The [`StepVjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/trait.StepVjp2.html) trait differentiates a forward solve with [forward sensitivities](./forward_sens.md) in reverse. One backwards pass gives the gradient of each cost function, and the product \\(H v_k\\) of its Hessian with each direction \\(v_k\\) of the forward sensitivities (each parameter, or the directions of `sens_seed`). The problem must implement `OdeEquationsImplicitSecondOrderAdjoint`.

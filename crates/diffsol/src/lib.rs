@@ -511,7 +511,7 @@ pub use ode_solver::{
     sensitivities_reset::ResetEvent,
     solution::Solution,
     state::OdeSolverState,
-    step_ad::{DenseVjpTape, StepVjp},
+    step_ad::{DenseVjpTape, StepVjp, VjpPass},
     step_ad2::StepVjp2,
     tableau::Tableau,
     tableau::{TableauMat, TableauVec},

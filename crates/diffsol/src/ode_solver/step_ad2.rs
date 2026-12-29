@@ -27,14 +27,14 @@ use super::step_ad::{
     check_dense_cotangent, check_initial_time, dense_forward_pass, pull_op, ConsistentStateVjp,
     DenseVjpTape, StepVjp,
 };
-use super::{adjoint2::output_derivative, root_event::transpose_derivative};
+use super::{adjoint2::output_derivative, method::write_output, root_event::transpose_derivative};
 use crate::ode_equations::adjoint2_equations::Adjoint2Lanes;
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_solver_error, ConstantOpSensHessianAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
-    DenseMatrix, Matrix, MatrixCommon, NonLinearOp, NonLinearOpHessianAdjoint,
-    NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicitSecondOrderAdjoint,
-    OdeSolverProblem, OdeSolverState, Op, Vector, VectorViewMut,
+    DenseMatrix, Matrix, MatrixCommon, NonLinearOpHessianAdjoint, NonLinearOpSensHessianAdjoint,
+    OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverProblem, OdeSolverState, Op,
+    Vector, VectorViewMut,
 };
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, SubAssign};
@@ -248,11 +248,7 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         let mut dys = lanes.context().dense_mat_zeros::<Eqn::V>(nout, nt);
         let mut u = Eqn::V::zeros(nout, ctx);
         let tape = dense_forward_pass(self, t_eval, true, |j, t, y, s| {
-            match eqn.out() {
-                Some(out) => out.call_inplace(y, t, &mut u),
-                None => u.copy_from(y),
-            }
-            ys.column_mut(j).copy_from(&u);
+            write_output(eqn, y, t, &mut ys, j, &mut u);
             let du = output_derivative(eqn, &lanes, t, y, s.unwrap(), None);
             dys.column_mut(j).copy_from(&du);
         })?;
@@ -342,7 +338,7 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
                     "the tape has no forward sensitivities: make it with solve_dense_vjp2_fwd"
                 ));
             };
-            let t = tape.t_eval[j];
+            let t = record.t;
             y_bar.fill(Eqn::T::zero());
             pull_op(&out, y, t, &dgdu, y_bar, p_bar);
             let (w, dq) = transpose_derivative(
@@ -361,7 +357,7 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         for (k, checkpoint) in tape.checkpoints.iter().enumerate().rev() {
             while remaining > 0 && tape.records[remaining - 1].nsteps == k + 1 {
                 remaining -= 1;
-                let t = tape.t_eval[remaining];
+                let t = tape.records[remaining].t;
                 pull_output(remaining, &mut p_bar, &mut p_bar2, &mut y_bar, &mut y_bar2)?;
                 self.interpolate_vjp(checkpoint, t, &y_bar, &mut lambda)?;
                 self.interpolate_vjp(checkpoint, t, &y_bar2, &mut mu)?;

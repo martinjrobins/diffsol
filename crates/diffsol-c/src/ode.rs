@@ -583,8 +583,9 @@ impl OdeWrapper {
     /// fixed. The continuous adjoint of [Self::solve_adjoint_fwd] solves the adjoint equations
     /// instead. The solution is the same as that of [Self::solve_dense].
     ///
-    /// Models with a stop or reset condition, and the integration of the output, are not
-    /// supported.
+    /// If the solve stops at a root (and the model has no reset), the last time of the solution is
+    /// the stop time, and the solution can have fewer times than `t_eval`. The integration of the
+    /// output is not supported.
     ///
     /// :param params: `[nparams, nlanes]` array of solver parameters
     /// :type params: numpy.ndarray
@@ -611,11 +612,11 @@ impl OdeWrapper {
     /// the steps of a forward pass of [Self::solve_vjp_fwd], to the parameters.
     ///
     /// `dgdu_eval` is a `[nout, nt, nlanes]` array, with column `i` the gradient with respect to
-    /// the output at time `t_eval[i]` of the forward pass. `nlanes` is `ndirections * nbatch`,
-    /// for `ndirections` objectives (directions) in one backward pass: lane
-    /// `b * ndirections + k` is direction `k` of batch lane `b`. `nlanes` can also be 1, for
-    /// one direction with the same values in all the batch lanes. Returns a
-    /// `[nparams, ndirections, nbatch]` gradient array.
+    /// the output at time `i` of the solution of the forward pass, and `nt` the number of these
+    /// times. `nlanes` is `ndirections * nbatch`, for `ndirections` objectives (directions) in one
+    /// backward pass: lane `b * ndirections + k` is direction `k` of batch lane `b`.
+    /// `nlanes` can also be 1, for one direction with the same values in all the batch lanes.
+    /// Returns a `[nparams, ndirections, nbatch]` gradient array.
     ///
     /// With `ndirections > 1`, the adjoint callbacks get `P = ndirections` (see the lanes in
     /// [crate::ode_callbacks]).

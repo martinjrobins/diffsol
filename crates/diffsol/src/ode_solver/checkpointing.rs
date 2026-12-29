@@ -287,7 +287,8 @@ pub enum SegmentEnd<T> {
     ///
     /// A staged solve ([crate::OdeSolverMethod::solve_soln_with_checkpointing]) stops at each
     /// root and records this end. If the staged solve then continues on the same path, the end
-    /// becomes [SegmentEnd::Reset].
+    /// becomes [SegmentEnd::Reset]. If it does not, and the problem has a reset, a root at `tstop`
+    /// is the end of the solve at a fixed time, with no change of the stop time.
     Stop { root_idx: usize, tstop: T },
 }
 

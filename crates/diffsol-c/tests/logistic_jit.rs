@@ -673,23 +673,8 @@ fn vjp_matches_finite_difference_and_forward_sensitivities() {
         let gradient = lane_matrix(&gradient, 0)[(0, 0)];
 
         // forward sensitivities differentiate the same steps
-        let sens_solution = ode
-            .solve_fwd_sens(
-                vector_tensor(&[fit_r]).view(),
-                vector_tensor(&t_eval).view(),
-                None,
-            )
-            .unwrap();
-        let sens = lane_matrix(&sens_solution.get_sens().unwrap()[0], 0);
-        let sens_gradient: f64 = (0..t_eval.len())
-            .map(|col| dgdu_values[col] * sens[(0, col)])
-            .sum();
-        assert_close(
-            gradient,
-            sens_gradient,
-            1e-5,
-            &format!("{ode_solver:?} VJP against forward sensitivities"),
-        );
+        let label = format!("{ode_solver:?} VJP against forward sensitivities");
+        common::assert_vjp_matches_fwd_sens(&ode, &[fit_r], &t_eval, 1e-5, &label);
 
         let objective = |r: f64| -> f64 {
             let solution = ode

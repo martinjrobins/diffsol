@@ -878,12 +878,6 @@ where
         self.problem
             .eqn
             .check_requirement(EqnRequirement::Vjp(method))?;
-        if self.problem.eqn.root().is_some() {
-            return Err(DiffsolError::Other(
-                "A VJP solve does not support models with a stop or reset condition".to_string(),
-            )
-            .into());
-        }
         if self.problem.integrate_out {
             return Err(DiffsolError::Other(
                 "A VJP solve does not support integrating the output".to_string(),

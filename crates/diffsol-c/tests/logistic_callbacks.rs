@@ -1845,19 +1845,12 @@ fn vjp_rejects_unsupported_models_and_bad_inputs() {
         "{err}"
     );
 
-    // roots and resets are not supported
-    let (ud, _) = new_user_data(0);
-    let ode = new_callbacks(
-        f64_callbacks::hybrid_desc(ud),
-        MatrixType::NalgebraDense,
-        LinearSolverType::Default,
-        OdeSolverType::Bdf,
-    )
-    .unwrap();
-    configure(&ode);
+    // the integration of the output is not supported
+    let ode = make_ode(MatrixType::NalgebraDense, OdeSolverType::Bdf);
+    ode.set_integrate_out(true).unwrap();
     let err =
         err_string(ode.solve_vjp_fwd(vector_tensor(&[2.0]).view(), vector_tensor(&t_eval).view()));
-    assert!(err.contains("stop or reset condition"), "{err}");
+    assert!(err.contains("integrating the output"), "{err}");
 
     // dgdu_eval must have a column for each time of the forward pass
     let ode = make_ode(MatrixType::NalgebraDense, OdeSolverType::Bdf);

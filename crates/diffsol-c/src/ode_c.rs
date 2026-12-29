@@ -453,6 +453,9 @@ pub unsafe extern "C" fn diffsol_ode_solve_adjoint_bkwd(
 /// receives a solution (free it with `diffsol_solution_wrapper_free`) and `out_checkpoint` a
 /// checkpoint (free it with `diffsol_vjp_checkpoint_free`).
 ///
+/// If the solve stops at a root (and the model has no reset), the last time of the solution is the
+/// stop time, and the solution can have fewer times than `t_eval`.
+///
 /// # Safety
 /// As for `diffsol_ode_y0`, with `out_solution` and `out_checkpoint` writable.
 #[unsafe(no_mangle)]
@@ -478,7 +481,8 @@ pub unsafe extern "C" fn diffsol_ode_solve_vjp_fwd(
 /// Pull the gradient of a scalar objective with respect to the model outputs back through the
 /// steps of a forward pass of `diffsol_ode_solve_vjp_fwd`, to the parameters.
 ///
-/// `dgdu` is a `[nout, nt, nlanes]` array, with `nt` the number of times of the forward pass.
+/// `dgdu` is a `[nout, nt, nlanes]` array, with `nt` the number of times of the solution of
+/// the forward pass.
 /// `nlanes` is `ndirections * nbatch`, for `ndirections` objectives (directions) in one backward
 /// pass: lane `l = b * ndirections + d` is direction `d` of batch lane `b`. `nlanes` can also be
 /// 1, for one direction with the same values in all the batch lanes. On success, `out_tensor`
