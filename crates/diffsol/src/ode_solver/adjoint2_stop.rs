@@ -7,10 +7,9 @@ use crate::{
     ode_solver::root_event::{
         channel_output, dot, flow_derivative, transpose_derivative, RootEvent2,
     },
-    scale, Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
+    Adjoint2OdeSolverMethod, DefaultDenseMatrix, DefaultSolver, DenseMatrix,
     OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverState, Op, Vector,
 };
-use num_traits::One;
 
 /// Apply the first- and the second-order corrections for a forward solve that stopped at root
 /// `root_idx` (with no reset), at the time `τ` of the solver, together with the jumps of the data
@@ -148,10 +147,7 @@ where
     let (gdot, dgdot, w, dq) = match eqn.out() {
         Some(out) => {
             let xi = (&event.xi, v, Some(&event.tau));
-            let (mut w, mut dq) = transpose_derivative(&out, (t, y), xi, (dgdu, d2_dg));
-            // the sign rule: the adjoint methods return the negative transpose
-            w *= scale(-Eqn::T::one());
-            dq *= scale(-Eqn::T::one());
+            let (w, dq) = transpose_derivative(&out, (t, y), xi, (dgdu, d2_dg));
             let gdot = flow_derivative(&out, t, y, f);
             (gdot, event.flow_derivative(&out, (t, y, v)), w, dq)
         }

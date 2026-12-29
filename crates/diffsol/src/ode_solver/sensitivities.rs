@@ -344,7 +344,7 @@ pub(crate) fn dense_loop<'a, Eqn, S>(
     s: &mut S,
     t_eval: &[Eqn::T],
     start_col: usize,
-    mut on_step: impl FnMut(&S, &OdeSolverStopReason<Eqn::T>) -> Result<(), DiffsolError>,
+    mut on_step: impl FnMut(&S, &OdeSolverStopReason<Eqn::T>),
     mut write: impl FnMut(&S, Eqn::T, usize) -> Result<(), DiffsolError>,
     mut reset: Option<impl FnMut(&mut S, usize) -> Result<(), DiffsolError>>,
 ) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
@@ -357,7 +357,7 @@ where
     let mut col = start_col;
     loop {
         let stop_reason = s.step()?;
-        on_step(s, &stop_reason)?;
+        on_step(s, &stop_reason);
         let t_current = match stop_reason {
             OdeSolverStopReason::RootFound(t, _) => reset_time(s, t, t_final),
             _ => s.state().t,
@@ -431,7 +431,7 @@ where
         )
     };
     let reset = apply_resets.then_some(|s: &mut S, root_idx| s.apply_reset_with_sens(root_idx));
-    dense_loop(s, t_eval, start_col, |_, _| Ok(()), write, reset)
+    dense_loop(s, t_eval, start_col, |_, _| (), write, reset)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -10,7 +10,7 @@ use crate::{
         broadcast, channel_output, consistent_sens_rates, dot, flow_derivative,
         transpose_derivative, RootEvent2,
     },
-    ode_solver_error, scale, Adjoint2Equations, AdjointEquations, Context, LinearOp, LinearSolver,
+    ode_solver_error, Adjoint2Equations, AdjointEquations, Context, LinearOp, LinearSolver,
     OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem, Op,
     StateRef, StateRefMut, Vector,
 };
@@ -99,15 +99,12 @@ impl<V: Vector> Adjoint2ResetPlus<V> {
 
         // the terms with φ do not depend on the direction k: in the lanes of λ
         let (phi_f, phi_p, phi_t) = phi(lambda.context());
-        // the sign rule: the adjoint methods return the negative transpose
-        let (mut w1, mut dq1) = transpose_derivative(
+        let (w1, mut dq1) = transpose_derivative(
             &reset,
             (t, y_m),
             (&phi_f, &phi_p, Some(&phi_t)),
             (lambda, ldot),
         );
-        w1 *= scale(-one);
-        dq1 *= scale(-one);
         dq1 += qdot;
         let (phi_f, phi_p, phi_t) = phi(ctx);
         let phi_dir = (&phi_f, &phi_p, &phi_t);
@@ -159,14 +156,12 @@ impl<V: Vector> Adjoint2ResetPlus<V> {
                 a[0] -= channel_output(dl, (lane / nk) % nchannels);
             });
         }
-        let (mut w0, mut dq0) = transpose_derivative(
+        let (w0, dq0) = transpose_derivative(
             &reset,
             (t, y_m),
             (&lanes.sens_lanes(fwd_minus.s), lanes.directions(), None),
             (&lambda, mu),
         );
-        w0 *= scale(-one);
-        dq0 *= scale(-one);
 
         Ok(Self {
             a0,

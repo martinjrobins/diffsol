@@ -573,6 +573,35 @@ fn discrete_adjoint_data() {
     }
 }
 
+/// The staged solve and pull back of [crate::StepVjp2] at the times `$t_eval`, for the loss `0.5 Σ g²`
+/// and one direction. Returns the solution, the tape, the gradient and the Hessian-vector product.
+macro_rules! staged_vjp2 {
+    ($problem:ident, $t_eval:expr, $solver:ident $(::<$ls:ty>)?, $from_sens:ident, $from_state:ident) => {{
+        let mut soln = Solution::new_dense($t_eval).unwrap();
+        let mut solver = $problem.$solver$(::<$ls>)?().unwrap();
+        let mut tape = DenseVjpTape::new(&solver);
+        while !soln.is_complete() {
+            solver = solver.solve_soln_vjp2(&mut soln, &mut tape).unwrap();
+            let Some((_, root)) = tape.stop() else { break };
+            let state = solver.into_state();
+            $problem.eqn_mut().set_model_index(root);
+            solver = $problem.$from_sens$(::<$ls>)?(state).unwrap();
+        }
+        drop(solver);
+        assert!(soln.is_complete());
+        let mut pass = VjpPass2::new(&$problem, &tape, &soln.ys, &soln.y_sens[0]).unwrap();
+        while let Some(segment) = pass.next_segment() {
+            let root = tape.reset_root_idx(segment).unwrap_or(0);
+            $problem.eqn_mut().set_model_index(root);
+            let end = tape.segment_end(segment).clone();
+            let mut solver = $problem.$from_state$(::<$ls>)?(end).unwrap();
+            solver.solve_dense_vjp2_bkwd_segment(&mut pass).unwrap();
+        }
+        let (grad, hv) = pass.into_derivatives().unwrap();
+        (soln, tape, grad.clone_as_vec(), hv.clone_as_vec())
+    }};
+}
+
 /// As [discrete_adjoint_data], for [crate::StepVjp2].
 #[test]
 fn discrete_adjoint2_data() {
@@ -582,38 +611,13 @@ fn discrete_adjoint2_data() {
             let expected = esdirk34::adjoint2(&mut problem, &P, Loss::Data(6));
 
             restart(&mut problem, &P);
-            let mut soln = Solution::new_dense(T_EVAL[..6].to_vec()).unwrap();
-            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
-            let mut tape = DenseVjpTape::new(&solver);
-            loop {
-                solver = solver.solve_soln_vjp2(&mut soln, &mut tape).unwrap();
-                if soln.is_complete() {
-                    break;
-                }
-                let Some(OdeSolverStopReason::RootFound(_, root)) = soln.stop_reason else {
-                    panic!("the solve stopped before the last time with no root");
-                };
-                let state = solver.into_state();
-                problem.eqn_mut().set_model_index(root);
-                solver = problem.$from_sens$(::<$ls>)?(state).unwrap();
-            }
-
-            drop(solver);
-            // the loss is `0.5 Σ g²`, with one direction
-            let mut pass = VjpPass2::new(&problem, &tape, &soln.ys, &soln.y_sens[0]).unwrap();
-            assert_eq!(pass.next_segment(), Some(2));
-            while let Some(segment) = pass.next_segment() {
-                let root = tape.reset_root_idx(segment);
-                assert_eq!(root.unwrap_or(0), segment);
-                problem.eqn_mut().set_model_index(segment);
-                let end = tape.segment_end(segment).clone();
-                let mut solver = problem.$from_state$(::<$ls>)?(end).unwrap();
-                solver.solve_dense_vjp2_bkwd_segment(&mut pass).unwrap();
-            }
-            let (grad, hv) = pass.into_derivatives().unwrap();
+            let (_, tape, grad, hv) = staged_vjp2!(
+                problem, T_EVAL[..6].to_vec(), $solver$(::<$ls>)?, $from_sens, $from_state
+            );
+            assert_eq!([1, 2].map(|k| tape.reset_root_idx(k)), [Some(1), Some(2)]);
             let name = stringify!($code $solver);
-            assert_close(name, &grad.clone_as_vec(), &expected.grad, 1e-5);
-            assert_close(name, &hv.clone_as_vec(), &expected.hv, 1e-5);
+            assert_close(name, &grad, &expected.grad, 1e-5);
+            assert_close(name, &hv, &expected.hv, 1e-5);
         })+};
     }
     check! {
@@ -787,7 +791,7 @@ fn discrete_adjoint2_not_finite_before_reset() {
         c_i { 10, 0.8 }
         u_i { y = 0.5 }
         F_i { k * (y + log(c_i[N] - y)) }
-        stop_i { y - 0.9 }
+        stop_i { 1, y - 0.9 }
         reset_i { q * y }
     ";
     const P: [f64; 2] = [1.0, 0.5];
@@ -798,30 +802,12 @@ fn discrete_adjoint2_not_finite_before_reset() {
             let solve = |p: &[f64]| -> (f64, Vec<f64>, Vec<f64>) {
                 let mut problem = problem(CODE, p, false, Some(&DIR));
                 restart(&mut problem, p);
-                let mut soln = Solution::new_dense(vec![0.1, 0.3, 0.5]).unwrap();
-                let mut solver = problem.$solver$(::<$ls>)?().unwrap();
-                let mut tape = DenseVjpTape::new(&solver);
-                while !soln.is_complete() {
-                    solver = solver.solve_soln_vjp2(&mut soln, &mut tape).expect(what);
-                    if tape.stop().is_none() {
-                        break;
-                    }
-                    let state = solver.into_state();
-                    problem.eqn_mut().set_model_index(1);
-                    solver = problem.$from_sens$(::<$ls>)?(state).expect(what);
-                }
-                drop(solver);
+                let (soln, tape, grad, hv) = staged_vjp2!(
+                    problem, vec![0.1, 0.3, 0.5], $solver$(::<$ls>)?, $from_sens, $from_state
+                );
                 assert!(tape.reset_root_idx(1).is_some());
                 let loss = (0..3).map(|j| 0.5 * soln.ys[(0, j)].powi(2)).sum();
-                let mut pass = VjpPass2::new(&problem, &tape, &soln.ys, &soln.y_sens[0]).unwrap();
-                while let Some(segment) = pass.next_segment() {
-                    problem.eqn_mut().set_model_index(segment);
-                    let end = tape.segment_end(segment).clone();
-                    let mut solver = problem.$from_state$(::<$ls>)?(end).unwrap();
-                    solver.solve_dense_vjp2_bkwd_segment(&mut pass).unwrap();
-                }
-                let (grad, hv) = pass.into_derivatives().unwrap();
-                (loss, grad.clone_as_vec(), hv.clone_as_vec())
+                (loss, grad, hv)
             };
             let at = |e: f64| solve(&[P[0] + e * DIR[0], P[1] + e * DIR[1]]);
             let h = 1e-4;

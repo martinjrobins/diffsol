@@ -71,6 +71,27 @@ pub(crate) fn pending_root<V: DefaultDenseMatrix>(soln: &Solution<V>) -> Option<
     }
 }
 
+/// Handle the root at which a forward solve returned: change `problem` to the model after the reset,
+/// or `truncate` the solution if the problem has none. Returns whether to continue the solve.
+pub(crate) fn change_model<Eqn>(
+    problem: &mut OdeSolverProblem<Eqn>,
+    soln: &mut Solution<Eqn::V>,
+    truncate: impl FnOnce(&OdeSolverProblem<Eqn>, &mut Solution<Eqn::V>) -> Result<(), DiffsolError>,
+) -> Result<bool, DiffsolError>
+where
+    Eqn: OdeEquations<V: DefaultDenseMatrix>,
+{
+    let Some(root_idx) = pending_root(soln) else {
+        return Ok(false);
+    };
+    if problem.eqn.reset().is_none() {
+        truncate(problem, soln)?;
+        return Ok(false);
+    }
+    problem.eqn.set_model_index(root_idx);
+    Ok(true)
+}
+
 /// Handle the root at which a forward solve returned `state`: apply the reset, or truncate `soln`
 /// if the problem has none. Returns whether to continue the solve from `state`.
 fn continue_after_root<M, Eqn, S>(
@@ -84,15 +105,10 @@ where
     Eqn: OdeEquationsImplicit<M = M, T = M::T, V = M::V, C = M::C>,
     S: OdeSolverState<M::V>,
 {
-    let Some(root_idx) = pending_root(soln) else {
-        return Ok(false);
-    };
-    if problem.eqn.reset().is_none() {
-        soln.truncate(problem, state.as_ref())?;
+    if !change_model(problem, soln, |p, soln| soln.truncate(p, state.as_ref()))? {
         return Ok(false);
     }
     // the reset is for the new model
-    problem.eqn.set_model_index(root_idx);
     state.as_mut().apply_reset_with_mass::<M::LS, _>(problem)?;
     Ok(true)
 }
@@ -480,16 +496,12 @@ where
     let mut solver = Tag::solver_vjp::<LS>(problem)?;
     let mut tape = DenseVjpTape::new(&solver);
     while !soln.is_complete() {
-        solver = solver.solve_soln_vjp(&mut soln, &mut tape)?;
-        let Some(root_idx) = pending_root(&soln) else {
-            continue;
-        };
-        if problem.eqn.reset().is_none() {
-            soln.truncate(problem, solver.state())?;
+        let state = solver.solve_soln_vjp(&mut soln, &mut tape)?.into_state();
+        if !change_model(problem, &mut soln, |p, soln| {
+            soln.truncate(p, state.as_ref())
+        })? {
             break;
         }
-        let state = solver.into_state();
-        problem.eqn.set_model_index(root_idx);
         solver = Tag::solver_vjp_with_state::<LS>(problem, state)?;
     }
     let checkpoint =

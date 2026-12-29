@@ -18,7 +18,8 @@ use crate::{
     linear_solver_type::LinearSolverType,
     ode_solver_tag::{BdfTag, Esdirk34Tag, OdeSolverMethodTag2, TrBdf2Tag, Tsit45Tag},
     ode_solver_type::{
-        current_params, dispatch, integral_from_soln, next_model_index, pending_root, OdeSolverType,
+        change_model, current_params, dispatch, integral_from_soln, next_model_index, pending_root,
+        OdeSolverType,
     },
     scalar_type::Scalar,
     valid_linear_solver::{KluValidator, LuValidator},
@@ -255,16 +256,12 @@ where
     let mut solver = Tag::solver_vjp2::<LS>(problem)?;
     let mut tape = DenseVjpTape::new(&solver);
     while !soln.is_complete() {
-        solver = solver.solve_soln_vjp2(&mut soln, &mut tape)?;
-        let Some(root_idx) = pending_root(&soln) else {
-            continue;
-        };
-        if problem.eqn.reset().is_none() {
-            soln.truncate_sens(problem, solver.state())?;
+        let state = solver.solve_soln_vjp2(&mut soln, &mut tape)?.into_state();
+        if !change_model(problem, &mut soln, |p, soln| {
+            soln.truncate_sens(p, state.as_ref())
+        })? {
             break;
         }
-        let state = solver.into_state();
-        problem.eqn.set_model_index(root_idx);
         solver = Tag::solver_vjp2_with_state::<LS>(problem, state)?;
     }
     let payload = Vjp2Payload {

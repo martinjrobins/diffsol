@@ -74,6 +74,60 @@ impl<V: Vector> AdjointResetPlus<V> {
     pub(crate) fn reset_x(&self) -> &V {
         &self.reset_x
     }
+
+    /// The part of the adjoint jump that uses the equations `eqn` before the reset: add `G_pᵀ μ⁺ - r_{p,k}ᵀ α` to `sg`, and return
+    /// `w = G_xᵀ μ⁺ - r_{x,k}ᵀ α` and the root basis vector of `α` (one lane per adjoint channel;
+    /// entry `k = root_idx` is `α = (μ⁺ · c - l⁺ + l⁻) / d`, and the other entries are 0).
+    pub(crate) fn into_jump<Eqn>(
+        self,
+        eqn: &Eqn,
+        root_idx: usize,
+        fwd_state_minus: StateRef<'_, V>,
+        integrate_out: bool,
+        sg: &mut V,
+    ) -> Result<(V, V), DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
+    {
+        let root_op = eqn.root().ok_or_else(|| {
+            ode_solver_error!(Other, "No root operator configured for this problem")
+        })?;
+        let (t, y) = (fwd_state_minus.t, fwd_state_minus.y);
+        let what = "reset adjoint correction";
+        let d = root_flow_denominator(&root_op, root_idx, t, y, fwd_state_minus.dy, what)?;
+        let Self {
+            mut alpha_d,
+            reset_x: mut w,
+            reset_p,
+        } = self;
+        let aug_ctx = w.context().clone();
+        assert_eq!(
+            aug_ctx.nbatch(),
+            sg.context().nbatch(),
+            "the values after the reset must have the adjoint channels of the state"
+        );
+        if integrate_out {
+            let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
+            let l_minus = running_cost(eqn, t, y);
+            alpha_d.for_each_batch([&l_minus], |a, [l], lane| {
+                a[0] += channel_output(l, lane % nchannels);
+            });
+        }
+        let mut alpha = V::zeros(root_op.nout(), aug_ctx.clone());
+        alpha.for_each_batch([&alpha_d, &d], |alpha, [a, d], _| {
+            alpha[root_idx] = a[0] / d[0];
+        });
+
+        // the adjoint methods give the negative transpose
+        let mut root_x = V::zeros(y.len(), aug_ctx.clone());
+        let mut root_p = V::zeros(eqn.rhs().nparams(), aug_ctx);
+        root_op.jac_transpose_mul_inplace(y, t, &alpha, &mut root_x);
+        root_op.sens_transpose_mul_inplace(y, t, &alpha, &mut root_p);
+        w += &root_x;
+        *sg += &reset_p;
+        *sg += &root_p;
+        Ok((w, alpha))
+    }
 }
 
 /// `Mᵀ x` with the mass matrix `M` of `eqn` at time `t`, or `x` with no mass matrix.
@@ -158,14 +212,7 @@ impl<V: Vector> StateRefMut<'_, V> {
             integrate_out,
             self.s,
         )?;
-        let (w, _) = Self::adjoint_reset_minus(
-            eqn,
-            root_idx,
-            fwd_state_minus,
-            integrate_out,
-            plus,
-            self.sg,
-        )?;
+        let (w, _) = plus.into_jump(eqn, root_idx, fwd_state_minus, integrate_out, self.sg)?;
         self.s.copy_from(&w);
         Ok(())
     }
@@ -272,12 +319,11 @@ impl<V: Vector> StateRefMut<'_, V> {
         if problem.eqn.mass().is_some() {
             return Err(ode_solver_error!(MassMatrixNotSupported));
         }
-        let (w, _) = Self::adjoint_reset_minus(
+        let (w, _) = plus.into_jump(
             &problem.eqn,
             root_idx,
             fwd_state_minus,
             problem.integrate_out,
-            plus,
             self.sg,
         )?;
         self.s.copy_from(&w);
@@ -337,72 +383,16 @@ impl<V: Vector> StateRefMut<'_, V> {
         let nparams = eqn.rhs().nparams();
         let projection =
             AdjointMassProjection::<_, LS>::at::<Eqn, _>(adjoint_eqn, self.s, t, nparams)?;
-        let jump = Self::adjoint_reset_minus(
+        let jump = plus.into_jump(
             eqn,
             root_idx,
             fwd_state_minus,
             problem.integrate_out,
-            plus,
             self.sg,
         )?;
         self.s.fill(V::T::zero());
         let jump = AdjointJump::new(projection, eqn, (t, y_minus), jump, self.s, self.sg)?;
         self.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)?;
         Ok(jump)
-    }
-
-    /// The part of the adjoint jump that uses the equations `eqn` before the reset, with `plus`
-    /// from the equations after it: add `G_pᵀ μ⁺ - r_{p,k}ᵀ α` to `sg`, and return
-    /// `w = G_xᵀ μ⁺ - r_{x,k}ᵀ α` and the root basis vector of `α` (one lane per adjoint channel;
-    /// entry `k = root_idx` is `α = (μ⁺ · c - l⁺ + l⁻) / d`, and the other entries are 0).
-    pub(crate) fn adjoint_reset_minus<Eqn>(
-        eqn: &Eqn,
-        root_idx: usize,
-        fwd_state_minus: StateRef<'_, V>,
-        integrate_out: bool,
-        plus: AdjointResetPlus<V>,
-        sg: &mut V,
-    ) -> Result<(V, V), DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitAdjoint<T = V::T, V = V, C = V::C>,
-    {
-        let root_op = eqn.root().ok_or_else(|| {
-            ode_solver_error!(Other, "No root operator configured for this problem")
-        })?;
-        let (t, y) = (fwd_state_minus.t, fwd_state_minus.y);
-        let what = "reset adjoint correction";
-        let d = root_flow_denominator(&root_op, root_idx, t, y, fwd_state_minus.dy, what)?;
-        let AdjointResetPlus {
-            mut alpha_d,
-            reset_x: mut w,
-            reset_p,
-        } = plus;
-        let aug_ctx = w.context().clone();
-        assert_eq!(
-            aug_ctx.nbatch(),
-            sg.context().nbatch(),
-            "the values after the reset must have the adjoint channels of the state"
-        );
-        if integrate_out {
-            let nchannels = aug_ctx.nbatch() / eqn.context().nbatch();
-            let l_minus = running_cost(eqn, t, y);
-            alpha_d.for_each_batch([&l_minus], |a, [l], lane| {
-                a[0] += channel_output(l, lane % nchannels);
-            });
-        }
-        let mut alpha = V::zeros(root_op.nout(), aug_ctx.clone());
-        alpha.for_each_batch([&alpha_d, &d], |alpha, [a, d], _| {
-            alpha[root_idx] = a[0] / d[0];
-        });
-
-        // the adjoint methods give the negative transpose
-        let mut root_x = V::zeros(y.len(), aug_ctx.clone());
-        let mut root_p = V::zeros(eqn.rhs().nparams(), aug_ctx);
-        root_op.jac_transpose_mul_inplace(y, t, &alpha, &mut root_x);
-        root_op.sens_transpose_mul_inplace(y, t, &alpha, &mut root_p);
-        w += &root_x;
-        *sg += &reset_p;
-        *sg += &root_p;
-        Ok((w, alpha))
     }
 }

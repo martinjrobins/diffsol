@@ -208,7 +208,7 @@ where
         out.write(lanes, (&*y, &*s, &w), t, col, ret, ret_sens, ret_sens2);
         Ok(())
     };
-    dense_loop(solver, t_eval, start_col, |_, _| Ok(()), write, reset)
+    dense_loop(solver, t_eval, start_col, |_, _| (), write, reset)
 }
 
 /// Writes the solution and its first- and second-order sensitivities, or those of the output

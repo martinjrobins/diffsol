@@ -79,7 +79,7 @@ use crate::{
     ode_solver_error, scale, ConstantOpSensHessianAdjoint, Context, DefaultDenseMatrix,
     DefaultSolver, DenseMatrix, Matrix, MatrixCommon, NonLinearOpHessianAdjoint,
     NonLinearOpSensHessianAdjoint, OdeEquations, OdeEquationsImplicitSecondOrderAdjoint,
-    OdeSolverProblem, OdeSolverState, Op, StateRef, StateRefMut, Vector, VectorView, VectorViewMut,
+    OdeSolverProblem, OdeSolverState, Op, StateRef, Vector, VectorView, VectorViewMut,
 };
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, SubAssign};
@@ -136,7 +136,7 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
         let rhs = problem.eqn.rhs();
         let mut work = Vjp2Work::new(problem, nlosses(problem, lambda_y))?;
         let (cotangents, p_bars) = ((&mut *lambda, &mut *mu), (&mut *p_bar, &mut *p_bar2));
-        pull_consistent2(problem, &init, start, &mut work, cotangents, p_bars)?;
+        pull_consistent2(&init, start, &mut work, cotangents, p_bars)?;
 
         init.pull_init(lambda, p_bar);
         init.pull_init(mu, p_bar2);
@@ -527,17 +527,16 @@ pub fn loss_hessian_products<M: DenseMatrix>(
     let ctx2 = ctx.clone_with_nbatch(base_lanes * ndirections)?;
     let mut ret = M::zeros(nout, nt, ctx2.clone());
     let mut du = M::V::zeros(nout, ctx2.clone());
-    let mut hessian_col = du.clone();
+    let mut hessian_col = M::V::zeros(nout, ctx.clone());
     let mut product = du.clone();
     let mut du_c = M::V::zeros(1, ctx2);
     for j in 0..nt {
         scatter_channels(y_sens.iter().map(|s| s.column(j)), ndirections, &mut du);
         product.fill(M::T::zero());
         for c in 0..nout {
-            // the same column for all the directions
-            let cols = (0..ndirections).map(|_| d2gdu2_eval.column(j * nout + c));
-            scatter_channels(cols, ndirections, &mut hessian_col);
+            hessian_col.copy_from_view(&d2gdu2_eval.column(j * nout + c));
             du_c.for_each_batch([&du], move |du_c, [du], _| du_c[0] = du[c]);
+            // the column is broadcast over the directions
             product.batched_axpy(&du_c, &hessian_col, M::T::one());
         }
         ret.column_mut(j).copy_from(&product);
@@ -669,15 +668,13 @@ impl<'t, V: DefaultDenseMatrix, S: OdeSolverState<V>> VjpPass2<'t, V, S> {
         let mut y_bar = V::zeros(y.len(), dgdu.context().clone());
         pull_op(&out, y, t, &dgdu, &mut y_bar, &mut self.p_bar);
         let lanes = &self.lanes;
-        let (mut y_bar2, dq) = transpose_derivative(
+        let (y_bar2, dq) = transpose_derivative(
             &out,
             (t, y),
             (&lanes.sens_lanes(s), lanes.directions(), None),
             (&lanes.lambda_lanes(&dgdu), &d2gdu),
         );
-        // the sign rule: the adjoint methods return the negative transpose
-        y_bar2 *= scale(-V::T::one());
-        self.p_bar2.sub_assign(&dq);
+        self.p_bar2.add_assign(&dq);
         (t, y_bar, y_bar2)
     }
 }
@@ -686,7 +683,6 @@ impl<'t, V: DefaultDenseMatrix, S: OdeSolverState<V>> VjpPass2<'t, V, S> {
 /// with its forward sensitivities): pull `lambda` and `mu` back to the state before the consistent
 /// initialisation, and to the parameters. `work` must fit the lanes of `lambda`.
 fn pull_consistent2<Eqn, S>(
-    problem: &OdeSolverProblem<Eqn>,
     init: &ConsistentStateVjp<'_, Eqn>,
     state: &S,
     work: &mut Vjp2Work<Eqn::V>,
@@ -699,7 +695,7 @@ where
     S: OdeSolverState<Eqn::V>,
 {
     let state = state.as_ref();
-    let rhs = problem.eqn.rhs();
+    let rhs = init.eqn.rhs();
     let (y0, t0, one) = (init.y0, init.t0, Eqn::T::one());
     work.sens_mut().copy_from(state.s);
 
@@ -790,7 +786,7 @@ where
 {
     let init = ConsistentStateVjp::new(problem, plus);
     let mut work = Vjp2Work::new(problem, lanes.nchannels())?;
-    pull_consistent2(problem, &init, plus, &mut work, (lambda, mu), p_bars)?;
+    pull_consistent2(&init, plus, &mut work, (lambda, mu), p_bars)?;
     // the cotangents pair with the sensitivities themselves, so they are `Mᵀλ` and `Mᵀμ`
     let (lambda, mu) = (lambda.as_ref().y, mu.as_ref().y);
     let (ldot, qdot) = adjoint_rates(&init, plus, lambda)?;
@@ -823,8 +819,7 @@ where
     let what = "second-order reset adjoint correction";
     let event = RootEvent2::new::<JumpLs<Eqn>, _>(problem, lanes, root_idx, &state, what)?;
     let (first, second) = plus.into_jump(problem, lanes, &event, (state.t, state.y));
-    let first =
-        StateRefMut::adjoint_reset_minus(&problem.eqn, root_idx, state, false, first, p_bar)?;
+    let first = first.into_jump(&problem.eqn, root_idx, state, false, p_bar)?;
     finish_event_vjp2(
         problem,
         lanes,
@@ -1101,8 +1096,14 @@ pub(crate) mod tests {
     const T_EVAL: [f64; 4] = [0.0, 0.33, 1.0, 2.0];
     const ROBERTSON_P: [f64; 3] = [0.04, 1.0e4, 3.0e7];
 
-    fn lane<V: Vector>(v: &V, k: usize) -> V {
+    pub(crate) fn lane<V: Vector>(v: &V, k: usize) -> V {
         v.get_batch(k).into_owned()
+    }
+
+    #[track_caller]
+    pub(crate) fn check_err<T>(result: Result<T, DiffsolError>, expected: &str) {
+        let err = result.err().expect(expected).to_string();
+        assert!(err.contains(expected), "{err}");
     }
 
     #[track_caller]
@@ -1692,12 +1693,12 @@ pub(crate) mod tests {
             { tr_bdf2::<LS> }, { tr_bdf2_sens::<LS> }, { tr_bdf2_sens2::<LS> };
     }
 
-    const EVENT_P: [f64; 3] = [2.0, 2.0, 1.0];
-    const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
+    pub(crate) const EVENT_P: [f64; 3] = [2.0, 2.0, 1.0];
+    pub(crate) const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
     /// the number of resets up to the last time of [RESET_T_EVAL]
     const NRESETS: usize = 3;
     /// the solve stops between the last two
-    const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
+    pub(crate) const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
 
     dense_tests! {
         reset_bdf: model_problem_batched::<LogisticReset, M>(&EVENT_P, 1e-6, 1e-8, 2),
@@ -1976,10 +1977,6 @@ pub(crate) mod tests {
 
     #[test]
     fn staged_misuse_is_an_error() {
-        fn check_err<T>(result: Result<T, DiffsolError>, expected: &str) {
-            let err = result.err().expect(expected).to_string();
-            assert!(err.contains(expected), "{err}");
-        }
         let reset = model_problem::<LogisticReset, M>(&EVENT_P, 1e-6, 1e-8);
         let mut solver = reset.tsit45_sens().unwrap();
         let (ys, dys, tape) = solver.solve_dense_vjp2_fwd(&RESET_T_EVAL).unwrap();

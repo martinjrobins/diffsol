@@ -90,8 +90,7 @@ use crate::{
     ode_solver_error, scale, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, LinearOp, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpJacobian,
     NonLinearOpSensAdjoint, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverMethod,
-    OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, StateRefMut, Vector, VectorIndex,
-    VectorViewMut,
+    OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
 };
 use num_traits::{One, Zero};
 use std::cell::Cell;
@@ -865,10 +864,14 @@ where
     if col < t_eval.len() {
         // the steps and the columns are those of solve_dense
         let nsteps = Cell::new(checkpoints.len());
-        let on_step = |solver: &S, _: &OdeSolverStopReason<Eqn::T>| {
-            checkpoints.push(solver.state_clone());
+        let on_step = |solver: &S, reason: &OdeSolverStopReason<Eqn::T>| {
+            let mut state = solver.state_clone();
+            // a solver is made only from the last checkpoint of a segment
+            if matches!(reason, OdeSolverStopReason::InternalTimestep) {
+                state.drop_sens_history();
+            }
+            checkpoints.push(state);
             nsteps.set(checkpoints.len());
-            Ok(())
         };
         let mut y = start.as_ref().y.clone();
         let mut s = with_sens.then(|| start.as_ref().s.clone());
@@ -938,14 +941,7 @@ where
     Eqn::M: DefaultSolver,
     S: OdeSolverState<Eqn::V>,
 {
-    let (mut y_bar, _) = StateRefMut::adjoint_reset_minus(
-        &problem.eqn,
-        root_idx,
-        minus.as_ref(),
-        false,
-        plus,
-        p_bar,
-    )?;
+    let (mut y_bar, _) = plus.into_jump(&problem.eqn, root_idx, minus.as_ref(), false, p_bar)?;
     ConsistentStateVjp::new(problem, minus).pull_algebraic(&mut y_bar, p_bar)?;
     Ok(y_bar)
 }
@@ -1325,6 +1321,7 @@ mod tests {
     //! over whole steps or trajectories, whose errors exceed the local errors the solvers
     //! control.
 
+    use crate::ode_solver::step_ad2::tests::lane;
     use crate::{OdeEquations, OdeSolverProblem, Vector};
 
     const P: [f64; 3] = [1.5, 3.0, 1.0];
@@ -1408,7 +1405,7 @@ mod tests {
             trajectory_factor = $trajectory_factor:expr $(,)?
         ) => {
             mod $mod_name {
-                use super::{assert_close, input_directions, with_tolerances, P, RTOL, T_FINAL};
+                use super::{assert_close, input_directions, lane, with_tolerances, P, RTOL, T_FINAL};
 
                 /// The forms of the model the solver supports: the ODE, and the DAE if `dae`.
                 const FORMS: &[bool] = if $dae { &[false, true] } else { &[false] };
@@ -1419,7 +1416,7 @@ mod tests {
                 use crate::ode_solver::OdeSolverStatistics;
                 use crate::{
                     scale, Context, MatrixCommon, OdeEquations, OdeSolverMethod, OdeSolverProblem,
-                    OdeSolverState, OdeSolverStopReason, StepVjp, Vector, VectorView,
+                    OdeSolverState, OdeSolverStopReason, StepVjp, Vector,
                 };
 
                 type M = $M;
@@ -1488,11 +1485,6 @@ mod tests {
 
                 fn y_dy<S: OdeSolverState<V>>(s: &S) -> (V, V) {
                     (s.as_ref().y.clone(), s.as_ref().dy.clone())
-                }
-
-                /// Lane `k` of a batched vector.
-                fn lane(v: &V, k: usize) -> V {
-                    v.get_batch(k).into_owned()
                 }
 
                 /// A solver started from `start`, after one step towards `tstop`.
@@ -2166,7 +2158,7 @@ mod tests {
     /// discretisations of the same gradient, so they agree to the solver tolerances.
     ///
     mod gradients {
-        use super::{assert_close, with_tolerances, P, RTOL};
+        use super::{assert_close, lane, with_tolerances, P, RTOL};
         use crate::ode_equations::test_models::ad_test_model::ad_test_problem;
         use crate::ode_equations::test_models::{
             exponential_decay::{
@@ -2250,10 +2242,6 @@ mod tests {
         }
 
         /// Lane `k` of a batched vector.
-        fn lane<V: Vector>(v: &V, k: usize) -> V {
-            v.get_batch(k).into_owned()
-        }
-
         fn t_evals(problem_times: impl Iterator<Item = f64>, tmax: f64) -> Vec<f64> {
             problem_times.filter(|t| *t > 0.0 && *t <= tmax).collect()
         }
@@ -2911,7 +2899,9 @@ mod tests {
             LogisticReset, LogisticResetMass, LogisticRoot, ModelEqn,
         };
         use crate::ode_solver::adjoint::mass_event_tests::{data_loss, dgdu, fd};
-        use crate::ode_solver::step_ad2::tests::{assert_close, cotangent};
+        use crate::ode_solver::step_ad2::tests::{
+            assert_close, check_err, cotangent, EVENT_P as P, RESET_T_EVAL, STOP_T_EVAL,
+        };
         use crate::{
             Context, DenseMatrix, DenseVjpTape, Matrix, MatrixCommon, NalgebraLU, NalgebraMat,
             NalgebraVec, OdeEquations, OdeSolverProblem, OdeSolverState, OdeSolverStopReason,
@@ -2921,10 +2911,6 @@ mod tests {
         type M = NalgebraMat<f64>;
         type V = NalgebraVec<f64>;
         type LS = NalgebraLU<f64>;
-
-        const P: [f64; 3] = [2.0, 2.0, 1.0];
-        const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
-        const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
 
         fn problem<D: HessModel>(p: &[f64]) -> OdeSolverProblem<ModelEqn<D, M>> {
             model_problem::<D, M>(p, 1e-8, 1e-10)
@@ -3203,10 +3189,6 @@ mod tests {
         #[test]
         fn staged_misuse_is_an_error() {
             use crate::OdeSolverMethod;
-            fn check_err<T>(result: Result<T, crate::error::DiffsolError>, expected: &str) {
-                let err = result.err().expect(expected).to_string();
-                assert!(err.contains(expected), "{err}");
-            }
             let reset = problem::<LogisticReset>(&P);
             let mut solver = reset.tsit45().unwrap();
             let (ys, tape) = solver.solve_dense_vjp_fwd(&RESET_T_EVAL).unwrap();
