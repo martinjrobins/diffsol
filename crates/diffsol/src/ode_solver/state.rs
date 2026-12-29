@@ -842,6 +842,11 @@ pub trait OdeSolverState<V: Vector>: Clone + Sized + Send {
         ode_problem: &OdeSolverProblem<Eqn>,
     ) -> Result<(), DiffsolError>;
 
+    /// Drop the values of the forward sensitivities that a solver needs to continue from this state,
+    /// but that [crate::StepVjp2] does not read.
+    #[doc(hidden)]
+    fn drop_sens_history(&mut self) {}
+
     /// Set the augmented ODE problem (for sensitivities) for the state.
     fn set_augmented_problem<Eqn: OdeEquations, AugmentedEqn: AugmentedOdeEquations<Eqn>>(
         &mut self,

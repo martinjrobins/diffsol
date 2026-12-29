@@ -42,11 +42,11 @@
 //!
 //! # Second derivatives
 //!
-//! The second-order solves (`solve_fwd_sens2`, `solve_adjoint2_fwd`, `solve_adjoint2_bkwd` and
-//! `solve_continuous_adjoint2`) also need the callbacks in this table. `F` is one of `rhs`,
-//! `root`, `out` and `reset`, and `nf` is the number of its values (nstates, nroots, nout and
-//! nstates). `F_xp[u, v]` is the second derivative of `F` along the state direction `u` and the
-//! parameter direction `v`, and so on.
+//! The second-order solves (`solve_fwd_sens2`, `solve_adjoint2_fwd`, `solve_adjoint2_bkwd`,
+//! `solve_continuous_adjoint2`, `solve_vjp2_fwd` and `solve_vjp2_bkwd`) also need the callbacks in
+//! this table. `F` is one of `rhs`, `root`, `out` and `reset`, and `nf` is the number of its values
+//! (nstates, nroots, nout and nstates). `F_xp[u, v]` is the second derivative of `F` along the state
+//! direction `u` and the parameter direction `v`, and so on.
 //!
 //! | callback | output `y` | size of `y` |
 //! |---|---|---|
@@ -1216,6 +1216,67 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
                 ),
             ]
         };
+        let adjoint2 = |method, integrate_out: bool| {
+            // the forward pass also solves the forward sensitivities, but it does not
+            // calculate the sensitivities of the output
+            let mut rows = fwd_sens();
+            rows.retain(|&(_, name, _)| !matches!(name, "out_jac" | "out_sens"));
+            rows.extend(adjoint(method));
+            // a loss on the values of the output needs their sensitivities. The integral of
+            // the output needs them only where the time of a root changes it
+            let out_sens = has_out && (!integrate_out || has_root);
+            // the change of the outputs with the time of a stop
+            let out_hess = has_out && has_root && !has_reset && !integrate_out;
+            // the second time derivative of algebraic states at a root. The check does not
+            // know if the mass matrix is singular
+            let rhs_hess = has_root && cb.mass.is_some();
+            rows.extend([
+                (out_sens, "out_jac", cb.out_jac.is_some()),
+                (out_sens, "out_sens", cb.out_sens.is_some()),
+                (out_hess, "out_hess", cb.out_hess.is_some()),
+                (rhs_hess, "rhs_hess", cb.rhs_hess.is_some()),
+                (true, "rhs_hess_adjoint", cb.rhs_hess_adjoint.is_some()),
+                (
+                    true,
+                    "rhs_sens_hess_adjoint",
+                    cb.rhs_sens_hess_adjoint.is_some(),
+                ),
+                (
+                    true,
+                    "init_sens_hess_adjoint",
+                    cb.init_sens_hess_adjoint.is_some(),
+                ),
+                (has_out, "out_hess_adjoint", cb.out_hess_adjoint.is_some()),
+                (
+                    has_out,
+                    "out_sens_hess_adjoint",
+                    cb.out_sens_hess_adjoint.is_some(),
+                ),
+                (has_root, "root_hess", cb.root_hess.is_some()),
+                (
+                    has_root,
+                    "root_hess_adjoint",
+                    cb.root_hess_adjoint.is_some(),
+                ),
+                (
+                    has_root,
+                    "root_sens_hess_adjoint",
+                    cb.root_sens_hess_adjoint.is_some(),
+                ),
+                (has_reset, "reset_hess", cb.reset_hess.is_some()),
+                (
+                    has_reset,
+                    "reset_hess_adjoint",
+                    cb.reset_hess_adjoint.is_some(),
+                ),
+                (
+                    has_reset,
+                    "reset_sens_hess_adjoint",
+                    cb.reset_sens_hess_adjoint.is_some(),
+                ),
+            ]);
+            rows
+        };
         let (operation, rows) = match requirement {
             EqnRequirement::Solve(method) => (
                 "this solver",
@@ -1238,67 +1299,11 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
             EqnRequirement::Adjoint2 {
                 method,
                 integrate_out,
-            } => {
-                // the forward pass also solves the forward sensitivities, but it does not
-                // calculate the sensitivities of the output
-                let mut rows = fwd_sens();
-                rows.retain(|&(_, name, _)| !matches!(name, "out_jac" | "out_sens"));
-                rows.extend(adjoint(method));
-                // a loss on the values of the output needs their sensitivities. The integral of
-                // the output needs them only where the time of a root changes it
-                let out_sens = has_out && (!integrate_out || has_root);
-                // the change of the outputs with the time of a stop
-                let out_hess = has_out && has_root && !has_reset && !integrate_out;
-                // the second time derivative of algebraic states at a root. The check does not
-                // know if the mass matrix is singular
-                let rhs_hess = has_root && cb.mass.is_some();
-                rows.extend([
-                    (out_sens, "out_jac", cb.out_jac.is_some()),
-                    (out_sens, "out_sens", cb.out_sens.is_some()),
-                    (out_hess, "out_hess", cb.out_hess.is_some()),
-                    (rhs_hess, "rhs_hess", cb.rhs_hess.is_some()),
-                    (true, "rhs_hess_adjoint", cb.rhs_hess_adjoint.is_some()),
-                    (
-                        true,
-                        "rhs_sens_hess_adjoint",
-                        cb.rhs_sens_hess_adjoint.is_some(),
-                    ),
-                    (
-                        true,
-                        "init_sens_hess_adjoint",
-                        cb.init_sens_hess_adjoint.is_some(),
-                    ),
-                    (has_out, "out_hess_adjoint", cb.out_hess_adjoint.is_some()),
-                    (
-                        has_out,
-                        "out_sens_hess_adjoint",
-                        cb.out_sens_hess_adjoint.is_some(),
-                    ),
-                    (has_root, "root_hess", cb.root_hess.is_some()),
-                    (
-                        has_root,
-                        "root_hess_adjoint",
-                        cb.root_hess_adjoint.is_some(),
-                    ),
-                    (
-                        has_root,
-                        "root_sens_hess_adjoint",
-                        cb.root_sens_hess_adjoint.is_some(),
-                    ),
-                    (has_reset, "reset_hess", cb.reset_hess.is_some()),
-                    (
-                        has_reset,
-                        "reset_hess_adjoint",
-                        cb.reset_hess_adjoint.is_some(),
-                    ),
-                    (
-                        has_reset,
-                        "reset_sens_hess_adjoint",
-                        cb.reset_sens_hess_adjoint.is_some(),
-                    ),
-                ]);
-                ("a second-order adjoint solve", rows)
-            }
+            } => (
+                "a second-order adjoint solve",
+                adjoint2(method, integrate_out),
+            ),
+            EqnRequirement::Vjp2(method) => ("a second-order VJP solve", adjoint2(method, false)),
         };
         match rows
             .into_iter()

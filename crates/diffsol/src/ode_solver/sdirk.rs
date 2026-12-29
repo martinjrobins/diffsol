@@ -694,6 +694,9 @@ where
             self.rk.state().t,
             self.rk.state().h
         );
+        if let Some(reason) = self.rk.check_tstop()? {
+            return Ok(reason);
+        }
         let mut h = self.rk.start_step()?;
         let fixed_step = self.problem().ode_options.fixed_step;
         // a fixed step size is never too small, as it is never reduced

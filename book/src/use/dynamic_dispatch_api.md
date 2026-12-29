@@ -101,6 +101,9 @@ Get the solution data from the `SolutionWrapper`:
 - `solve_adjoint2_fwd` and `solve_adjoint2_bkwd` give the gradient of a scalar loss, and the
   products of its Hessian with some directions. You supply the first and second derivatives of
   the loss with respect to the outputs.
+- `solve_vjp2_fwd` and `solve_vjp2_bkwd` have the same arguments and results, but use the
+  [discrete adjoint](../solve/adjoint_sens.md). They are usually faster, but they use more memory
+  if the solve has many steps.
 - `solve_continuous_adjoint2` gives the same for the integral of each output.
 
 These methods need the second derivatives of the equations. DiffSL gives them if the LLVM backend

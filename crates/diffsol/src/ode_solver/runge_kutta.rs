@@ -25,7 +25,8 @@ use num_traits::{abs, FromPrimitive, One, ToPrimitive, Zero};
 
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, tstop_roundoff,
+    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, root_at_tstop,
+    tstop_roundoff,
 };
 use super::pi_controller::pi_controller_raw;
 use super::OdeSolverStatistics;
@@ -553,6 +554,22 @@ where
         Ok(())
     }
 
+    /// Return the stop reason if the solver is at the stop time, or else limit the next step to it.
+    /// Call this also before a step: a root on the last step returns before the check at its end, and
+    /// the caller can change the state.
+    pub(crate) fn check_tstop(
+        &mut self,
+    ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
+        let Some(tstop) = self.tstop else {
+            return Ok(None);
+        };
+        let reason = self.handle_tstop(tstop)?;
+        if reason.is_some() {
+            self.tstop = None;
+        }
+        Ok(reason)
+    }
+
     pub(crate) fn start_step(&mut self) -> Result<Eqn::T, DiffsolError> {
         if self.is_state_mutated {
             // reinitalise root finder if needed
@@ -562,11 +579,6 @@ where
                 let state = &self.state;
                 root_finder.init(&root_fn, &state.y, state.t);
             }
-            // reinitialise tstop if needed
-            if let Some(t_stop) = self.tstop {
-                self.set_stop_time(t_stop)?;
-            }
-
             self.is_state_mutated = false;
         }
 
@@ -1165,17 +1177,18 @@ where
                 &self.state.y,
                 self.state.t,
             );
-            if let Some((root, root_idx)) = ret {
+            if let Some((mut root, root_idx)) = ret {
+                if let Some(tstop) = root_at_tstop(root, self.tstop, self.state.h) {
+                    self.state.t = tstop;
+                    root = tstop;
+                }
                 return Ok(OdeSolverStopReason::RootFound(root, root_idx));
             }
         }
 
         // check if the we are at tstop
-        if let Some(tstop) = self.tstop {
-            if let Some(OdeSolverStopReason::TstopReached) = self.handle_tstop(tstop)? {
-                self.tstop = None; // reset tstop
-                return Ok(OdeSolverStopReason::TstopReached);
-            }
+        if let Some(reason) = self.check_tstop()? {
+            return Ok(reason);
         }
 
         // just a normal step, no roots or tstop reached

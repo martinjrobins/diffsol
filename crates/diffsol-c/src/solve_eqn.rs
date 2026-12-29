@@ -30,6 +30,9 @@ pub(crate) enum EqnRequirement {
         /// `out` at some times.
         integrate_out: bool,
     },
+    /// A forward pass with the first-order sensitivities, followed by a second-order reverse-mode
+    /// pass back through its steps, with the given method (see [`diffsol::StepVjp2`]).
+    Vjp2(OdeSolverType),
 }
 
 /// The hooks for one equation type.

@@ -215,6 +215,7 @@ where
 
 /// The second derivative of the time `τ(p)` of a root, on the pair lanes of [Sens2Lanes]. The
 /// second-order corrections at a reset and at a stop both use it.
+#[derive(Clone)]
 pub(crate) struct Sens2Event<V: Vector> {
     /// the state parts `s_k + f τ_k` and `s_l + f τ_l` of the directions with time `ξ_k`, `ξ_l`
     pub(crate) y1: V,
@@ -288,11 +289,10 @@ impl<V: Vector> Sens2Event<V> {
     }
 }
 
-/// The derivative along the direction with time `dir = (u, v, a)` of the adjoint products
-/// `(-F_y^T b, -F_p^T b)` of an operator `F`, where `b` changes by `db`:
-/// `-(F_y^T db + Ĥ_F[dir]^T b)` and its parameter part (`a` is `None` for a direction with no time
-/// part). The directions, `b` and `db` have the same
-/// lanes.
+/// The derivative along the direction with time `dir = (u, v, a)` of the products
+/// `(F_y^T b, F_p^T b)` of an operator `F`, where `b` changes by `db`: `F_y^T db + Ĥ_F[dir]^T b` and
+/// its parameter part (`a` is `None` for a direction with no time part). The directions, `b` and
+/// `db` have the same lanes.
 pub(crate) fn transpose_derivative<V, O>(
     op: &O,
     (t, y): (V::T, &V),
@@ -315,6 +315,9 @@ where
     op.sens_transpose_mul_inplace(y, t, db, &mut dq);
     sens_hess_with_time_transpose_mul(op, y, t, b, dir, &mut tmp);
     dq += &tmp;
+    // the adjoint methods return the negative transpose
+    w *= scale(-V::T::one());
+    dq *= scale(-V::T::one());
     (w, dq)
 }
 
@@ -399,13 +402,7 @@ impl<V: Vector> RootEvent2<V> {
 
     /// `D_k α = (da - α D_k d) / d` in the entry of the root of a root basis vector, for `α` in
     /// `alpha` and `da = D_k (α d)` without the derivative of `d`.
-    pub(crate) fn alpha_derivative<R>(
-        &self,
-        root: &R,
-        (t, y, v): (V::T, &V, &V),
-        da: &V,
-        alpha: &V,
-    ) -> V
+    fn alpha_derivative<R>(&self, root: &R, (t, y, v): (V::T, &V, &V), da: &V, alpha: &V) -> V
     where
         R: NonLinearOpHessian<V = V, T = V::T, C = V::C>,
     {
@@ -421,35 +418,42 @@ impl<V: Vector> RootEvent2<V> {
         dalpha
     }
 
-    /// Add the terms of the root and of the time shift back to the fixed time `τ` to the jumps
-    /// `w` of `Mᵀμ` and `dq` of `sg2`:
+    /// Add the terms of the root and of the time shift to the jumps `w` of `Mᵀμ` and `dq` of
+    /// `sg2`, before the projection at an event with algebraic states:
     ///
     /// ```text
     /// w  += -Ĥ_r[ξ_k]^T e α - r_y^T e D_k α - Mᵀλ̇ τ_k
     /// dq += -Ĥᵖ_r[ξ_k]^T e α - r_p^T e D_k α - q̇ τ_k
     /// ```
     ///
-    /// `alpha` and `dalpha` are root basis vectors, and `ldot = Mᵀλ̇` and `qdot` are from
-    /// [crate::ode_solver::adjoint2::first_order_adjoint_rhs], all in the lanes of `μ`.
-    pub(crate) fn add_root_terms<R>(
+    /// `da` is `D_k (α d)` without the derivative of `d`, `alpha` is the root basis vector of the
+    /// first-order jump, and `(ldot, qdot)` are `Mᵀλ̇` and `q̇` for the `λ` after it, in the lanes of
+    /// `λ`. `eqn` are the equations before the event.
+    pub(crate) fn finish_jump<Eqn>(
         &self,
-        root: &R,
-        (t, y, v): (V::T, &V, &V),
-        (alpha, dalpha): (&V, &V),
+        eqn: &Eqn,
+        lanes: &Adjoint2Lanes<V>,
+        (t, y): (V::T, &V),
+        alpha: &V,
         (ldot, qdot): (&V, &V),
-        (w, dq): (&mut V, &mut V),
+        (da, w, dq): (&V, &mut V, &mut V),
     ) where
-        R: NonLinearOpHessianAdjoint<V = V, T = V::T, C = V::C>
-            + NonLinearOpSensHessianAdjoint<V = V, T = V::T, C = V::C>,
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<V = V, T = V::T, C = V::C>,
     {
+        let v = lanes.directions();
+        let (ldot, qdot) = (lanes.lambda_lanes(ldot), lanes.lambda_lanes(qdot));
+        let alpha = lanes.lambda_lanes(alpha);
+        // Self::new has checked that there is a root function
+        let root = eqn.root().expect("a root operator");
+        let dalpha = self.alpha_derivative(&root, (t, y, v), da, &alpha);
         let one = V::T::one();
         let xi_dir = (&self.xi, v, Some(&self.tau));
-        let (root_w, root_dq) = transpose_derivative(root, (t, y), xi_dir, (alpha, dalpha));
-        *w += &root_w;
-        *dq += &root_dq;
+        let (root_w, root_dq) = transpose_derivative(&root, (t, y), xi_dir, (&alpha, &dalpha));
+        *w -= &root_w;
+        *dq -= &root_dq;
         let mut neg_tau = self.tau.clone();
         neg_tau.mul_assign(scale(-one));
-        w.batched_axpy(&neg_tau, ldot, one);
-        dq.batched_axpy(&neg_tau, qdot, one);
+        w.batched_axpy(&neg_tau, &ldot, one);
+        dq.batched_axpy(&neg_tau, &qdot, one);
     }
 }

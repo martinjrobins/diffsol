@@ -18,6 +18,7 @@ use crate::{
     solution_wrapper::SolutionWrapper,
     solve::Solve,
     tensor::{Tensor, TensorView},
+    vjp2_checkpoint::Vjp2CheckpointWrapper,
     vjp_checkpoint::VjpCheckpointWrapper,
 };
 
@@ -644,7 +645,7 @@ impl OdeWrapper {
     /// The equations must have second derivatives: DiffSL code that `OdeWrapper::new_jit`
     /// compiled with `second_order` and the LLVM backend, or C callbacks with the `*_hess*`
     /// callbacks (see [crate::ode_callbacks]). This is also necessary for
-    /// [Self::solve_adjoint2_fwd] and [Self::solve_continuous_adjoint2].
+    /// [Self::solve_adjoint2_fwd], [Self::solve_continuous_adjoint2] and [Self::solve_vjp2_fwd].
     ///
     /// If the solve stops at a root (and the model has no reset), the last column is at the stop
     /// time, and its sensitivities include the change of the stop time with the parameters.
@@ -725,6 +726,48 @@ impl OdeWrapper {
         self_guard
             .solve
             .solve_adjoint2_bkwd(checkpoint, dgdu_eval, d2gdu2_eval)
+    }
+
+    /// The forward pass of [Self::solve_adjoint2_fwd], with the same arguments, for a later
+    /// second-order reverse-mode pass back through the steps with [Self::solve_vjp2_bkwd].
+    ///
+    /// The reverse-mode pass differentiates the steps that the solver took, as
+    /// [Self::solve_vjp_bkwd] does for the gradient alone (see [`diffsol::StepVjp2`]). It is
+    /// usually faster than the backward solve of [Self::solve_adjoint2_bkwd], but the checkpoint
+    /// holds the solver state after each step, so it uses more memory. The integration of the
+    /// output is not supported.
+    pub fn solve_vjp2_fwd(
+        &self,
+        params: TensorView<'_>,
+        t_eval: TensorView<'_>,
+        seed: Option<TensorView<'_>>,
+    ) -> Result<(SolutionWrapper, Vjp2CheckpointWrapper), DiffsolRtError> {
+        let mut self_guard = self.guard()?;
+        let linear_solver = self_guard.linear_solver;
+        let method = self_guard.ode_solver;
+        let (solution, checkpoint) =
+            self_guard
+                .solve
+                .solve_vjp2_fwd(method, linear_solver, params, t_eval, seed)?;
+        Ok((SolutionWrapper::new(solution), checkpoint))
+    }
+
+    /// The backward pass for a forward pass of [Self::solve_vjp2_fwd]: the gradient of a scalar
+    /// objective, and the products of its Hessian with the directions of the forward pass. The
+    /// arguments and the results are those of [Self::solve_adjoint2_bkwd].
+    ///
+    /// The backward pass uses the method and the linear solver of the forward pass, not the
+    /// current ones of this object. The checkpoint does not change, so it can be used again.
+    pub fn solve_vjp2_bkwd(
+        &self,
+        checkpoint: &Vjp2CheckpointWrapper,
+        dgdu_eval: TensorView<'_>,
+        d2gdu2_eval: TensorView<'_>,
+    ) -> Result<(Tensor, Tensor), DiffsolRtError> {
+        let mut self_guard = self.guard()?;
+        self_guard
+            .solve
+            .solve_vjp2_bkwd(checkpoint, dgdu_eval, d2gdu2_eval)
     }
 
     /// Solve as [Self::solve_continuous_adjoint], and also calculate the products of the Hessian

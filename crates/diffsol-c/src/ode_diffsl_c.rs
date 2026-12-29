@@ -291,8 +291,8 @@ pub unsafe extern "C" fn diffsol_ode_new_external_dynamic(
 /// Construct a JIT-backed ODE wrapper from DiffSL source code.
 ///
 /// If `second_order` is 1, the second derivatives are also compiled, for
-/// `diffsol_ode_solve_fwd_sens2`, `diffsol_ode_solve_adjoint2_fwd` and
-/// `diffsol_ode_solve_continuous_adjoint2`. Only the LLVM backend supports it. If it is 0, these
+/// `diffsol_ode_solve_fwd_sens2`, `diffsol_ode_solve_adjoint2_fwd`,
+/// `diffsol_ode_solve_continuous_adjoint2` and `diffsol_ode_solve_vjp2_fwd`. Only the LLVM backend supports it. If it is 0, these
 /// functions return an error.
 ///
 /// # Safety

@@ -220,6 +220,12 @@ where
         Ok(())
     }
 
+    fn drop_sens_history(&mut self) {
+        self.sdiff = M::zeros(0, 0, self.sdiff.context().clone());
+        self.ds = V::zeros(0, self.ds.context().clone());
+        self.sdiff_initialised = false;
+    }
+
     fn set_augmented_problem<Eqn: OdeEquations, AugmentedEqn: AugmentedOdeEquations<Eqn>>(
         &mut self,
         ode_problem: &OdeSolverProblem<Eqn>,

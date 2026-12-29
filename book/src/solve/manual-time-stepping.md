@@ -3,7 +3,7 @@
 The fundamental method to step the solver through a solution is the [`step`](https://docs.rs/diffsol/latest/diffsol/ode_solver/method/trait.OdeSolverMethod.html#tymethod.step) method on the `OdeSolverMethod` trait, which steps the solution forward in time by a single step, with a step size chosen by the solver in order to satisfy the error tolerances in the `problem` struct. The `step` method returns a `Result<OdeSolverStopReason<T>, DiffsolError>`. If the step is successful, the `OdeSolverStopReason` tells you why the step stopped:
 
 - `InternalTimestep`: the solver took a normal internal step.
-- `RootFound(t, idx)`: the root function with index `idx` changed sign at time `t`.
+- `RootFound(t, idx)`: the root function with index `idx` changed sign at time `t`. If `t` is at the stop time (within roundoff), it is exactly the stop time, and the next `step` returns `TstopReached`. Thus, after you change the state at a root, call `set_stop_time` again only if `t` is before the stop time.
 - `TstopReached`: the solver reached the stop time set with `set_stop_time`.
 
 The `step` method does not return the new state. Use `solver.state()` to get the current time, state vector and other state values after the step. See [Stopping](./stopping.md) for how to use the stop reason.

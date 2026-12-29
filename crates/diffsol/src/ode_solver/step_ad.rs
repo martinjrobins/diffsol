@@ -38,7 +38,21 @@
 //!
 //! If the equations change at a reset, for example with [crate::OdeEquations::set_model_index], each
 //! segment of the solve between two resets needs its own solver. Solve forwards with
-//! [StepVjp::solve_soln_vjp], which returns at each root, and backwards with a [VjpPass]:
+//! [StepVjp::solve_soln_vjp], which returns at each root and applies the reset at the start of the
+//! next stage:
+//! ```ignore
+//! let mut solver = problem.bdf::<LS>()?;
+//! let mut tape = DenseVjpTape::new(&solver);
+//! while !soln.is_complete() {
+//!     solver = solver.solve_soln_vjp(&mut soln, &mut tape)?;
+//!     let Some((_, root_idx)) = tape.stop() else { break };
+//!     let state = solver.into_state();
+//!     problem.eqn_mut().set_model_index(root_idx);
+//!     solver = problem.bdf_solver::<LS>(state)?;
+//! }
+//! drop(solver); // it borrows the problem
+//! ```
+//! Then solve backwards with a [VjpPass]:
 //! ```ignore
 //! let mut pass = VjpPass::new(&problem, &tape, &dgdu_eval)?;
 //! while let Some(segment) = pass.next_segment() {
@@ -68,6 +82,7 @@ use crate::ode_solver::adjoint_reset::AdjointResetPlus;
 use crate::ode_solver::adjoint_stop::terminal_root_correction;
 use crate::ode_solver::method::write_output;
 use crate::ode_solver::sensitivities::dense_loop;
+use crate::ode_solver::sensitivities_reset::ResetEvent;
 use crate::ode_solver::solution::{Solution, SolutionMode};
 use crate::ode_solver::state::consistent_derivative_matrix;
 use crate::{
@@ -75,8 +90,7 @@ use crate::{
     ode_solver_error, scale, ConstantOpSensAdjoint, Context, DefaultDenseMatrix, DefaultSolver,
     DenseMatrix, LinearOp, Matrix, MatrixCommon, NonLinearOpAdjoint, NonLinearOpJacobian,
     NonLinearOpSensAdjoint, OdeEquations, OdeEquationsImplicitAdjoint, OdeSolverMethod,
-    OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, StateRefMut, Vector, VectorIndex,
-    VectorViewMut,
+    OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op, Vector, VectorIndex, VectorViewMut,
 };
 use num_traits::{One, Zero};
 use std::cell::Cell;
@@ -99,6 +113,12 @@ pub struct DenseVjpTape<V: Vector, S> {
     /// in time order, at most one for each step
     pub(crate) events: Vec<TapeEvent<S>>,
     pub(crate) starts_at_t0: bool,
+    /// the steps and the resets differentiated the forward sensitivities of the states: the tape is
+    /// from [crate::StepVjp2::solve_dense_vjp2_fwd] or [crate::StepVjp2::solve_soln_vjp2]
+    pub(crate) with_sens: bool,
+    /// the values before the reset at the last root, which [crate::StepVjp2::solve_soln_vjp2]
+    /// applies at the start of its next stage
+    pub(crate) pending_reset: Option<ResetEvent<V>>,
 }
 
 /// A root at which a [DenseVjpTape] applied a reset or stopped.
@@ -124,12 +144,13 @@ pub(crate) struct TapeRecord<V: Vector> {
     /// `y(t_i)`, if the model has an output function
     pub(crate) y: Option<V>,
     /// the forward sensitivities at `t_i`, if the model has an output function and the tape is
-    /// from [crate::StepVjp2::solve_dense_vjp2_fwd]
+    /// from [crate::StepVjp2::solve_dense_vjp2_fwd] or [crate::StepVjp2::solve_soln_vjp2]
     pub(crate) s: Option<V>,
 }
 
 impl<V: Vector, S: OdeSolverState<V>> DenseVjpTape<V, S> {
-    /// An empty tape for a forward solve with [StepVjp::solve_soln_vjp] from the state of `solver`.
+    /// An empty tape for a forward solve with [StepVjp::solve_soln_vjp] or
+    /// [crate::StepVjp2::solve_soln_vjp2] from the state of `solver`.
     pub fn new<'a, Eqn, M>(solver: &M) -> Self
     where
         Eqn: OdeEquations<T = V::T, V = V> + 'a,
@@ -143,7 +164,24 @@ impl<V: Vector, S: OdeSolverState<V>> DenseVjpTape<V, S> {
             t_eval: Vec::new(),
             records: Vec::new(),
             events: Vec::new(),
+            with_sens: false,
+            pending_reset: None,
         }
+    }
+
+    /// The number of segments, the parts of the solve between two resets. Fails if the solve did not
+    /// continue after its last reset.
+    pub(crate) fn nsegments<Eqn>(&self, eqn: &Eqn) -> Result<usize, DiffsolError>
+    where
+        Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
+    {
+        if self.stop().is_some() && eqn.reset().is_some() {
+            return Err(ode_solver_error!(
+                Other,
+                "the forward solve of the tape did not continue after its last reset"
+            ));
+        }
+        Ok(self.events.iter().filter(|e| e.plus.is_some()).count() + 1)
     }
 
     /// The state after the last step of `segment`, a part of the solve between two resets (or the
@@ -160,12 +198,12 @@ impl<V: Vector, S: OdeSolverState<V>> DenseVjpTape<V, S> {
     }
 
     /// The reset before `segment`, or `None` for the first segment.
-    fn reset_before(&self, segment: usize) -> Option<&TapeEvent<S>> {
+    pub(crate) fn reset_before(&self, segment: usize) -> Option<&TapeEvent<S>> {
         segment.checked_sub(1).map(|i| &self.events[i])
     }
 
     /// The checkpoints of the steps of `segment`.
-    fn segment_steps(&self, segment: usize) -> Range<usize> {
+    pub(crate) fn segment_steps(&self, segment: usize) -> Range<usize> {
         let start = self.reset_before(segment).map_or(0, |event| event.nsteps);
         let end = self
             .events
@@ -237,17 +275,11 @@ impl<'t, V: DefaultDenseMatrix, S: OdeSolverState<V>> VjpPass<'t, V, S> {
         Eqn: OdeEquations<T = V::T, V = V, C = V::C>,
     {
         let eqn = &problem.eqn;
-        if tape.stop().is_some() && eqn.reset().is_some() {
-            return Err(ode_solver_error!(
-                Other,
-                "the forward solve of the tape did not continue after its last reset"
-            ));
-        }
+        let nsegments = tape.nsegments(eqn)?;
         let ncols = tape.t_eval.len();
         let state_lanes = tape.start.as_ref().y.context().nbatch();
         let ndirections =
             check_dense_cotangent("dgdu_eval", dgdu_eval, eqn.nout(), ncols, state_lanes)?;
-        let nresets = tape.events.iter().filter(|e| e.plus.is_some()).count();
         let p_bar = V::zeros(eqn.rhs().nparams(), dgdu_eval.context().clone());
         Ok(Self {
             tape,
@@ -256,7 +288,7 @@ impl<'t, V: DefaultDenseMatrix, S: OdeSolverState<V>> VjpPass<'t, V, S> {
             tmp_nparams: p_bar.clone(),
             p_bar,
             plus: None,
-            nsegments: nresets + 1,
+            nsegments,
             ncols,
         })
     }
@@ -459,9 +491,10 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         let state_ctx = self.state().y.context().clone();
         let mut ys = state_ctx.dense_mat_zeros::<Eqn::V>(nout, t_eval.len());
         let mut u = Eqn::V::zeros(nout, state_ctx);
-        let tape = dense_forward_pass(self, t_eval, false, |i, t, y, _s| {
+        let on_time = |i, t, y: &Eqn::V, _s: Option<&Eqn::V>| {
             write_output(eqn, y, t, &mut ys, i, &mut u);
-        })?;
+        };
+        let tape = dense_forward_pass(self, t_eval, false, on_time, |s, _| s.apply_reset())?;
         if tape.t_eval.len() < t_eval.len() {
             ys.resize_cols(tape.t_eval.len());
         }
@@ -472,11 +505,12 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     /// as [OdeSolverMethod::solve_soln], and `tape` keeps the steps for the backward pass.
     ///
     /// `soln` must come from [Solution::new_dense], and `tape` from [DenseVjpTape::new] with the
-    /// first solver. The solve returns at each root, with [Solution::stop_reason], and does not
-    /// apply the reset. If the problem has a reset and `soln` is not complete, change the equations,
-    /// apply the reset to the state, and call this with a new solver from that state and the same
-    /// `soln` and `tape`. If the problem has no reset, the solve is at its end: write the stop column
-    /// with [Solution::truncate].
+    /// first solver. The solve returns at each root, with [Solution::stop_reason] and the state before
+    /// the reset. If the problem has a reset and `soln` is not complete, change the equations and call
+    /// this with a new solver from that state (or with the same solver, if the equations do not
+    /// change), and the same `soln` and `tape`. It then applies the reset of the new equations; it is
+    /// an error if the state was changed. If the problem has no reset, the solve is at its end: write
+    /// the stop column with [Solution::truncate].
     ///
     /// After an error, `tape` must not be reused.
     fn solve_soln_vjp(
@@ -503,8 +537,20 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         soln.ensure_ode_allocation(problem.context(), nout, nout, eqn.rhs().nstates())?;
         let (ys, u) = (&mut soln.ys, &mut soln.tmp_nout);
         let on_time = |i, t, y: &Eqn::V, _s: Option<&Eqn::V>| write_output(eqn, y, t, ys, i, u);
-        let (stop_reason, col) =
-            forward_stage(&mut self, &soln.ts, start_col, tape, false, on_time)?;
+        let (stop_reason, col) = forward_stage(
+            &mut self,
+            &soln.ts,
+            start_col,
+            tape,
+            false,
+            on_time,
+            |s, _| {
+                s.apply_reset()?;
+                // the solver was made for the state before the reset
+                s.set_state(s.state_clone());
+                Ok(())
+            },
+        )?;
         soln.stop_reason = Some(stop_reason);
         soln.mode = SolutionMode::Tevals(col);
         Ok(self)
@@ -670,12 +716,14 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
 
 /// Take the steps of [StepVjp::solve_dense_vjp_fwd] and return their tape, with
 /// `on_time(i, t_i, y, s)` called for each time `t_i` of `t_eval`. `s` holds the forward
-/// sensitivities at `t_i` if `with_sens`.
+/// sensitivities at `t_i` if `with_sens`. `reset(solver, root_idx)` applies a reset, and must also
+/// change the sensitivities if `with_sens`.
 pub(crate) fn dense_forward_pass<'a, Eqn, S>(
     solver: &mut S,
     t_eval: &[Eqn::T],
     with_sens: bool,
     mut on_time: impl FnMut(usize, Eqn::T, &Eqn::V, Option<&Eqn::V>),
+    mut reset: impl FnMut(&mut S, usize) -> Result<(), DiffsolError>,
 ) -> Result<DenseVjpTape<Eqn::V, S::State>, DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
@@ -684,17 +732,25 @@ where
     let mut tape = DenseVjpTape::new(solver);
     let mut col = 0;
     loop {
-        let (reason, next_col) =
-            forward_stage(solver, t_eval, col, &mut tape, with_sens, &mut on_time)?;
+        let (reason, next_col) = forward_stage(
+            solver,
+            t_eval,
+            col,
+            &mut tape,
+            with_sens,
+            &mut on_time,
+            &mut reset,
+        )?;
         col = next_col;
-        if !matches!(reason, OdeSolverStopReason::RootFound(..))
-            || solver.problem().eqn.reset().is_none()
-        {
+        let OdeSolverStopReason::RootFound(_, root_idx) = reason else {
+            return Ok(tape);
+        };
+        if solver.problem().eqn.reset().is_none() {
             return Ok(tape);
         }
-        // also at the last time, as in solve_dense
-        solver.apply_reset()?;
         if col == t_eval.len() {
+            // also at the last time, as in solve_dense
+            reset(solver, root_idx)?;
             return Ok(tape);
         }
     }
@@ -702,16 +758,18 @@ where
 
 /// Take the steps of [dense_forward_pass] from the solver's state up to the next root or the last
 /// time, and add them to `tape`. The columns before `start_col` are already on the tape. At a root,
-/// the solver is moved back to it, and a reset is not applied.
+/// the solver is moved back to it. The reset there is applied at the start of the next stage, with
+/// `reset(solver, root_idx)`.
 ///
 /// Returns the stop reason and the first column that was not reached (the stop column at a stop).
-fn forward_stage<'a, Eqn, S>(
+pub(crate) fn forward_stage<'a, Eqn, S>(
     solver: &mut S,
     t_eval: &[Eqn::T],
     start_col: usize,
     tape: &mut DenseVjpTape<Eqn::V, S::State>,
     with_sens: bool,
     mut on_time: impl FnMut(usize, Eqn::T, &Eqn::V, Option<&Eqn::V>),
+    reset: impl FnOnce(&mut S, usize) -> Result<(), DiffsolError>,
 ) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
@@ -751,6 +809,14 @@ where
             "the solver and the solution should continue from the end of the tape"
         ));
     }
+    if tape.checkpoints.is_empty() && tape.records.is_empty() {
+        tape.with_sens = with_sens;
+    } else if tape.with_sens != with_sens {
+        return Err(ode_solver_error!(
+            Other,
+            "a tape cannot have stages of both solve_soln_vjp and solve_soln_vjp2"
+        ));
+    }
     let DenseVjpTape {
         start,
         checkpoints,
@@ -760,6 +826,19 @@ where
         ..
     } = tape;
     if let Some(event) = events.last_mut().filter(|event| event.plus.is_none()) {
+        let (state, minus) = (solver.state(), event.minus.as_ref());
+        let differs = |a: &Eqn::V, b: &Eqn::V| {
+            let mut d = a.clone();
+            d -= b;
+            d.norm(2) != Eqn::T::zero()
+        };
+        if differs(state.y, minus.y) || (with_sens && differs(state.s, minus.s)) {
+            return Err(ode_solver_error!(
+                Other,
+                "the state changed after the last stage: the next stage applies the reset, so do not apply it to the state"
+            ));
+        }
+        reset(solver, event.root_idx)?;
         event.plus = Some(solver.state_clone());
     }
 
@@ -786,15 +865,13 @@ where
         // the steps and the columns are those of solve_dense
         let nsteps = Cell::new(checkpoints.len());
         let on_step = |solver: &S, reason: &OdeSolverStopReason<Eqn::T>| {
-            if with_sens && matches!(reason, OdeSolverStopReason::RootFound(..)) {
-                return Err(ode_solver_error!(
-                    Other,
-                    "the second-order discrete adjoint does not support roots"
-                ));
+            let mut state = solver.state_clone();
+            // a solver is made only from the last checkpoint of a segment
+            if matches!(reason, OdeSolverStopReason::InternalTimestep) {
+                state.drop_sens_history();
             }
-            checkpoints.push(solver.state_clone());
+            checkpoints.push(state);
             nsteps.set(checkpoints.len());
-            Ok(())
         };
         let mut y = start.as_ref().y.clone();
         let mut s = with_sens.then(|| start.as_ref().s.clone());
@@ -814,7 +891,8 @@ where
     if let (OdeSolverStopReason::RootFound(t, root_idx), true) = (reason, col < t_eval.len()) {
         let (nsteps, minus) = (checkpoints.len(), solver.state_clone());
         if !has_reset {
-            record(col, t, minus.as_ref().y, None, nsteps);
+            let state = minus.as_ref();
+            record(col, t, state.y, with_sens.then_some(state.s), nsteps);
             times.push(t);
         }
         events.push(TapeEvent {
@@ -863,14 +941,7 @@ where
     Eqn::M: DefaultSolver,
     S: OdeSolverState<Eqn::V>,
 {
-    let (mut y_bar, _) = StateRefMut::adjoint_reset_minus(
-        &problem.eqn,
-        root_idx,
-        minus.as_ref(),
-        false,
-        plus,
-        p_bar,
-    )?;
+    let (mut y_bar, _) = plus.into_jump(&problem.eqn, root_idx, minus.as_ref(), false, p_bar)?;
     ConsistentStateVjp::new(problem, minus).pull_algebraic(&mut y_bar, p_bar)?;
     Ok(y_bar)
 }
@@ -951,7 +1022,7 @@ pub(crate) fn check_initial_time<Eqn: OdeEquations, S: OdeSolverState<Eqn::V>>(
 /// initial state, the init operator ([Self::pull_init]) follows.
 /// [crate::StepVjp2::initial_state_vjp2] adds the second-order terms between them.
 pub(crate) struct ConsistentStateVjp<'e, Eqn: OdeEquations> {
-    eqn: &'e Eqn,
+    pub(crate) eqn: &'e Eqn,
     pub(crate) y0: &'e Eqn::V,
     pub(crate) dy0: &'e Eqn::V,
     pub(crate) t0: Eqn::T,
@@ -1119,7 +1190,7 @@ where
     /// [Self::residual_adjoint] with algebraic states, or `None` with none. The algebraic y is
     /// solved for from `f_a(y) = 0`, and the cotangent of `dy` is zero, so `lambda_d = 0` and
     /// `lambda_a = -f_aa^{-T} y_bar_a`.
-    fn algebraic_adjoint(&self, y_bar: &Eqn::V) -> Result<Option<Eqn::V>, DiffsolError> {
+    pub(crate) fn algebraic_adjoint(&self, y_bar: &Eqn::V) -> Result<Option<Eqn::V>, DiffsolError> {
         let Some((m, jac)) = self.mass.as_ref().and_then(|m| Some((m, m.jac.as_ref()?))) else {
             return Ok(None);
         };
@@ -1250,6 +1321,7 @@ mod tests {
     //! over whole steps or trajectories, whose errors exceed the local errors the solvers
     //! control.
 
+    use crate::ode_solver::step_ad2::tests::lane;
     use crate::{OdeEquations, OdeSolverProblem, Vector};
 
     const P: [f64; 3] = [1.5, 3.0, 1.0];
@@ -1333,7 +1405,7 @@ mod tests {
             trajectory_factor = $trajectory_factor:expr $(,)?
         ) => {
             mod $mod_name {
-                use super::{assert_close, input_directions, with_tolerances, P, RTOL, T_FINAL};
+                use super::{assert_close, input_directions, lane, with_tolerances, P, RTOL, T_FINAL};
 
                 /// The forms of the model the solver supports: the ODE, and the DAE if `dae`.
                 const FORMS: &[bool] = if $dae { &[false, true] } else { &[false] };
@@ -1344,7 +1416,7 @@ mod tests {
                 use crate::ode_solver::OdeSolverStatistics;
                 use crate::{
                     scale, Context, MatrixCommon, OdeEquations, OdeSolverMethod, OdeSolverProblem,
-                    OdeSolverState, OdeSolverStopReason, StepVjp, Vector, VectorView,
+                    OdeSolverState, OdeSolverStopReason, StepVjp, Vector,
                 };
 
                 type M = $M;
@@ -1413,11 +1485,6 @@ mod tests {
 
                 fn y_dy<S: OdeSolverState<V>>(s: &S) -> (V, V) {
                     (s.as_ref().y.clone(), s.as_ref().dy.clone())
-                }
-
-                /// Lane `k` of a batched vector.
-                fn lane(v: &V, k: usize) -> V {
-                    v.get_batch(k).into_owned()
                 }
 
                 /// A solver started from `start`, after one step towards `tstop`.
@@ -2091,7 +2158,7 @@ mod tests {
     /// discretisations of the same gradient, so they agree to the solver tolerances.
     ///
     mod gradients {
-        use super::{assert_close, with_tolerances, P, RTOL};
+        use super::{assert_close, lane, with_tolerances, P, RTOL};
         use crate::ode_equations::test_models::ad_test_model::ad_test_problem;
         use crate::ode_equations::test_models::{
             exponential_decay::{
@@ -2175,10 +2242,6 @@ mod tests {
         }
 
         /// Lane `k` of a batched vector.
-        fn lane<V: Vector>(v: &V, k: usize) -> V {
-            v.get_batch(k).into_owned()
-        }
-
         fn t_evals(problem_times: impl Iterator<Item = f64>, tmax: f64) -> Vec<f64> {
             problem_times.filter(|t| *t > 0.0 && *t <= tmax).collect()
         }
@@ -2836,20 +2899,19 @@ mod tests {
             LogisticReset, LogisticResetMass, LogisticRoot, ModelEqn,
         };
         use crate::ode_solver::adjoint::mass_event_tests::{data_loss, dgdu, fd};
-        use crate::ode_solver::step_ad2::tests::{assert_close, cotangent};
+        use crate::ode_solver::step_ad2::tests::{
+            assert_close, check_err, cotangent, EVENT_P as P, RESET_T_EVAL, STOP_T_EVAL,
+        };
         use crate::{
             Context, DenseMatrix, DenseVjpTape, Matrix, MatrixCommon, NalgebraLU, NalgebraMat,
             NalgebraVec, OdeEquations, OdeSolverProblem, OdeSolverState, OdeSolverStopReason,
             SensitivitiesOdeSolverMethod, Solution, StepVjp, StepVjp2, Vector, VectorView, VjpPass,
         };
+        use std::cmp::Ordering;
 
         type M = NalgebraMat<f64>;
         type V = NalgebraVec<f64>;
         type LS = NalgebraLU<f64>;
-
-        const P: [f64; 3] = [2.0, 2.0, 1.0];
-        const RESET_T_EVAL: [f64; 4] = [0.3, 0.9, 1.5, 2.1];
-        const STOP_T_EVAL: [f64; 3] = [0.2, 0.4, 2.0];
 
         fn problem<D: HessModel>(p: &[f64]) -> OdeSolverProblem<ModelEqn<D, M>> {
             model_problem::<D, M>(p, 1e-8, 1e-10)
@@ -3059,7 +3121,8 @@ mod tests {
         fn staged_matches_one_solver() {
             use crate::OdeSolverMethod;
             macro_rules! staged {
-                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $from_state:ident, $t_eval:expr;)+) => {$({
+                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $from_state:ident, $t_eval:expr;)+) => {$(
+                  for new_solver in [true, false] {
                     let what = concat!(stringify!($d), " ", stringify!($solver));
                     let problem = problem::<$d>(&P);
                     let mut full = problem.$solver$(::<$ls>)?().unwrap();
@@ -3068,18 +3131,18 @@ mod tests {
                     let mut soln = Solution::new_dense($t_eval.to_vec()).unwrap();
                     let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                     let mut tape = DenseVjpTape::new(&solver);
-                    loop {
+                    while !soln.is_complete() {
                         solver = solver.solve_soln_vjp(&mut soln, &mut tape).unwrap();
-                        if soln.is_complete() {
+                        if tape.stop().is_none() {
                             break;
                         }
                         if problem.eqn.reset().is_none() {
                             soln.truncate(&problem, solver.state()).unwrap();
                             break;
                         }
-                        let mut state = solver.into_state();
-                        state.as_mut().apply_reset_with_mass::<LS, _>(&problem).unwrap();
-                        solver = problem.$from_state$(::<$ls>)?(state).unwrap();
+                        if new_solver {
+                            solver = problem.$from_state$(::<$ls>)?(solver.into_state()).unwrap();
+                        }
                     }
                     assert_eq!(soln.ts, full_tape.t_eval(), "{what}");
                     assert_eq!(tape.t_eval(), full_tape.t_eval(), "{what}");
@@ -3109,7 +3172,8 @@ mod tests {
                         let grad = pass.into_gradient().unwrap();
                         assert_close(&grad.clone_as_vec(), &expected.clone_as_vec(), rtol, what);
                     }
-                })+};
+                  }
+                )+};
             }
             staged! {
                 LogisticReset, bdf::<LS>, bdf_solver, RESET_T_EVAL;
@@ -3125,10 +3189,7 @@ mod tests {
 
         #[test]
         fn staged_misuse_is_an_error() {
-            fn check_err<T>(result: Result<T, crate::error::DiffsolError>, expected: &str) {
-                let err = result.err().expect(expected).to_string();
-                assert!(err.contains(expected), "{err}");
-            }
+            use crate::OdeSolverMethod;
             let reset = problem::<LogisticReset>(&P);
             let mut solver = reset.tsit45().unwrap();
             let (ys, tape) = solver.solve_dense_vjp_fwd(&RESET_T_EVAL).unwrap();
@@ -3156,6 +3217,17 @@ mod tests {
                 "end of the tape",
             );
 
+            // a reset applied by the caller
+            let mut soln = Solution::new_dense(RESET_T_EVAL.to_vec()).unwrap();
+            let solver = reset.tsit45().unwrap();
+            let mut tape = DenseVjpTape::new(&solver);
+            let mut solver = solver.solve_soln_vjp(&mut soln, &mut tape).unwrap();
+            solver.apply_reset().unwrap();
+            check_err(
+                solver.solve_soln_vjp(&mut soln, &mut tape),
+                "do not apply it",
+            );
+
             // a stage after a stop
             let stop = problem::<LogisticRoot>(&P);
             let mut soln = Solution::new_dense(STOP_T_EVAL.to_vec()).unwrap();
@@ -3170,6 +3242,37 @@ mod tests {
             let mut soln = Solution::new(1.0);
             let solver = stop.tsit45().unwrap();
             check_err(solver.solve_soln_vjp(&mut soln, &mut tape), "new_dense");
+        }
+
+        /// After a root, a caller that does not change the state can continue to the stop time.
+        #[test]
+        fn stop_time_after_root() {
+            use crate::OdeSolverMethod;
+            macro_rules! stop_time {
+                ($($solver:ident $(::<$ls:ty>)?;)+) => {$(
+                    // the root is at t = 0.7
+                    let stop = problem::<LogisticRoot>(&P);
+                    for tstop in [0.71, 0.75, 0.8, 0.9, 1.0, 1.2, 1.5] {
+                        let what = format!("{} to {tstop}", stringify!($solver));
+                        let mut solver = stop.$solver$(::<$ls>)?().unwrap();
+                        solver.set_stop_time(tstop).unwrap();
+                        let mut nroots = 0;
+                        loop {
+                            match solver.step().unwrap_or_else(|e| panic!("{what}: {e}")) {
+                                OdeSolverStopReason::RootFound(..) => nroots += 1,
+                                OdeSolverStopReason::TstopReached => break,
+                                OdeSolverStopReason::InternalTimestep => {}
+                            }
+                        }
+                        assert_eq!((nroots, solver.state().t), (1, tstop), "{what}");
+                    }
+                )+};
+            }
+            stop_time! {
+                bdf::<LS>;
+                esdirk34::<LS>;
+                tsit45;
+            }
         }
 
         /// Times at a root, between a root and the end of its step, and a root at the last time.
@@ -3216,39 +3319,61 @@ mod tests {
             }
         }
 
+        /// Last times that are at the first root within the roundoff. The last time changes the steps
+        /// and so the root: bisect with `end`, whether a solve ends before, at or after the root, and
+        /// then try the times a few ulps around the result.
+        fn last_times_at_root(end: impl Fn(f64) -> Ordering) -> Vec<f64> {
+            let (mut before, mut after) = (0.3, 2.1);
+            let last = loop {
+                let last = 0.5 * (before + after);
+                assert!(before < last && last < after, "no last time at the root");
+                match end(last) {
+                    Ordering::Less => before = last,
+                    Ordering::Equal => break last,
+                    Ordering::Greater => after = last,
+                }
+            };
+            (-20..20)
+                .map(|i| last * (1.0 + f64::from(i) * f64::EPSILON))
+                .filter(|last| end(*last) == Ordering::Equal)
+                .collect()
+        }
+
         /// A reset before the last time by no more than the roundoff is at the last time, whose
         /// column is the state before the reset.
         #[test]
         fn reset_within_roundoff_of_last_time() {
             use crate::{AdjointOdeSolverMethod, OdeSolverMethod};
             macro_rules! within_roundoff {
-                ($($d:ty, $solver:ident, $sens:ident, $adjoint:ident;)+) => {$({
+                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $sens:ident, $adjoint:ident $(::<$als:ty, $any:tt>)?;)+) => {$({
                     let what = concat!(stringify!($d), " ", stringify!($solver));
                     let problem = problem::<$d>(&P);
-                    // the last time changes the steps and so the root: move it until it is just
-                    // after the root
-                    let mut last = 2.1;
-                    let mut tested = 0;
-                    for i in 0..400 {
-                        let mut solver = problem.$solver::<LS>().unwrap();
+                    // where the last step ends, relative to the root
+                    let end = |last: f64| {
+                        let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                         solver.set_stop_time(last).unwrap();
-                        let root = loop {
+                        loop {
                             match solver.step().unwrap() {
-                                OdeSolverStopReason::RootFound(t, _) => break t,
-                                OdeSolverStopReason::TstopReached => break last,
+                                OdeSolverStopReason::RootFound(t, _) if t == last => {
+                                    break Ordering::Equal
+                                }
+                                OdeSolverStopReason::RootFound(..) => break Ordering::Greater,
+                                OdeSolverStopReason::TstopReached => break Ordering::Less,
                                 OdeSolverStopReason::InternalTimestep => {}
                             }
-                        };
-                        if root < last && last - root < 1e-14 {
+                        }
+                    };
+                    let mut tested = 0;
+                    for last in last_times_at_root(end) {
                             tested += 1;
                             let t_eval = [0.3, last];
-                            let tape = check!($d, problem, $solver::<LS>, $sens, &t_eval, weight);
+                            let tape = check!($d, problem, $solver$(::<$ls>)?, $sens, &t_eval, weight);
                             assert!(tape.events.is_empty(), "{what}");
                             assert_eq!(tape.t_eval(), t_eval, "{what}");
 
                             // the column is before the reset, as for a time a little earlier
                             let dense = |last: f64| {
-                                let mut solver = problem.$solver::<LS>().unwrap();
+                                let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                                 let (ys, reason) = solver.solve_dense(&[0.3, last]).unwrap();
                                 assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
                                 assert_eq!(solver.state().t, last, "{what}");
@@ -3258,35 +3383,98 @@ mod tests {
                             assert_close(&dense(last), &before, 1e-4, what);
 
                             // the continuous adjoint, whose last segment has no length
-                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                             let (path, ys, _) =
                                 solver.solve_dense_with_checkpointing(&t_eval, None).unwrap();
                             let dgdu = weights(ys.nrows(), ys.ncols(), weight);
                             let adjoint =
-                                problem.$adjoint::<LS, _>(path, Some(solver), Some(1)).unwrap();
+                                problem.$adjoint$(::<$als, $any>)?(path, Some(solver), Some(1)).unwrap();
                             let (state, _) =
                                 adjoint.solve_adjoint_backwards_pass(&t_eval, &[&dgdu]).unwrap();
-                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                             let grad = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
                             let adjoint_grad = state.as_ref().sg.clone_as_vec();
                             assert_close(&adjoint_grad, &grad.clone_as_vec(), 1e-4, what);
 
-                            let mut solver = problem.$solver::<LS>().unwrap();
+                            let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                             let (_, _, reason) = solver.solve(last).unwrap();
                             assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
-                            if tested == 3 {
-                                break;
+
+                            // a loop over the steps, with or without the stop time set again
+                            for set_again in [true, false] {
+                                let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+                                solver.set_stop_time(last).unwrap();
+                                let mut nresets = 0;
+                                loop {
+                                    match solver.step().unwrap() {
+                                        OdeSolverStopReason::RootFound(t, _) => {
+                                            solver.state_mut_back(t).unwrap();
+                                            solver.apply_reset().unwrap();
+                                            nresets += 1;
+                                            if set_again && t < last {
+                                                solver.set_stop_time(last).unwrap();
+                                            }
+                                        }
+                                        OdeSolverStopReason::TstopReached => break,
+                                        OdeSolverStopReason::InternalTimestep => {}
+                                    }
+                                }
+                                assert_eq!((nresets, solver.state().t), (1, last), "{what}");
                             }
-                        }
-                        last = root * (1.0 + (1 + i % 12) as f64 * f64::EPSILON);
                     }
-                    assert_eq!(tested, 3, "{what}: no last time just after the root");
+                    assert!(tested > 0, "{what}");
                 })+};
             }
             within_roundoff! {
-                LogisticReset, bdf, bdf_sens, bdf_solver_adjoint;
-                LogisticReset, esdirk34, esdirk34_sens, esdirk34_solver_adjoint;
-                LogisticDaeReset, bdf, bdf_sens, bdf_solver_adjoint;
+                LogisticReset, bdf::<LS>, bdf_sens, bdf_solver_adjoint::<LS, _>;
+                LogisticReset, esdirk34::<LS>, esdirk34_sens, esdirk34_solver_adjoint::<LS, _>;
+                LogisticReset, tsit45, tsit45_sens, tsit45_solver_adjoint;
+                LogisticDaeReset, bdf::<LS>, bdf_sens, bdf_solver_adjoint::<LS, _>;
+            }
+        }
+
+        /// As [reset_within_roundoff_of_last_time], for a problem with no reset: the solve stops at the
+        /// root, and the gradient is that for a later last time.
+        #[test]
+        fn stop_within_roundoff_of_last_time() {
+            use crate::OdeSolverMethod;
+            macro_rules! within_roundoff {
+                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $sens:ident;)+) => {$({
+                    let what = concat!(stringify!($d), " ", stringify!($solver));
+                    let problem = problem::<$d>(&P);
+                    let solve = |last: f64| {
+                        let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+                        solver.solve_dense(&[0.3, last]).unwrap()
+                    };
+                    let lasts = last_times_at_root(|last| match solve(last).1 {
+                        OdeSolverStopReason::RootFound(t, _) if t == last => Ordering::Equal,
+                        OdeSolverStopReason::RootFound(..) => Ordering::Greater,
+                        _ => Ordering::Less,
+                    });
+                    assert!(!lasts.is_empty(), "{what}");
+                    let gradient = |last: f64| {
+                        let t_eval = [0.3, last];
+                        let tape = check!($d, problem, $solver$(::<$ls>)?, $sens, &t_eval, weight);
+                        assert_eq!(tape.t_eval().len(), 2, "{what}");
+                        let dgdu = weights(solve(last).0.nrows(), 2, weight);
+                        let mut solver = problem.$solver$(::<$ls>)?().unwrap();
+                        let grad = solver.solve_dense_vjp_bkwd(&tape, &dgdu).unwrap();
+                        (tape.stop().unwrap().0, grad.clone_as_vec())
+                    };
+                    let (_, expected) = gradient(2.1);
+                    for last in lasts {
+                        let (t_stop, grad) = gradient(last);
+                        assert_eq!(t_stop, last, "{what}");
+                        assert_close(&grad, &expected, 1e-4, what);
+                    }
+                })+};
+            }
+            within_roundoff! {
+                LogisticRoot, bdf::<LS>, bdf_sens;
+                LogisticRoot, esdirk34::<LS>, esdirk34_sens;
+                LogisticRoot, tsit45, tsit45_sens;
+                LogisticDaeRoot, bdf::<LS>, bdf_sens;
+                LogisticDaeRoot, esdirk34::<LS>, esdirk34_sens;
             }
         }
 
@@ -3311,24 +3499,14 @@ mod tests {
                             matches!(soln.stop_reason, Some(OdeSolverStopReason::RootFound(..)));
                         (soln, path.remove(0), root)
                     };
-                    // the last time changes the steps and so the root: bisect to just after it
-                    let (mut before, mut after) = (0.3, 2.1);
-                    let last = loop {
-                        let last = 0.5 * (before + after);
-                        assert!(before < last && last < after, "{what}: no time after the root");
-                        match solve(last) {
-                            (soln, _, true) if soln.is_complete() => break last,
-                            (_, _, true) => after = last,
-                            _ => before = last,
-                        }
+                    let end = |last: f64| match solve(last) {
+                        (soln, _, true) if soln.is_complete() => Ordering::Equal,
+                        (_, _, true) => Ordering::Greater,
+                        _ => Ordering::Less,
                     };
                     let mut tested = 0;
-                    for i in -20..20 {
-                        let last = last * (1.0 + f64::from(i) * f64::EPSILON);
-                        let (soln, path, root) = solve(last);
-                        if !root || !soln.is_complete() {
-                            continue;
-                        }
+                    for last in last_times_at_root(end) {
+                        let (soln, path, _) = solve(last);
                         tested += 1;
                         let checkpoints = vec![
                             path.first_checkpoint().clone(),
@@ -3464,13 +3642,11 @@ mod tests {
             }
         }
 
+        /// A reset of a first-order tape does not change the sensitivities, also if the solver has
+        /// them.
         #[test]
-        fn second_order_rejects_roots() {
-            let problem = problem::<LogisticReset>(&P);
-            let mut solver = problem.bdf_sens::<LS>().unwrap();
-            let err = solver.solve_dense_vjp2_fwd(&RESET_T_EVAL).err().unwrap();
-            assert!(err.to_string().contains("does not support roots"), "{err}");
-
+        fn second_order_rejects_first_order_tape() {
+            let problem = problem::<LogisticDaeReset>(&P);
             let mut solver = problem.bdf_sens::<LS>().unwrap();
             let (ys, tape) = solver.solve_dense_vjp_fwd(&RESET_T_EVAL).unwrap();
             let dgdu = weights(ys.nrows(), ys.ncols(), weight);
@@ -3480,7 +3656,7 @@ mod tests {
                 .solve_dense_vjp2_bkwd(&tape, &dgdu, &d2gdu)
                 .err()
                 .unwrap();
-            assert!(err.to_string().contains("does not support roots"), "{err}");
+            assert!(err.to_string().contains("solve_dense_vjp2_fwd"), "{err}");
         }
     }
 }

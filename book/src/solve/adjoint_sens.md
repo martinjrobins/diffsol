@@ -9,8 +9,6 @@ diffsol has two adjoint methods:
 
 We generally recommend the discrete adjoint. It does not solve a second ODE, so it is usually faster. With no root events, its gradient is also the exact gradient of the forward solve, with the step sizes held constant. With an implicit solver, the gradient is exact only to the tolerance of the linear solves in the backwards pass. The continuous adjoint is useful in the cases that the discrete adjoint does not support at the moment:
 
-- a model that switches its equations at a reset (a change of the model index).
-- Hessian-vector products of a solve with root events.
 - the cost function is the integral of the output.
 - the forward solve has so many steps that the tape of the discrete adjoint uses too much memory.
 
@@ -158,7 +156,7 @@ The discrete adjoint does the same as `solve_dense` when it finds a root:
 
 The time of a root changes with the parameters, and the gradient includes this change. For this, the backwards pass uses the formula of the exact problem, the same as the forward sensitivities. Thus, with root events, the gradient agrees with the forward sensitivities, but with finite differences of the solve only to the solver tolerances.
 
-If the equations change at a reset (for example with `set_model_index`), each segment between two resets needs its own solver. Solve forwards with `solve_soln_vjp`, which returns at each root so that you can change the equations and apply the reset. Then go back through the segments with a `VjpPass` and `solve_dense_vjp_bkwd_segment`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad/index.html) shows the loop.
+If the equations change at a reset (for example with `set_model_index`), each segment between two resets needs its own solver. Solve forwards with `solve_soln_vjp`, which returns at each root so that you can change the equations. Do not apply the reset: the next call does this, with the new equations. Then go back through the segments with a `VjpPass` and `solve_dense_vjp_bkwd_segment`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad/index.html) shows the loop.
 
 ### Hessian-vector products
 
@@ -166,12 +164,14 @@ The [`StepVjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/trai
 
 The [`solve_dense_vjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/trait.StepVjp2.html#method.solve_dense_vjp2) method does the full calculation, with a solver that has forward sensitivities (for example from `bdf_sens`). Its arguments are those of `solve_dense_vjp`, and one more closure `d2gdu` with arguments `(i, t_i, u_i, du_i, out)`. This closure writes \\((d^2g_i/du_i^2) \\, du_i\\), where `du_i` is the derivative of the output in direction \\(v_k\\). The method returns the cost functions, their gradients and the Hessian-vector products, with one batch lane for each cost function and direction. The two halves are `solve_dense_vjp2_fwd` and `solve_dense_vjp2_bkwd`, and `step_vjp2` differentiates one step.
 
+These methods do the same as `solve_dense_vjp` at [root events](#root-events): they go through resets, or stop at a root with a stop column. The Hessian-vector products include the change of the root time with the parameters, and agree with the second-order forward sensitivities. In the stop column, `du_i` also includes the change of the stop time.
+
+If the equations change at a reset, use `solve_soln_vjp2` for each segment of the forward solve, and a `VjpPass2` with `solve_dense_vjp2_bkwd_segment` for the backwards pass. Between two segments, only change the equations: the next call of `solve_soln_vjp2` applies the reset to the state and to its sensitivities. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/index.html) shows both loops.
+
 ### Limits
 
 The discrete adjoint has these limits:
 
-- The second-order methods (`StepVjp2`) do not support roots.
-- The model index cannot change at a reset.
 - The problem must not set `integrate_out`. A cost function that is the integral of the output is not available.
 - The tape holds the solver state after every step, so its memory increases with the number of steps. The continuous adjoint saves a checkpoint only every 500 steps (by default).
 - If the mass matrix depends on the parameters, the gradient does not include that term.

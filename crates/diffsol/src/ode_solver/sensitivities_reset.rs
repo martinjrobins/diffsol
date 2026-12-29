@@ -20,6 +20,7 @@ pub(crate) const RESET_NEEDS_SENS2: &str =
 /// [crate::OdeEquations::set_model_index]) before you apply the reset with
 /// [StateRefMut::apply_reset_event_with_sens_mass] or
 /// [StateRefMut::apply_reset_event_with_sens2_mass].
+#[derive(Clone)]
 pub struct ResetEvent<V: Vector> {
     /// the state `y⁻` before the reset
     pub(crate) y_minus: V,

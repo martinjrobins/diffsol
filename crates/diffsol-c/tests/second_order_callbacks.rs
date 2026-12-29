@@ -14,7 +14,9 @@ mod dual_callbacks;
 
 use common::{
     all_ode_solvers, batched_vector_tensor, err_string, lane_f64,
-    second_order::{check, check_finite_differences, check_logistic_ode, exact, upper_pairs, P},
+    second_order::{
+        check, check_finite_differences, check_logistic_ode, exact, upper_pairs, P, SPLITS,
+    },
     set_tolerances, value_f64, vector_tensor,
 };
 use diffsol_c::{
@@ -269,14 +271,14 @@ fn batch_lanes_match_solves_of_one_lane() {
         for (k, s) in solution.get_sens2().unwrap().into_iter().enumerate() {
             results.push((format!("sens2 {k}"), s));
         }
-        let (_, checkpoint) = ode
-            .solve_adjoint2_fwd(p.view(), times.view(), seed())
-            .unwrap();
-        let (gradient, products) = ode
-            .solve_adjoint2_bkwd(&checkpoint, dgdu.view(), d2gdu2.view())
-            .unwrap();
-        results.push(("gradient".into(), gradient));
-        results.push(("products".into(), products));
+        for split in SPLITS {
+            let (_, checkpoint) = split.forward(ode, p.view(), times.view(), seed()).unwrap();
+            let (gradient, products) = checkpoint
+                .backward(ode, dgdu.view(), d2gdu2.view())
+                .unwrap();
+            results.push((format!("{split:?} gradient"), gradient));
+            results.push((format!("{split:?} products"), products));
+        }
         let (integral, gradient, products) = ode
             .solve_continuous_adjoint2(p.view(), final_time, seed())
             .unwrap();
@@ -302,7 +304,7 @@ fn batch_lanes_match_solves_of_one_lane() {
             }
             let actual = solve(&batched, 0..NBATCH, seeded);
             let (ndirections, npairs) = if seeded { (4, 10) } else { (3, 6) };
-            assert_eq!(actual.len(), 1 + ndirections + npairs + 4 + NOUT);
+            assert_eq!(actual.len(), 1 + ndirections + npairs + 6 + NOUT);
             for b in 0..NBATCH {
                 let expected = solve(&single, b..b + 1, seeded);
                 for ((name, actual), (_, expected)) in actual.iter().zip(&expected) {
@@ -365,6 +367,8 @@ fn missing_hessian_callbacks_are_errors() {
         .unwrap();
     ode.solve_adjoint2_fwd(params.view(), times.view(), None)
         .unwrap();
+    ode.solve_vjp2_fwd(params.view(), times.view(), None)
+        .unwrap();
     ode.solve_continuous_adjoint2(params.view(), 1.0, None)
         .unwrap();
 
@@ -372,6 +376,8 @@ fn missing_hessian_callbacks_are_errors() {
     let adjoint = "a second-order adjoint solve";
     let err = err_string(ode.solve_adjoint2_fwd(params.view(), times.view(), None));
     expect(err, adjoint, "rhs_hess_adjoint");
+    let err = err_string(ode.solve_vjp2_fwd(params.view(), times.view(), None));
+    expect(err, "a second-order VJP solve", "rhs_hess_adjoint");
     let err = err_string(ode.solve_continuous_adjoint2(params.view(), 1.0, None));
     expect(err, adjoint, "rhs_hess_adjoint");
     ode.solve_fwd_sens2(params.view(), times.view(), None, None)

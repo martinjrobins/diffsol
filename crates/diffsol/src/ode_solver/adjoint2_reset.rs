@@ -10,7 +10,7 @@ use crate::{
         broadcast, channel_output, consistent_sens_rates, dot, flow_derivative,
         transpose_derivative, RootEvent2,
     },
-    ode_solver_error, scale, Adjoint2Equations, AdjointEquations, Context, LinearOp, LinearSolver,
+    ode_solver_error, Adjoint2Equations, AdjointEquations, Context, LinearOp, LinearSolver,
     OdeEquations, OdeEquationsImplicitSecondOrderAdjoint, OdeSolverMethod, OdeSolverProblem, Op,
     StateRef, StateRefMut, Vector,
 };
@@ -58,25 +58,17 @@ fn check_forward_sens<Eqn: OdeEquations>(
     Ok(())
 }
 
-impl<V: Vector> StateRefMut<'_, V> {
-    /// The first stage of the jumps of the first- and the second-order adjoints at a reset: the
-    /// values that use the equations `problem` after the reset. `fwd_minus` and `fwd_plus` are the
-    /// forward states before and after the reset, with their sensitivities. The state must hold
-    /// `λ⁺` and `μ⁺`, and does not change.
-    ///
-    /// The order of the calls is as for [Self::adjoint_reset_plus]: after this function, change
-    /// the equations to those before the reset, make the adjoint equations of the earlier segment
-    /// ([OdeSolverProblem::adjoint2_equations]), and call [Self::apply_adjoint2_reset].
-    ///
-    /// # Errors
-    /// Returns an error if the problem has no reset function, or if the forward states do not
-    /// hold the sensitivities.
-    pub fn adjoint2_reset_plus<LS, Eqn>(
-        &self,
+impl<V: Vector> Adjoint2ResetPlus<V> {
+    /// The values for `(lambda, mu) = (Mᵀλ⁺, Mᵀμ⁺)` and `(ldot, qdot) = (Mᵀλ̇⁺, q̇⁺)` (see
+    /// [first_order_adjoint_rhs]). `problem` has the equations after the reset.
+    pub(crate) fn new<LS, Eqn>(
         problem: &OdeSolverProblem<Eqn>,
         fwd_minus: &StateRef<'_, V>,
         fwd_plus: &StateRef<'_, V>,
-    ) -> Result<Adjoint2ResetPlus<V>, DiffsolError>
+        lanes: &Adjoint2Lanes<V>,
+        (lambda, mu): (&V, &V),
+        (ldot, qdot): (&V, &V),
+    ) -> Result<Self, DiffsolError>
     where
         Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = V::T, V = V, C = V::C>,
         LS: LinearSolver<Eqn::M>,
@@ -88,25 +80,13 @@ impl<V: Vector> StateRefMut<'_, V> {
         let ctx = problem.context();
         let one = V::T::one();
         let nparams = eqn.rhs().nparams();
-        let nchannels = self.s.context().nbatch() / ctx.nbatch();
-        let lanes = Adjoint2Lanes::new(problem, nchannels, false)?;
-        let nk = lanes.ndirections();
-        if self.s2.context().nbatch() != lanes.context().nbatch() {
-            return Err(ode_solver_error!(StateProblemMismatch));
-        }
+        let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
         let t = fwd_minus.t;
         let (y_m, y_p, f_m, f_p) = (fwd_minus.y, fwd_plus.y, fwd_minus.dy, fwd_plus.dy);
 
-        // Mᵀλ⁺ and Mᵀμ⁺ pair with the sensitivities
-        let lambda = mass_transpose_mul(eqn, t, self.s);
-        let mu = mass_transpose_mul(eqn, t, self.s2);
-        let (first, c) = AdjointResetPlus::new(eqn, fwd_minus, fwd_plus, integrate_out, &lambda)?;
+        let (first, c) = AdjointResetPlus::new(eqn, fwd_minus, fwd_plus, integrate_out, lambda)?;
         let reset = eqn.reset().expect("a reset operator");
         let (sdot_p, ydd_p) = consistent_sens_rates::<LS, _>(problem, fwd_plus)?;
-        let mass = eqn.mass().map(|m| m.matrix(t));
-        let algebraic = algebraic_states(mass.as_ref());
-        let (ldot, qdot) =
-            first_order_adjoint_rhs(eqn, algebraic.as_ref(), t, y_p, self.s, integrate_out);
 
         // the direction φ = (f⁻, 0, 1) in the lanes of a context
         let phi = |ctx: &V::C| {
@@ -119,23 +99,20 @@ impl<V: Vector> StateRefMut<'_, V> {
 
         // the terms with φ do not depend on the direction k: in the lanes of λ
         let (phi_f, phi_p, phi_t) = phi(lambda.context());
-        // the sign rule: the adjoint methods return the negative transpose
-        let (mut w1, mut dq1) = transpose_derivative(
+        let (w1, mut dq1) = transpose_derivative(
             &reset,
             (t, y_m),
             (&phi_f, &phi_p, Some(&phi_t)),
-            (&lambda, &ldot),
+            (lambda, ldot),
         );
-        w1 *= scale(-one);
-        dq1 *= scale(-one);
-        dq1 += &qdot;
+        dq1 += qdot;
         let (phi_f, phi_p, phi_t) = phi(ctx);
         let phi_dir = (&phi_f, &phi_p, &phi_t);
         let mut dc = V::zeros(y_m.len(), ctx.clone());
         hess_with_time_mul(&reset, y_m, t, phi_dir, phi_dir, &mut dc);
         dc -= &ydd_p;
         let mut a1 = V::zeros(1, lambda.context().clone());
-        a1.for_each_batch([&ldot, &c, &lambda, &dc], |a, [ldot, c, lambda, dc], _| {
+        a1.for_each_batch([ldot, &c, lambda, &dc], |a, [ldot, c, lambda, dc], _| {
             a[0] = dot(ldot, c) + dot(lambda, dc);
         });
         if integrate_out {
@@ -167,28 +144,26 @@ impl<V: Vector> StateRefMut<'_, V> {
         );
         dc -= &sdot_p;
         let dc = lanes.sens_lanes(&dc);
-        let lambda = lanes.lambda_lanes(&lambda);
+        let lambda = lanes.lambda_lanes(lambda);
         let mut a0 = lanes.zeros(1);
-        a0.for_each_batch([&mu, &c, &lambda, &dc], |a, [mu, c, lambda, dc], _| {
+        a0.for_each_batch([mu, &c, &lambda, &dc], |a, [mu, c, lambda, dc], _| {
             a[0] = dot(mu, c) + dot(lambda, dc);
         });
         if integrate_out {
             let s_p = lanes.sens_lanes(fwd_plus.s);
-            let dl = output_derivative(eqn, &lanes, t, y_p, &s_p, None);
+            let dl = output_derivative(eqn, lanes, t, y_p, &s_p, None);
             a0.for_each_batch([&dl], |a, [dl], lane| {
                 a[0] -= channel_output(dl, (lane / nk) % nchannels);
             });
         }
-        let (mut w0, mut dq0) = transpose_derivative(
+        let (w0, dq0) = transpose_derivative(
             &reset,
             (t, y_m),
             (&lanes.sens_lanes(fwd_minus.s), lanes.directions(), None),
-            (&lambda, &mu),
+            (&lambda, mu),
         );
-        w0 *= scale(-one);
-        dq0 *= scale(-one);
 
-        Ok(Adjoint2ResetPlus {
+        Ok(Self {
             a0,
             a1: lanes.lambda_lanes(&a1),
             w0,
@@ -197,6 +172,104 @@ impl<V: Vector> StateRefMut<'_, V> {
             dq1: lanes.lambda_lanes(&dq1),
             first,
         })
+    }
+
+    /// The values of the first-order jump, and `(D_k (α d), w, dq)`: the first without the
+    /// derivative of `d`, and the jumps of `Mᵀμ` and `sg2` without the terms of the root (see
+    /// [RootEvent2::finish_jump]). `problem` has the equations before the reset, and `(t, y)` is
+    /// the time and the state of `event`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_jump<Eqn>(
+        self,
+        problem: &OdeSolverProblem<Eqn>,
+        lanes: &Adjoint2Lanes<V>,
+        event: &RootEvent2<V>,
+        (t, y): (V::T, &V),
+    ) -> (AdjointResetPlus<V>, (V, V, V))
+    where
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = V::T, V = V, C = V::C>,
+    {
+        let one = V::T::one();
+        let Self {
+            first,
+            a0: mut da,
+            a1,
+            w0: mut w,
+            w1,
+            dq0: mut ddq,
+            dq1,
+        } = self;
+        // `G_yᵀ λ⁺`, the coefficient of `D_k f⁻` in `d D_k α`
+        let a_df = lanes.lambda_lanes(first.reset_x());
+        // D_k (α d), without the derivative of d (all the values are in the lanes of μ)
+        let tau = &event.tau;
+        da.batched_axpy(tau, &a1, one);
+        da.for_each_batch([&a_df, &event.df], |da, [g, df], _| da[0] += dot(g, df));
+        if problem.integrate_out {
+            let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
+            let dl = output_derivative(&problem.eqn, lanes, t, y, &event.xi, Some(tau));
+            da.for_each_batch([&dl], |da, [dl], lane| {
+                da[0] += channel_output(dl, (lane / nk) % nchannels);
+            });
+        }
+        // the jump W of Mᵀμ, and the jump of sg2, without the terms of the root
+        w.batched_axpy(tau, &w1, one);
+        ddq.batched_axpy(tau, &dq1, one);
+        (first, (da, w, ddq))
+    }
+}
+
+impl<V: Vector> StateRefMut<'_, V> {
+    /// The first stage of the jumps of the first- and the second-order adjoints at a reset: the
+    /// values that use the equations `problem` after the reset. `fwd_minus` and `fwd_plus` are the
+    /// forward states before and after the reset, with their sensitivities. The state must hold
+    /// `λ⁺` and `μ⁺`, and does not change.
+    ///
+    /// The order of the calls is as for [Self::adjoint_reset_plus]: after this function, change
+    /// the equations to those before the reset, make the adjoint equations of the earlier segment
+    /// ([OdeSolverProblem::adjoint2_equations]), and call [Self::apply_adjoint2_reset].
+    ///
+    /// # Errors
+    /// Returns an error if the problem has no reset function, or if the forward states do not
+    /// hold the sensitivities.
+    pub fn adjoint2_reset_plus<LS, Eqn>(
+        &self,
+        problem: &OdeSolverProblem<Eqn>,
+        fwd_minus: &StateRef<'_, V>,
+        fwd_plus: &StateRef<'_, V>,
+    ) -> Result<Adjoint2ResetPlus<V>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = V::T, V = V, C = V::C>,
+        LS: LinearSolver<Eqn::M>,
+    {
+        let eqn = &problem.eqn;
+        let nchannels = self.s.context().nbatch() / problem.context().nbatch();
+        let lanes = Adjoint2Lanes::new(problem, nchannels, false)?;
+        if self.s2.context().nbatch() != lanes.context().nbatch() {
+            return Err(ode_solver_error!(StateProblemMismatch));
+        }
+        let t = fwd_minus.t;
+        // Mᵀλ⁺ and Mᵀμ⁺ pair with the sensitivities
+        let lambda = mass_transpose_mul(eqn, t, self.s);
+        let mu = mass_transpose_mul(eqn, t, self.s2);
+        let mass = eqn.mass().map(|m| m.matrix(t));
+        let algebraic = algebraic_states(mass.as_ref());
+        let (ldot, qdot) = first_order_adjoint_rhs(
+            eqn,
+            algebraic.as_ref(),
+            t,
+            fwd_plus.y,
+            self.s,
+            problem.integrate_out,
+        );
+        Adjoint2ResetPlus::new::<LS, _>(
+            problem,
+            fwd_minus,
+            fwd_plus,
+            &lanes,
+            (&lambda, &mu),
+            (&ldot, &qdot),
+        )
     }
 
     /// The second stage of the jumps of the first- and the second-order adjoints at a reset, with the
@@ -270,17 +343,7 @@ impl<V: Vector> StateRefMut<'_, V> {
         LS: LinearSolver<Eqn::M>,
     {
         check_forward_sens(problem, &fwd_minus)?;
-        let one = V::T::one();
         let (t, y) = (fwd_minus.t, fwd_minus.y);
-        let Adjoint2ResetPlus {
-            first,
-            a0: mut da,
-            a1,
-            w0: mut w,
-            w1,
-            dq0: mut ddq,
-            dq1,
-        } = plus;
         let event = RootEvent2::new::<LS, _>(
             problem,
             adjoint2_eqn.lanes(),
@@ -288,8 +351,7 @@ impl<V: Vector> StateRefMut<'_, V> {
             &fwd_minus,
             "second-order reset adjoint correction",
         )?;
-        // `G_yᵀ λ⁺`, the coefficient of `D_k f⁻` in `d D_k α`
-        let a_df = adjoint2_eqn.lanes().lambda_lanes(first.reset_x());
+        let (first, second) = plus.into_jump(problem, adjoint2_eqn.lanes(), &event, (t, y));
 
         // the first-order jump, with the impulse ν on λ_a and the projection at y⁻
         let jump = self.apply_adjoint_reset_mass_nu::<LS, _, _>(
@@ -300,24 +362,8 @@ impl<V: Vector> StateRefMut<'_, V> {
             first,
         )?;
 
-        // D_k (α d), without the derivative of d (all the values are in the lanes of μ)
-        let tau = &event.tau;
-        da.batched_axpy(tau, &a1, one);
-        da.for_each_batch([&a_df, &event.df], |da, [g, df], _| da[0] += dot(g, df));
-        if problem.integrate_out {
-            let lanes = adjoint2_eqn.lanes();
-            let (nk, nchannels) = (lanes.ndirections(), lanes.nchannels());
-            let dl = output_derivative(&problem.eqn, lanes, t, y, &event.xi, Some(tau));
-            da.for_each_batch([&dl], |da, [dl], lane| {
-                da[0] += channel_output(dl, (lane / nk) % nchannels);
-            });
-        }
-        // the jump W of Mᵀμ, and the jump of sg2, without the terms of the root
-        w.batched_axpy(tau, &w1, one);
-        ddq.batched_axpy(tau, &dq1, one);
-
         // μ⁻ is only from the jump of Mᵀμ⁻
         self.s2.fill(V::T::zero());
-        self.finish_adjoint2_jump(problem, adjoint2_eqn, &event, (t, y), jump, (da, w, ddq))
+        self.finish_adjoint2_jump(problem, adjoint2_eqn, &event, (t, y), jump, second)
     }
 }

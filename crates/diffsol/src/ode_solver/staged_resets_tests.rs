@@ -7,7 +7,7 @@ use crate::{
     Adjoint2OdeSolverMethod, AdjointOdeSolverMethod, CheckpointingPath, DefaultSolver, DenseMatrix,
     DenseVjpTape, LlvmModule, Matrix, NalgebraMat, OdeBuilder, OdeEquations, OdeSolverMethod,
     OdeSolverProblem, OdeSolverState, OdeSolverStopReason, SegmentEnd, SegmentStart,
-    SensitivitiesOdeSolverMethod, Solution, StepVjp, Vector, VjpPass,
+    SensitivitiesOdeSolverMethod, Solution, StepVjp, StepVjp2, Vector, VjpPass, VjpPass2,
 };
 
 type M = NalgebraMat<f64>;
@@ -543,9 +543,8 @@ fn discrete_adjoint_data() {
                 let Some(OdeSolverStopReason::RootFound(_, root)) = soln.stop_reason else {
                     panic!("the solve stopped before the last time with no root");
                 };
-                let mut state = solver.into_state();
+                let state = solver.into_state();
                 problem.eqn_mut().set_model_index(root);
-                state.as_mut().apply_reset_with_mass::<Ls, _>(&problem).unwrap();
                 solver = problem.$from_state$(::<$ls>)?(state).unwrap();
             }
 
@@ -571,6 +570,63 @@ fn discrete_adjoint_data() {
         DAE, tr_bdf2::<Ls>, tr_bdf2_solver;
         DAE, esdirk34::<Ls>, esdirk34_solver;
         DAE_TENSOR, esdirk34::<Ls>, esdirk34_solver;
+    }
+}
+
+/// The staged solve and pull back of [crate::StepVjp2] at the times `$t_eval`, for the loss `0.5 Σ g²`
+/// and one direction. Returns the solution, the tape, the gradient and the Hessian-vector product.
+macro_rules! staged_vjp2 {
+    ($problem:ident, $t_eval:expr, $solver:ident $(::<$ls:ty>)?, $from_sens:ident, $from_state:ident) => {{
+        let mut soln = Solution::new_dense($t_eval).unwrap();
+        let mut solver = $problem.$solver$(::<$ls>)?().unwrap();
+        let mut tape = DenseVjpTape::new(&solver);
+        while !soln.is_complete() {
+            solver = solver.solve_soln_vjp2(&mut soln, &mut tape).unwrap();
+            let Some((_, root)) = tape.stop() else { break };
+            let state = solver.into_state();
+            $problem.eqn_mut().set_model_index(root);
+            solver = $problem.$from_sens$(::<$ls>)?(state).unwrap();
+        }
+        drop(solver);
+        assert!(soln.is_complete());
+        let mut pass = VjpPass2::new(&$problem, &tape, &soln.ys, &soln.y_sens[0]).unwrap();
+        while let Some(segment) = pass.next_segment() {
+            let root = tape.reset_root_idx(segment).unwrap_or(0);
+            $problem.eqn_mut().set_model_index(root);
+            let end = tape.segment_end(segment).clone();
+            let mut solver = $problem.$from_state$(::<$ls>)?(end).unwrap();
+            solver.solve_dense_vjp2_bkwd_segment(&mut pass).unwrap();
+        }
+        let (grad, hv) = pass.into_derivatives().unwrap();
+        (soln, tape, grad.clone_as_vec(), hv.clone_as_vec())
+    }};
+}
+
+/// As [discrete_adjoint_data], for [crate::StepVjp2].
+#[test]
+fn discrete_adjoint2_data() {
+    macro_rules! check {
+        ($($code:expr, $solver:ident $(::<$ls:ty>)?, $from_sens:ident, $from_state:ident;)+) => {$({
+            let mut problem = problem($code, &P, false, Some(&DIR));
+            let expected = esdirk34::adjoint2(&mut problem, &P, Loss::Data(6));
+
+            restart(&mut problem, &P);
+            let (_, tape, grad, hv) = staged_vjp2!(
+                problem, T_EVAL[..6].to_vec(), $solver$(::<$ls>)?, $from_sens, $from_state
+            );
+            assert_eq!([1, 2].map(|k| tape.reset_root_idx(k)), [Some(1), Some(2)]);
+            let name = stringify!($code $solver);
+            assert_close(name, &grad, &expected.grad, 1e-5);
+            assert_close(name, &hv, &expected.hv, 1e-5);
+        })+};
+    }
+    check! {
+        ODE, tsit45_sens, tsit45_solver_sens, tsit45_solver;
+        ODE, bdf_sens::<Ls>, bdf_solver_sens, bdf_solver;
+        DAE, bdf_sens::<Ls>, bdf_solver_sens, bdf_solver;
+        DAE, tr_bdf2_sens::<Ls>, tr_bdf2_solver_sens, tr_bdf2_solver;
+        DAE, esdirk34_sens::<Ls>, esdirk34_solver_sens, esdirk34_solver;
+        DAE_TENSOR, esdirk34_sens::<Ls>, esdirk34_solver_sens, esdirk34_solver;
     }
 }
 
@@ -724,4 +780,48 @@ fn event_of_the_other_order_is_an_error() {
         .apply_reset_event_with_sens(&problem, event)
         .unwrap_err();
     assert!(err.to_string().contains("apply_reset_with_sens2"), "{err}");
+}
+
+/// Each stage makes its solver at the state before the reset. The equations after the reset are not
+/// finite there.
+#[test]
+fn discrete_adjoint2_not_finite_before_reset() {
+    const CODE: &str = "
+        in_i { k = 1, q = 0.5 }
+        c_i { 10, 0.8 }
+        u_i { y = 0.5 }
+        F_i { k * (y + log(c_i[N] - y)) }
+        stop_i { 1, y - 0.9 }
+        reset_i { q * y }
+    ";
+    const P: [f64; 2] = [1.0, 0.5];
+    const DIR: [f64; 2] = [0.6, -0.4];
+    macro_rules! check {
+        ($($solver:ident $(::<$ls:ty>)?, $from_sens:ident, $from_state:ident;)+) => {$({
+            let what = stringify!($solver);
+            let solve = |p: &[f64]| -> (f64, Vec<f64>, Vec<f64>) {
+                let mut problem = problem(CODE, p, false, Some(&DIR));
+                restart(&mut problem, p);
+                let (soln, tape, grad, hv) = staged_vjp2!(
+                    problem, vec![0.1, 0.3, 0.5], $solver$(::<$ls>)?, $from_sens, $from_state
+                );
+                assert!(tape.reset_root_idx(1).is_some());
+                let loss = (0..3).map(|j| 0.5 * soln.ys[(0, j)].powi(2)).sum();
+                (loss, grad, hv)
+            };
+            let at = |e: f64| solve(&[P[0] + e * DIR[0], P[1] + e * DIR[1]]);
+            let h = 1e-4;
+            let (_, grad, hv) = at(0.0);
+            let (plus, minus) = (at(h), at(-h));
+            let slope = grad[0] * DIR[0] + grad[1] * DIR[1];
+            assert_close(what, &[slope], &[(plus.0 - minus.0) / (2.0 * h)], 1e-5);
+            let hv_fd = [0, 1].map(|i| (plus.1[i] - minus.1[i]) / (2.0 * h));
+            assert_close(what, &hv, &hv_fd, 1e-5);
+        })+};
+    }
+    check! {
+        tsit45_sens, tsit45_solver_sens, tsit45_solver;
+        esdirk34_sens::<Ls>, esdirk34_solver_sens, esdirk34_solver;
+        bdf_sens::<Ls>, bdf_solver_sens, bdf_solver;
+    }
 }
