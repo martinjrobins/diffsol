@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn test_rhs_exponential() {
         // dy/dt = -ay (p = [a, y0])
-        let (problem, _soln) = exponential_decay_problem_sens::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_problem_sens::<Mcpu>(1, false);
         let ctx = *problem.context();
         let mut sens_eqn = SensEquations::new(&problem).unwrap();
         let state = state_at(
@@ -681,7 +681,7 @@ mod tests {
     }
     #[test]
     fn test_rhs_and_init_seeded() {
-        let (mut problem, _soln) = exponential_decay_problem_sens::<Mcpu>(false);
+        let (mut problem, _soln) = exponential_decay_problem_sens::<Mcpu>(1, false);
         let ctx = *problem.context();
         let ctx4 = ctx.clone_with_nbatch(4).unwrap();
         // identity, then a mixed direction and a direction of zeros

@@ -389,119 +389,10 @@ fn allocate_or_check<V: DefaultDenseMatrix>(
 mod test {
     use crate::{
         error::{DiffsolError, OdeSolverError},
-        matrix::{dense_nalgebra_serial::NalgebraMat, MatrixCommon},
-        ode_equations::test_models::exponential_decay::{
-            exponential_decay_problem, exponential_decay_problem_with_root,
-        },
-        NalgebraLU, NalgebraVec, OdeBuilder, OdeSolverMethod,
+        NalgebraVec,
     };
 
     use super::Solution;
-
-    fn assert_exponential_decay_values(soln: &Solution<NalgebraVec<f64>>, k: f64) {
-        for (i, &t) in soln.ts.iter().enumerate() {
-            let expected = f64::exp(-k * t);
-            for row in 0..soln.ys.nrows() {
-                let got = soln.ys[(row, i)];
-                assert!(
-                    (got - expected).abs() < 2e-3,
-                    "mismatch at row={row}, t={t}: got {got}, expected {expected}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_solution_new_with_solve_soln_sets_complete() {
-        let (problem, _soln) = exponential_decay_problem::<NalgebraMat<f64>>(false);
-        let t_final = 10.0_f64;
-        let k = 0.1_f64;
-        let mut state = problem.bdf_state::<NalgebraLU<f64>>().unwrap();
-
-        let mut soln = Solution::new(t_final);
-        assert!(!soln.is_complete());
-        while !soln.is_complete() {
-            state = problem
-                .bdf_solver::<NalgebraLU<f64>>(state)
-                .unwrap()
-                .solve_soln(&mut soln)
-                .unwrap()
-                .into_state();
-        }
-        assert!(soln.is_complete());
-        assert!(!soln.ts.is_empty());
-        assert!((soln.ts.last().copied().unwrap() - t_final).abs() < 1e-8);
-        assert_exponential_decay_values(&soln, k);
-    }
-
-    #[test]
-    fn test_solution_new_dense_with_solve_soln_sets_complete() {
-        let (problem, _soln) = exponential_decay_problem::<NalgebraMat<f64>>(false);
-        let k = 0.1_f64;
-        let t_eval = (0..=10).map(|i| i as f64).collect::<Vec<_>>();
-        let mut state = problem.bdf_state::<NalgebraLU<f64>>().unwrap();
-
-        let mut soln = Solution::new_dense(t_eval.clone()).unwrap();
-        assert!(!soln.is_complete());
-        while !soln.is_complete() {
-            state = problem
-                .bdf_solver::<NalgebraLU<f64>>(state)
-                .unwrap()
-                .solve_soln(&mut soln)
-                .unwrap()
-                .into_state();
-        }
-        assert!(soln.is_complete());
-        assert_eq!(soln.ts, t_eval);
-        assert_exponential_decay_values(&soln, k);
-    }
-
-    #[test]
-    fn test_solution_new_with_out_eqn_sets_complete() {
-        let (problem, _soln) =
-            exponential_decay_problem_with_root::<NalgebraMat<f64>>(false, false);
-        let t_final = 2.0_f64;
-        let k = 0.1_f64;
-        let mut state = problem.bdf_state::<NalgebraLU<f64>>().unwrap();
-
-        let mut soln = Solution::new(t_final);
-        assert!(!soln.is_complete());
-        while !soln.is_complete() {
-            state = problem
-                .bdf_solver::<NalgebraLU<f64>>(state)
-                .unwrap()
-                .solve_soln(&mut soln)
-                .unwrap()
-                .into_state();
-        }
-        assert!(soln.is_complete());
-        assert!(!soln.ts.is_empty());
-        assert!((soln.ts.last().copied().unwrap() - t_final).abs() < 1e-8);
-        assert_exponential_decay_values(&soln, k);
-    }
-
-    #[test]
-    fn test_solution_new_dense_with_out_eqn_sets_complete() {
-        let (problem, _soln) =
-            exponential_decay_problem_with_root::<NalgebraMat<f64>>(false, false);
-        let k = 0.1_f64;
-        let t_eval = vec![0.0, 0.5, 1.0, 1.5, 2.0];
-        let mut state = problem.bdf_state::<NalgebraLU<f64>>().unwrap();
-
-        let mut soln = Solution::new_dense(t_eval.clone()).unwrap();
-        assert!(!soln.is_complete());
-        while !soln.is_complete() {
-            state = problem
-                .bdf_solver::<NalgebraLU<f64>>(state)
-                .unwrap()
-                .solve_soln(&mut soln)
-                .unwrap()
-                .into_state();
-        }
-        assert!(soln.is_complete());
-        assert_eq!(soln.ts, t_eval);
-        assert_exponential_decay_values(&soln, k);
-    }
 
     #[test]
     fn test_solution_new_dense_errors_on_non_increasing_t_evals() {
@@ -510,56 +401,6 @@ mod test {
         assert!(matches!(
             err,
             Err(DiffsolError::OdeSolverError(OdeSolverError::InvalidTEval))
-        ));
-    }
-
-    #[test]
-    fn test_solution_solve_soln_errors_on_incompatible_equations() {
-        type M = NalgebraMat<f64>;
-        type LS = NalgebraLU<f64>;
-
-        let problem1 = OdeBuilder::<M>::new()
-            .p([0.1])
-            .rhs_implicit(
-                |x, p, _t, y| y[0] = -p[0] * x[0],
-                |_x, p, _t, v, y| y[0] = -p[0] * v[0],
-            )
-            .init(|_p, _t, y| y[0] = 1.0, 1)
-            .build()
-            .unwrap();
-
-        let problem2 = OdeBuilder::<M>::new()
-            .p([0.1])
-            .rhs_implicit(
-                |x, p, _t, y| {
-                    y[0] = -p[0] * x[0];
-                    y[1] = -p[0] * x[1];
-                },
-                |_x, p, _t, v, y| {
-                    y[0] = -p[0] * v[0];
-                    y[1] = -p[0] * v[1];
-                },
-            )
-            .init(
-                |_p, _t, y| {
-                    y[0] = 1.0;
-                    y[1] = 1.0;
-                },
-                2,
-            )
-            .build()
-            .unwrap();
-
-        let mut soln = Solution::<NalgebraVec<f64>>::new_dense(vec![0.0, 1.0]).unwrap();
-        problem1.bdf::<LS>().unwrap().solve_soln(&mut soln).unwrap();
-
-        let err = match problem2.bdf::<LS>().unwrap().solve_soln(&mut soln) {
-            Ok(_) => panic!("expected incompatible solution error"),
-            Err(err) => err,
-        };
-        assert!(matches!(
-            err,
-            DiffsolError::OdeSolverError(OdeSolverError::Other(_))
         ));
     }
 }

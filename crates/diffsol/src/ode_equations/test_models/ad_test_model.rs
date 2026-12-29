@@ -117,6 +117,9 @@ impl<M: Matrix> NonLinearOpJacobian for AdTestRhs<M> {
 
 /// `y = -J^T v`
 impl<M: Matrix> NonLinearOpAdjoint for AdTestRhs<M> {
+    fn adjoint_sparsity(&self) -> Option<M::Sparsity> {
+        full_sparsity::<M>()
+    }
     fn jac_transpose_mul_inplace(&self, x: &M::V, _t: M::T, v: &M::V, y: &mut M::V) {
         let (p, dae) = (self.p, self.dae);
         y.for_each_batch([x, v], move |y, [x, v], _| {
@@ -151,6 +154,9 @@ impl<M: Matrix> NonLinearOpSens for AdTestRhs<M> {
 
 /// `y = -f_p^T v`
 impl<M: Matrix> NonLinearOpSensAdjoint for AdTestRhs<M> {
+    fn sens_adjoint_sparsity(&self) -> Option<M::Sparsity> {
+        full_sparsity::<M>()
+    }
     fn sens_transpose_mul_inplace(&self, x: &M::V, _t: M::T, v: &M::V, y: &mut M::V) {
         let dae = self.dae;
         y.for_each_batch([x, v], move |y, [x, v], _| {
@@ -300,6 +306,9 @@ impl<M: Matrix> LinearOp for AdTestMass<M> {
 }
 
 impl<M: Matrix> LinearOpTranspose for AdTestMass<M> {
+    fn transpose_sparsity(&self) -> Option<M::Sparsity> {
+        full_sparsity::<M>()
+    }
     fn gemv_transpose_inplace(&self, x: &M::V, _t: M::T, beta: M::T, y: &mut M::V) {
         Self::gemv(x, beta, y);
     }

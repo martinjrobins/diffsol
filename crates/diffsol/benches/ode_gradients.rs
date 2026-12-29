@@ -382,7 +382,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         bench_gradients!(
             &mut g,
             "tsit45".to_string(),
-            exponential_decay_problem_adjoint::<M>(false, false),
+            exponential_decay_problem_adjoint::<M>(1, false, false),
             new = { tsit45 },
             adjoint = { tsit45_solver_adjoint }
         );

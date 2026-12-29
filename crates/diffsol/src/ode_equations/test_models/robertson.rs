@@ -1,8 +1,15 @@
 use crate::{
     matrix::Matrix, ode_solver::problem::OdeSolverSolution, OdeBuilder, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Op, Vector,
+    OdeEquationsImplicitAdjoint, OdeEquationsImplicitSens, OdeSolverProblem, Vector,
 };
 use num_traits::{FromPrimitive, One, Zero};
+
+fn robertson_builder<M: Matrix>() -> OdeBuilder<M> {
+    OdeBuilder::<M>::new()
+        .p([0.04, 1.0e4, 3.0e7])
+        .rtol(1e-4)
+        .atol([1.0e-8, 1.0e-6, 1.0e-6])
+}
 
 #[cfg(feature = "diffsl")]
 #[allow(clippy::type_complexity)]
@@ -41,10 +48,7 @@ pub fn robertson_diffsl_problem<
             z,
         }";
 
-    let problem = OdeBuilder::<M>::new()
-        .p([0.04, 1.0e4, 3.0e7])
-        .rtol(1e-4)
-        .atol([1.0e-8, 1.0e-6, 1.0e-6])
+    let problem = robertson_builder::<M>()
         .build_from_diffsl::<CG>(code)
         .unwrap();
     let mut soln = soln::<M::V>(problem.context().clone());
@@ -125,10 +129,7 @@ pub fn robertson_adjoint<M: Matrix>() -> (
     OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>>,
     OdeSolverSolution<M::V>,
 ) {
-    let problem = OdeBuilder::<M>::new()
-        .p([0.04, 1.0e4, 3.0e7])
-        .rtol(1e-4)
-        .atol([1.0e-8, 1.0e-6, 1.0e-6])
+    let problem = robertson_builder::<M>()
         .rhs_adjoint_implicit(
             robertson_rhs::<M>,
             robertson_jac_mul::<M>,
@@ -152,10 +153,7 @@ pub fn robertson<M: Matrix>(
     OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = M::T, C = M::C>>,
     OdeSolverSolution<M::V>,
 ) {
-    let problem = OdeBuilder::<M>::new()
-        .p([0.04, 1.0e4, 3.0e7])
-        .rtol(1e-4)
-        .atol([1.0e-8, 1.0e-6, 1.0e-6])
+    let problem = robertson_builder::<M>()
         .use_coloring(use_coloring)
         .rhs_implicit(robertson_rhs::<M>, robertson_jac_mul::<M>)
         .mass(robertson_mass::<M>)
@@ -205,10 +203,7 @@ pub fn robertson_sens<M: Matrix + 'static>() -> (
     OdeSolverProblem<impl OdeEquationsImplicitSens<M = M, V = M::V, T = M::T, C = M::C>>,
     OdeSolverSolution<M::V>,
 ) {
-    let problem = OdeBuilder::<M>::new()
-        .atol([1e-8, 1e-6, 1e-6])
-        .rtol(1e-4)
-        .p([0.04, 1.0e4, 3.0e7])
+    let problem = robertson_builder::<M>()
         .turn_off_sensitivities_error_control()
         .rhs_sens_implicit(
             robertson_rhs::<M>,
@@ -220,37 +215,8 @@ pub fn robertson_sens<M: Matrix + 'static>() -> (
         .build()
         .unwrap();
 
-    let mut soln = OdeSolverSolution::default();
-    let data = vec![
-        (vec![1.0, 0.0, 0.0], 0.0),
-        (vec![9.8517e-01, 3.3864e-05, 1.4794e-02], 0.4),
-        (vec![9.0553e-01, 2.2406e-05, 9.4452e-02], 4.0),
-        (vec![7.1579e-01, 9.1838e-06, 2.8420e-01], 40.0),
-        (vec![4.5044e-01, 3.2218e-06, 5.4956e-01], 400.0),
-        (vec![1.8320e-01, 8.9444e-07, 8.1680e-01], 4000.0),
-        (vec![3.8992e-02, 1.6221e-07, 9.6101e-01], 40000.0),
-        (vec![4.9369e-03, 1.9842e-08, 9.9506e-01], 400000.0),
-        (vec![5.1674e-04, 2.0684e-09, 9.9948e-01], 4000000.0),
-        (vec![5.2009e-05, 2.0805e-10, 9.9995e-01], 4.0000e+07),
-        (vec![5.2012e-06, 2.0805e-11, 9.9999e-01], 4.0000e+08),
-        (vec![5.1850e-07, 2.0740e-12, 1.0000e+00], 4.0000e+09),
-        (vec![4.8641e-08, 1.9456e-13, 1.0000e+00], 4.0000e+10),
-    ];
-
-    for (values, time) in data {
-        soln.push(
-            M::V::from_vec(
-                values
-                    .into_iter()
-                    .map(|v| M::T::from_f64(v).unwrap())
-                    .collect(),
-                problem.eqn.context().clone(),
-            ),
-            M::T::from_f64(time).unwrap(),
-        );
-    }
-
-    (problem, soln)
+    let ctx = problem.context().clone();
+    (problem, soln(ctx))
 }
 
 /* -----------------------------------------------------------------

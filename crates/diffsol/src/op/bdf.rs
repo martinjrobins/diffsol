@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn test_bdf_callable() {
-        let (problem, _soln) = exponential_decay_problem::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_problem::<Mcpu>(1);
         let mut bdf_callable = BdfCallable::new(&problem.eqn, *problem.context());
         let ctx = problem.context();
         let c = 0.1;

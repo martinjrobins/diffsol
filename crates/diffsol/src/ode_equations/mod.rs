@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn ode_equation_test() {
-        let (problem, _soln) = exponential_decay_problem::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_problem::<Mcpu>(1);
         let y = problem.context().vector_from_vec(vec![1.0, 1.0]);
         let rhs_y = problem.eqn.rhs().call(&y, 0.0);
         let expect_rhs_y = problem.context().vector_from_vec(vec![-0.1, -0.1]);
@@ -947,7 +947,7 @@ mod tests {
 
     #[test]
     fn ode_with_mass_test() {
-        let (problem, _soln) = exponential_decay_with_algebraic_problem::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_with_algebraic_problem::<Mcpu>(1);
         let y = problem.context().vector_from_vec(vec![1.0, 1.0, 1.0]);
         let rhs_y = problem.eqn.rhs().call(&y, 0.0);
         let expect_rhs_y = problem.context().vector_from_vec(vec![-0.1, -0.1, 0.0]);
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn ode_solver_equations_optional_members_and_param_roundtrip_work() {
-        let (mut problem, _soln) = exponential_decay_problem::<Mcpu>(false);
+        let (mut problem, _soln) = exponential_decay_problem::<Mcpu>(1);
         assert_eq!(problem.eqn.nout(), problem.eqn.rhs().nout());
         assert!(problem.eqn.mass().is_none());
         assert!(problem.eqn.root().is_none());
@@ -1018,7 +1018,7 @@ mod tests {
 
     #[test]
     fn ode_solver_equations_expose_optional_root_and_reset_members() {
-        let (problem_with_root, _) = exponential_decay_problem_with_root::<Mcpu>(false, false);
+        let (problem_with_root, _) = exponential_decay_problem_with_root::<Mcpu>(false);
         assert!(problem_with_root.eqn.root().is_some());
         assert!(problem_with_root.eqn.reset().is_none());
 
@@ -1029,7 +1029,7 @@ mod tests {
 
     #[test]
     fn ode_equations_reference_impl_forwards_reads() {
-        let (problem, _soln) = exponential_decay_problem::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_problem::<Mcpu>(1);
         let eqn_ref = &problem.eqn;
         let y = problem.context().vector_from_vec(vec![1.0, 1.0]);
         eqn_ref

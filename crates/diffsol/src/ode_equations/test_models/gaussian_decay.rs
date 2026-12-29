@@ -1,10 +1,9 @@
-use crate::ode_solver::problem::OdeSolverSolution;
-use crate::OdeSolverProblem;
+use super::exact_solution;
 use crate::{
-    scalar::Scalar, ConstantOp, DenseMatrix, OdeBuilder, OdeEquations, OdeEquationsImplicit, Vector,
+    ode_solver::problem::OdeSolverSolution, scalar::Scalar, DenseMatrix, OdeBuilder,
+    OdeEquationsImplicit, OdeSolverProblem,
 };
-use num_traits::{FromPrimitive, Pow};
-use num_traits::{One, Zero};
+use num_traits::{FromPrimitive, One};
 
 // dy/dt = -aty (p = [a])
 fn gaussian_decay<M: DenseMatrix>(x: &[M::T], p: &[M::T], t: M::T, y: &mut [M::T]) {
@@ -28,7 +27,6 @@ fn gaussian_decay_jacobian<M: DenseMatrix>(
 
 #[allow(clippy::type_complexity)]
 pub fn gaussian_decay_problem<M: DenseMatrix + 'static>(
-    use_coloring: bool,
     size: usize,
 ) -> (
     OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = M::T, C = M::C>>,
@@ -36,24 +34,13 @@ pub fn gaussian_decay_problem<M: DenseMatrix + 'static>(
 ) {
     let problem = OdeBuilder::<M>::new()
         .p([0.1].repeat(size))
-        .use_coloring(use_coloring)
         .rhs_implicit(gaussian_decay::<M>, gaussian_decay_jacobian::<M>)
         .init(move |_p, _t, y| y.fill(M::T::one()), size)
         .build()
         .unwrap();
-    let p = [M::T::from_f64(0.1).unwrap()].repeat(size);
-    let mut soln = OdeSolverSolution::default();
-    for i in 0..10 {
-        let t = M::T::from_f64(i as f64 / 1.0).unwrap();
-        let mut y: M::V = problem.eqn.init().call(M::T::zero());
-        let px = M::V::from_vec(
-            p.iter()
-                .map(|&x| (x * t.pow(2) / M::T::from_f64(-2.0).unwrap()).exp())
-                .collect::<Vec<_>>(),
-            problem.context().clone(),
-        );
-        y.component_mul_assign(&px);
-        soln.push(y, t);
-    }
+    let soln = exact_solution(&problem, (0..10).map(f64::from), |p, t| {
+        let two = M::T::from_f64(2.0).unwrap();
+        p.iter().map(|&p| (-p * t * t / two).exp()).collect()
+    });
     (problem, soln)
 }

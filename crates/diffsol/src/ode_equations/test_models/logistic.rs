@@ -1,6 +1,7 @@
+use super::exact_solution;
 use crate::{
     ode_solver::problem::OdeSolverSolution, Context, Matrix, OdeBuilder,
-    OdeEquationsImplicitAdjoint, OdeSolverProblem, Op, Vector,
+    OdeEquationsImplicitAdjoint, OdeSolverProblem,
 };
 use num_traits::{FromPrimitive, One, Zero};
 
@@ -64,25 +65,10 @@ pub fn logistic_problem_adjoint_no_out<M: Matrix + 'static>() -> (
     OdeSolverProblem<impl OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>>,
     OdeSolverSolution<M::V>,
 ) {
-    let (r, k, y0) = (1.0, 1.0, 0.1);
     let problem = logistic_adjoint_problem::<M>(M::C::default());
-
-    let r = M::T::from_f64(r).unwrap();
-    let k = M::T::from_f64(k).unwrap();
-    let y0 = M::T::from_f64(y0).unwrap();
-    let mut soln = OdeSolverSolution {
-        atol: problem.atol.clone(),
-        rtol: problem.rtol,
-        ..Default::default()
-    };
-    for i in 0..10 {
-        let t = M::T::from_f64(i as f64).unwrap();
-        let y = M::V::from_vec(
-            vec![logistic_state(r, k, y0, t)],
-            problem.eqn.context().clone(),
-        );
-        soln.push(y, t);
-    }
+    let soln = exact_solution(&problem, (0..10).map(f64::from), |p, t| {
+        vec![logistic_state(p[0], p[1], p[2], t)]
+    });
     (problem, soln)
 }
 
@@ -91,7 +77,7 @@ mod tests {
     use super::*;
     use crate::{
         NalgebraContext, NalgebraMat, NalgebraVec, NonLinearOp, NonLinearOpAdjoint,
-        NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquations,
+        NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquations, Vector,
     };
 
     type M = NalgebraMat<f64>;

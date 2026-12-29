@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn test_sdirk_callable() {
-        let (problem, _soln) = exponential_decay_problem::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_problem::<Mcpu>(1);
         let c = 0.1;
         let h = 1.0;
         let ctx = problem.context();

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::{cell::UnsafeCell, rc::Rc};
 
 #[cfg(target_pointer_width = "32")]
 use suitesparse_sys::{
@@ -63,11 +63,11 @@ impl VectorKLU for FaerVec<f64> {
 
 struct KluSymbolic {
     inner: *mut klu_symbolic,
-    common: *mut klu_common,
+    common: KluCommon,
 }
 
 impl KluSymbolic {
-    fn try_from_matrix(mat: &impl MatrixKLU, common: *mut klu_common) -> Result<Self, LaError> {
+    fn try_from_matrix(mat: &impl MatrixKLU, common: KluCommon) -> Result<Self, LaError> {
         let n = mat.nrows() as i64;
         // SAFETY: the column pointers and row indices are the CSC arrays of `mat`, which has `n`
         // columns. KLU only reads them during the call, and `common` is a valid `klu_common`
@@ -76,7 +76,7 @@ impl KluSymbolic {
                 n,
                 mat.column_pointers() as *mut KluIndextype,
                 mat.row_indices() as *mut KluIndextype,
-                common,
+                common.as_ptr(),
             )
         };
         if inner.is_null() {
@@ -90,14 +90,14 @@ impl Drop for KluSymbolic {
     fn drop(&mut self) {
         // SAFETY: `inner` came from `klu_analyze` with `common`, and is freed only here
         unsafe {
-            klu_free_symbolic(&mut self.inner, self.common);
+            klu_free_symbolic(&mut self.inner, self.common.as_ptr());
         }
     }
 }
 
 struct KluNumeric {
     inner: *mut klu_numeric,
-    common: *mut klu_common,
+    common: KluCommon,
 }
 
 impl KluNumeric {
@@ -115,7 +115,7 @@ impl KluNumeric {
                 row_indices,
                 values,
                 symbolic.inner,
-                symbolic.common,
+                symbolic.common.as_ptr(),
             )
         };
         if inner.is_null() {
@@ -123,7 +123,7 @@ impl KluNumeric {
         };
         Ok(Self {
             inner,
-            common: symbolic.common,
+            common: symbolic.common.clone(),
         })
     }
 }
@@ -132,28 +132,29 @@ impl Drop for KluNumeric {
     fn drop(&mut self) {
         // SAFETY: `inner` came from `klu_factor` with `common`, and is freed only here
         unsafe {
-            klu_free_numeric(&mut self.inner, self.common);
+            klu_free_numeric(&mut self.inner, self.common.as_ptr());
         }
     }
 }
 
+/// The settings of KLU. The factors share them with the solver, because they need them to be freed,
+/// and the address does not change when the solver moves.
 #[derive(Clone)]
-struct KluCommon {
-    inner: klu_common,
-}
+struct KluCommon(Rc<UnsafeCell<klu_common>>);
 
 impl Default for KluCommon {
     fn default() -> Self {
         let mut inner = klu_common::default();
         // SAFETY: `inner` is a valid, writable `klu_common`
         unsafe { klu_defaults(&mut inner) };
-        Self { inner }
+        Self(Rc::new(UnsafeCell::new(inner)))
     }
 }
 
 impl KluCommon {
-    fn as_mut(&mut self) -> *mut klu_common {
-        &mut self.inner
+    /// Only KLU reads and writes the settings, during a call, so there are no references to them.
+    fn as_ptr(&self) -> *mut klu_common {
+        self.0.get()
     }
 }
 
@@ -161,7 +162,7 @@ pub struct KLU<M>
 where
     M: Matrix,
 {
-    klu_common: RefCell<KluCommon>,
+    klu_common: KluCommon,
     klu_symbolic: Option<KluSymbolic>,
     klu_numeric: Vec<KluNumeric>,
     matrix: Option<M>,
@@ -172,10 +173,8 @@ where
     M: Matrix,
 {
     fn default() -> Self {
-        let klu_common = KluCommon::default();
-        let klu_common = RefCell::new(klu_common);
         Self {
-            klu_common,
+            klu_common: KluCommon::default(),
             klu_numeric: Vec::new(),
             klu_symbolic: None,
             matrix: None,
@@ -234,8 +233,7 @@ where
         let matrix = C::M::new_from_sparsity(nrows, ncols, op.sparsity(), op.context().clone());
         // the old factors belong to the old symbolic object, so never use them with the new one
         self.klu_numeric.clear();
-        let mut klu_common = self.klu_common.borrow_mut();
-        self.klu_symbolic = KluSymbolic::try_from_matrix(&matrix, klu_common.as_mut()).ok();
+        self.klu_symbolic = KluSymbolic::try_from_matrix(&matrix, self.klu_common.clone()).ok();
         self.matrix = Some(matrix);
     }
 }
@@ -254,7 +252,6 @@ where
         }
         let klu_symbolic = self.klu_symbolic.as_ref().unwrap();
         let n = self.matrix.as_ref().unwrap().nrows() as KluIndextype;
-        let mut klu_common = self.klu_common.borrow_mut();
         let x_nbatch = x.context().nbatch();
         let nlu = self.klu_numeric.len();
         x.context().assert_broadcastable_into(nlu, "klu_solve");
@@ -270,7 +267,7 @@ where
                     n,
                     1,
                     x.values_mut_ptr(batch),
-                    klu_common.as_mut(),
+                    self.klu_common.as_ptr(),
                 )
             };
         }

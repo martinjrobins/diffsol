@@ -545,12 +545,12 @@ where
         if self.problem.ode_options.fixed_step {
             return Err(DiffsolError::from(OdeSolverError::StopTimeWithFixedStep));
         }
-        self.tstop = Some(tstop);
+        // a stop time that is rejected is not kept
+        self.tstop = None;
         if let Some(OdeSolverStopReason::TstopReached) = self.handle_tstop(tstop)? {
-            let error = OdeSolverError::StopTimeAtCurrentTime;
-            self.tstop = None;
-            return Err(DiffsolError::from(error));
+            return Err(DiffsolError::from(OdeSolverError::StopTimeAtCurrentTime));
         }
+        self.tstop = Some(tstop);
         Ok(())
     }
 
@@ -560,12 +560,12 @@ where
     pub(crate) fn check_tstop(
         &mut self,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
-        let Some(tstop) = self.tstop else {
+        let Some(tstop) = self.tstop.take() else {
             return Ok(None);
         };
         let reason = self.handle_tstop(tstop)?;
-        if reason.is_some() {
-            self.tstop = None;
+        if reason.is_none() {
+            self.tstop = Some(tstop);
         }
         Ok(reason)
     }
@@ -1855,7 +1855,7 @@ mod tests {
 
     #[test]
     fn explicit_rk_rejects_mass_matrices() {
-        let (problem, _soln) = exponential_decay_with_algebraic_problem::<M>(false);
+        let (problem, _soln) = exponential_decay_with_algebraic_problem::<M>(1);
         let err = Rk::<_, M>::check_explicit_rk(&problem, &Tableau::tsit45()).unwrap_err();
         assert!(matches!(
             err,
@@ -1865,7 +1865,7 @@ mod tests {
 
     #[test]
     fn explicit_rk_rejects_invalid_a_diagonal() {
-        let (problem, _soln) = exponential_decay_problem::<M>(false);
+        let (problem, _soln) = exponential_decay_problem::<M>(1);
         let err =
             Rk::<_, M>::check_explicit_rk(&problem, &make_invalid_explicit_tableau()).unwrap_err();
         expect_invalid_tableau(err);
@@ -1873,7 +1873,7 @@ mod tests {
 
     #[test]
     fn sdirk_rk_rejects_invalid_first_diagonal_entry() {
-        let (problem, _soln) = exponential_decay_problem::<M>(false);
+        let (problem, _soln) = exponential_decay_problem::<M>(1);
         let err = check_sdirk_for_problem(&problem, &make_invalid_sdirk_tableau()).unwrap_err();
         expect_invalid_tableau(err);
     }

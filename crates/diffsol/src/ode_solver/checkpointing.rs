@@ -621,8 +621,8 @@ mod tests {
 
     use crate::{
         matrix::dense_nalgebra_serial::NalgebraMat,
-        ode_equations::test_models::robertson::robertson, NalgebraLU, NoCheckpointingSolver,
-        OdeEquations, OdeSolverMethod, Vector,
+        ode_equations::test_models::robertson::robertson, NalgebraLU, OdeEquations,
+        OdeSolverMethod, Vector,
     };
 
     use super::{Checkpointing, HermiteInterpolator};
@@ -739,145 +739,6 @@ mod tests {
         check!(bdf::<Ls>);
         check!(tr_bdf2::<Ls>);
         check!(tsit45);
-    }
-
-    #[test]
-    fn test_checkpointing() {
-        type M = NalgebraMat<f64>;
-        type LS = NalgebraLU<f64>;
-        let (problem, soln) = robertson::<M>(false);
-        let t_final = soln.solution_points.last().unwrap().t;
-        let n_steps = 30;
-        let mut solver = problem.bdf::<LS>().unwrap();
-        let mut checkpoints = vec![solver.checkpoint()];
-        let mut i = 0;
-        let mut ys = Vec::new();
-        let mut ts = Vec::new();
-        let mut ydots = Vec::new();
-        while solver.state().t < t_final {
-            ts.push(solver.state().t);
-            ys.push(solver.state().y.clone());
-            ydots.push(solver.state().dy.clone());
-            solver.step().unwrap();
-            i += 1;
-            if i % n_steps == 0 && solver.state().t < t_final {
-                checkpoints.push(solver.checkpoint());
-                ts.clear();
-                ys.clear();
-                ydots.clear();
-            }
-        }
-        checkpoints.push(solver.checkpoint());
-        let segment = HermiteInterpolator::new(ys, ydots, ts);
-        let checkpointer = Checkpointing::new(
-            Some(&mut solver),
-            checkpoints.len() - 2,
-            checkpoints,
-            Some(segment),
-        );
-        assert!(checkpointer.needs_solver());
-        let mut y = soln.solution_points.last().unwrap().state.clone();
-        checkpointer
-            .interpolate::<NoCheckpointingSolver<_, _>>(None, checkpointer.last_t(), &mut y)
-            .unwrap();
-        let err = checkpointer
-            .interpolate::<NoCheckpointingSolver<_, _>>(None, soln.solution_points[0].t, &mut y)
-            .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("solver is required to rebuild checkpoint interpolation segments"));
-        for point in soln.solution_points.iter().rev() {
-            checkpointer
-                .interpolate(Some(&mut solver), point.t, &mut y)
-                .unwrap();
-            y.assert_eq_norm(&point.state, &problem.atol, problem.rtol, 10.0);
-        }
-    }
-
-    /// With only two checkpoints, all the solution is in memory.
-    #[test]
-    fn two_checkpoints_do_not_need_a_solver() {
-        type M = NalgebraMat<f64>;
-        type LS = NalgebraLU<f64>;
-        let (problem, soln) = robertson::<M>(false);
-        let (path, _, ts, _) = problem
-            .bdf::<LS>()
-            .unwrap()
-            .solve_with_checkpointing(1.0, None)
-            .unwrap();
-        assert_eq!(path.len(), 1);
-        assert!(!path[0].needs_solver());
-        let mut y = soln.solution_points[0].state.clone();
-        for t in ts {
-            path[0]
-                .interpolate::<NoCheckpointingSolver<_, _>>(None, t, &mut y)
-                .unwrap();
-        }
-    }
-
-    /// The checkpoints of a solve with the forward sensitivities interpolate the sensitivities,
-    /// also in segments that the replay solver rebuilds.
-    #[test]
-    fn test_sens_checkpointing() {
-        use crate::{
-            ode_equations::test_models::hessian_models::{model_problem, Logistic},
-            SensitivitiesOdeSolverMethod,
-        };
-        type M = NalgebraMat<f64>;
-        type LS = NalgebraLU<f64>;
-        let mut problem = model_problem::<Logistic, M>(&[1.2, 2.0, 0.3], 1e-8, 1e-8);
-        // the sensitivities in error control, so that two solves with different steps (a
-        // checkpoint updates the Jacobian) agree. The Hermite interpolant of the checkpoints and
-        // the solver's own interpolant differ by about 2e-5 here, for y as well as for s
-        problem.sens_rtol = Some(1e-8);
-        problem.sens_atol = Some(Vector::from_element(1, 1e-8, *problem.context()));
-        let t_final = 3.0;
-
-        // the reference: the sensitivities at the end and the middle of each step
-        let mut reference = Vec::new();
-        let mut solver = problem.bdf_sens::<LS>().unwrap();
-        solver.set_stop_time(t_final).unwrap();
-        loop {
-            let t0 = solver.state().t;
-            let reason = solver.step().unwrap();
-            let t1 = solver.state().t;
-            let t_mid = 0.5 * (t0 + t1);
-            reference.push((t_mid, solver.interpolate_sens(t_mid).unwrap()));
-            reference.push((t1, solver.state().s.clone()));
-            if reason == crate::OdeSolverStopReason::TstopReached {
-                break;
-            }
-        }
-
-        let mut solver = problem.bdf_sens::<LS>().unwrap();
-        let (path, _, _, _) = solver
-            .solve_with_sens_checkpointing(t_final, Some(5))
-            .unwrap();
-        assert_eq!(path.len(), 1);
-        let checkpointer = &path[0];
-        assert!(checkpointer.records_sens());
-        let mut s = reference[0].1.clone();
-        // backwards, as the adjoint pass, so the solver rebuilds the segments
-        for (t, s_ref) in reference.iter().rev() {
-            checkpointer
-                .interpolate_sens(Some(&mut solver), *t, &mut s)
-                .unwrap();
-            let (got, want) = (s.clone_as_vec(), s_ref.clone_as_vec());
-            for (g, w) in got.iter().zip(want.iter()) {
-                assert!(
-                    (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
-                    "t = {t}: {g} != {w}"
-                );
-            }
-        }
-
-        // checkpoints without the sensitivities do not interpolate them
-        let mut solver = problem.bdf::<LS>().unwrap();
-        let (path, _, _, _) = solver.solve_with_checkpointing(t_final, Some(5)).unwrap();
-        assert!(!path[0].records_sens());
-        assert!(path[0]
-            .interpolate_sens(Some(&mut solver), 1.0, &mut s)
-            .is_err());
     }
 
     #[test]

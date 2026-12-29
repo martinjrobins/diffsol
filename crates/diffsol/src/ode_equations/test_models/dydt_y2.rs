@@ -1,5 +1,6 @@
+use super::exact_solution;
 use crate::{
-    ode_solver::problem::OdeSolverSolution, Context, DenseMatrix, OdeBuilder, OdeEquationsImplicit,
+    ode_solver::problem::OdeSolverSolution, DenseMatrix, OdeBuilder, OdeEquationsImplicit,
     OdeSolverProblem,
 };
 use num_traits::{FromPrimitive, One};
@@ -28,7 +29,6 @@ pub fn dydt_y2_problem<M: DenseMatrix + 'static>(
     OdeSolverSolution<M::V>,
 ) {
     let y0 = -200.;
-    let tlast = 20.0;
     let problem = OdeBuilder::<M>::new()
         .use_coloring(use_coloring)
         .rtol(1e-4)
@@ -36,18 +36,10 @@ pub fn dydt_y2_problem<M: DenseMatrix + 'static>(
         .init(move |_p, _t, y| y.fill(M::T::from_f64(y0).unwrap()), size)
         .build()
         .unwrap();
-    let mut soln = OdeSolverSolution::default();
-    let y0: Vec<M::T> = [M::T::from_f64(y0).unwrap()].repeat(size);
-    let n = 10;
-    let dt = tlast / n as f64;
-    for i in 0..=n {
-        let t = M::T::from_f64(i as f64 * dt).unwrap();
-        // y = y0 / (1 - y0 * t)
-        let y = y0
-            .iter()
-            .map(|&y| y / (M::T::one() - y * t))
-            .collect::<Vec<_>>();
-        soln.push(problem.context().vector_from_vec(y), t);
-    }
+    // y = y0 / (1 - y0 * t)
+    let soln = exact_solution(&problem, (0..=10).map(|i| 2.0 * i as f64), |_, t| {
+        let y0 = M::T::from_f64(y0).unwrap();
+        vec![y0 / (M::T::one() - y0 * t); size]
+    });
     (problem, soln)
 }

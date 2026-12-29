@@ -1611,6 +1611,12 @@ impl<V: Vector> Default for OdeSolverSolution<V> {
 #[cfg(test)]
 mod tests {
     use super::OdeSolverOptions;
+    use crate::{
+        ode_equations::test_models::hessian_models::{model_problem, Logistic},
+        BdfMethod, ExplicitRkMethod, NalgebraLU, NalgebraMat, OdeEquations, OdeMethod,
+        OdeMethodAdjoint, OdeMethodAdjoint2, OdeMethodSens, OdeMethodSens2, OdeSolverMethod,
+        OdeSolverState, SdirkMethod, SensitivitiesOdeSolverMethod, Tableau, Vector,
+    };
 
     #[test]
     fn timestep_defaults() {
@@ -1630,5 +1636,175 @@ mod tests {
             OdeSolverOptions::<f32>::default().max_timestep,
             f32::INFINITY
         );
+    }
+
+    type M = NalgebraMat<f64>;
+    type LS = NalgebraLU<f64>;
+
+    fn values<V: Vector<T = f64>>(state: &impl OdeSolverState<V>) -> Vec<Vec<f64>> {
+        let state = state.as_ref();
+        let vectors = [state.y, state.dy, state.s, state.sg, state.s2, state.sg2];
+        let mut values: Vec<_> = vectors.iter().map(|v| v.clone_as_vec()).collect();
+        values.push(vec![state.t, state.h]);
+        values
+    }
+
+    /// The state after a few steps, which is different for each method.
+    fn stepped<'a, Eqn: OdeEquations<T = f64> + 'a>(
+        mut solver: impl OdeSolverMethod<'a, Eqn>,
+    ) -> Vec<Vec<f64>> {
+        for _ in 0..3 {
+            solver.step().unwrap();
+        }
+        values(&solver.state_clone())
+    }
+
+    /// The constructors `NAME`, `NAME_solver`, ... give the solvers of `$method`.
+    macro_rules! assert_constructors {
+        ($name:ident, $method:expr $(, $ls:ty)?) => { paste::paste! {{
+            let method = $method;
+            let problem = model_problem::<Logistic, M>(&[2.0, 2.0, 1.0], 1e-6, 1e-6);
+
+            let expected = stepped(method.solver(&problem).unwrap());
+            assert_eq!(stepped(problem.$name$(::<$ls>)?().unwrap()), expected);
+            let state = method.state(&problem).unwrap();
+            let solver = problem.[<$name _solver>]$(::<$ls>)?(state).unwrap();
+            assert_eq!(stepped(solver), expected);
+
+            let expected = stepped(method.solver_sens(&problem).unwrap());
+            assert_eq!(stepped(problem.[<$name _sens>]$(::<$ls>)?().unwrap()), expected);
+            let state = method.state_sens(&problem).unwrap();
+            let solver = problem.[<$name _solver_sens>]$(::<$ls>)?(state).unwrap();
+            assert_eq!(stepped(solver), expected);
+
+            let expected = stepped(method.solver_sens2(&problem).unwrap());
+            assert_eq!(stepped(problem.[<$name _sens2>]$(::<$ls>)?().unwrap()), expected);
+            let state = method.state_sens2(&problem).unwrap();
+            let solver = problem.[<$name _solver_sens2>]$(::<$ls>)?(state).unwrap();
+            assert_eq!(stepped(solver), expected);
+
+            let mut problem = problem;
+            problem.integrate_out = true;
+            let problem = &problem;
+            let forward = || {
+                let mut solver = method.solver_sens(problem).unwrap();
+                let (path, ..) = solver.solve_with_sens_checkpointing(1.0, None).unwrap();
+                (path, Some(solver))
+            };
+
+            let (path, solver) = forward();
+            let expected = stepped(method.solver_adjoint(problem, path, solver, None).unwrap());
+            let (path, solver) = forward();
+            let solver = problem.[<$name _solver_adjoint>]$(::<$ls, _>)?(path, solver, None);
+            assert_eq!(stepped(solver.unwrap()), expected);
+            let (path, solver) = forward();
+            let mut eqn = problem.adjoint_equations(path, solver, None).unwrap();
+            let state = problem.[<$name _state_adjoint>]$(::<$ls, _>)?(&mut eqn).unwrap();
+            let solver = problem.[<$name _solver_adjoint_from_state>]$(::<$ls, _>)?(state, eqn);
+            assert_eq!(stepped(solver.unwrap()), expected);
+
+            let (path, solver) = forward();
+            let expected = stepped(method.solver_adjoint2(problem, path, solver, None).unwrap());
+            let (path, solver) = forward();
+            let solver = problem.[<$name _solver_adjoint2>]$(::<$ls, _>)?(path, solver, None);
+            assert_eq!(stepped(solver.unwrap()), expected);
+            let (path, solver) = forward();
+            let (mut eqn, mut eqn2) = problem.adjoint2_equations(path, solver, None).unwrap();
+            let state = method.state_adjoint2(problem, &mut eqn, &mut eqn2).unwrap();
+            let solver =
+                problem.[<$name _solver_adjoint2_from_state>]$(::<$ls, _>)?(state, eqn, eqn2);
+            assert_eq!(stepped(solver.unwrap()), expected);
+        }}};
+    }
+
+    #[test]
+    fn bdf_constructors() {
+        assert_constructors!(bdf, BdfMethod::<LS>::new(), LS);
+
+        let mut problem = model_problem::<Logistic, M>(&[2.0, 2.0, 1.0], 1e-6, 1e-6);
+        let method = BdfMethod::<LS>::new();
+        let state = problem.bdf_state::<LS>().unwrap();
+        assert_eq!(values(&state), values(&method.state(&problem).unwrap()));
+        let state = problem.bdf_state_sens::<LS>().unwrap();
+        let expected = method.state_sens(&problem).unwrap();
+        assert_eq!(values(&state), values(&expected));
+        let state = problem.bdf_state_sens2::<LS>().unwrap();
+        let expected = method.state_sens2(&problem).unwrap();
+        assert_eq!(values(&state), values(&expected));
+
+        problem.integrate_out = true;
+        let mut solver = problem.bdf_sens::<LS>().unwrap();
+        let (path, ..) = solver.solve_with_sens_checkpointing(1.0, None).unwrap();
+        let (mut eqn, mut eqn2) = problem
+            .adjoint2_equations(path, Some(solver), None)
+            .unwrap();
+        let state = problem.bdf_state_adjoint2::<LS, _>(&mut eqn, &mut eqn2);
+        let expected = method.state_adjoint2(&problem, &mut eqn, &mut eqn2);
+        assert_eq!(values(&state.unwrap()), values(&expected.unwrap()));
+    }
+
+    #[test]
+    fn tr_bdf2_constructors() {
+        assert_constructors!(tr_bdf2, SdirkMethod::<LS, _>::tr_bdf2(), LS);
+    }
+
+    #[test]
+    fn esdirk34_constructors() {
+        assert_constructors!(esdirk34, SdirkMethod::<LS, _>::esdirk34(), LS);
+    }
+
+    #[test]
+    fn tsit45_constructors() {
+        assert_constructors!(tsit45, ExplicitRkMethod::tsit45());
+    }
+
+    /// The constructors that take a tableau.
+    #[test]
+    fn tableau_constructors() {
+        let mut problem = model_problem::<Logistic, M>(&[2.0, 2.0, 1.0], 1e-6, 1e-6);
+        let (sdirk, explicit) = (Tableau::esdirk34(), Tableau::tsit45());
+
+        let expected = stepped(problem.esdirk34::<LS>().unwrap());
+        let state = problem.rk_state_and_consistent::<LS>(&sdirk).unwrap();
+        let solver = problem.sdirk_solver::<LS>(state, sdirk).unwrap();
+        assert_eq!(stepped(solver), expected);
+        let expected = stepped(problem.esdirk34_sens::<LS>().unwrap());
+        let state = problem.rk_state_sens_and_consistent::<LS>(&sdirk).unwrap();
+        let solver = problem.sdirk_solver_sens::<LS>(state, sdirk).unwrap();
+        assert_eq!(stepped(solver), expected);
+        let expected = stepped(problem.esdirk34_sens2::<LS>().unwrap());
+        let state = problem.rk_state_sens2_and_consistent::<LS>(&sdirk).unwrap();
+        let solver = problem.sdirk_solver_sens2::<LS>(state, sdirk).unwrap();
+        assert_eq!(stepped(solver), expected);
+
+        let expected = stepped(problem.tsit45().unwrap());
+        let state = problem.rk_state(&explicit).unwrap();
+        let solver = problem.explicit_rk_solver(state, explicit).unwrap();
+        assert_eq!(stepped(solver), expected);
+        let expected = stepped(problem.tsit45_sens().unwrap());
+        let state = problem.rk_state_sens(&explicit).unwrap();
+        let solver = problem.explicit_rk_solver_sens(state, explicit).unwrap();
+        assert_eq!(stepped(solver), expected);
+        let expected = stepped(problem.tsit45_sens2().unwrap());
+        let state = problem.rk_state_sens2(&explicit).unwrap();
+        let solver = problem.explicit_rk_solver_sens2(state, explicit).unwrap();
+        assert_eq!(stepped(solver), expected);
+
+        problem.integrate_out = true;
+        let forward = || {
+            let mut solver = problem.tsit45_sens().unwrap();
+            let (path, ..) = solver.solve_with_sens_checkpointing(1.0, None).unwrap();
+            (path, Some(solver))
+        };
+        let (path, solver) = forward();
+        let expected = problem.esdirk34_solver_adjoint2::<LS, _>(path, solver, None);
+        let (path, solver) = forward();
+        let solver = problem.sdirk_solver_adjoint2::<LS, _>(sdirk, path, solver, None);
+        assert_eq!(stepped(solver.unwrap()), stepped(expected.unwrap()));
+        let (path, solver) = forward();
+        let expected = problem.tsit45_solver_adjoint2(path, solver, None);
+        let (path, solver) = forward();
+        let solver = problem.explicit_rk_solver_adjoint2(explicit, path, solver, None);
+        assert_eq!(stepped(solver.unwrap()), stepped(expected.unwrap()));
     }
 }
