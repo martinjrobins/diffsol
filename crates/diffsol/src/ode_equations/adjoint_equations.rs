@@ -710,10 +710,6 @@ where
         self.context.borrow().checkpointers.last().unwrap().last_t()
     }
 
-    pub fn last_h(&self) -> Option<Eqn::T> {
-        self.context.borrow().checkpointers.last().unwrap().last_h()
-    }
-
     pub(crate) fn checkpointing_len(&self) -> usize {
         self.context.borrow().checkpointers.len()
     }

@@ -6,34 +6,31 @@ use crate::{
     OdeSolverProblem, OdeSolverState,
 };
 
-/// The first step size of the backward solve: the size of the last forward step or, if there is
-/// none, the initial step size of the problem.
-fn backward_step_size<Eqn: OdeEquations>(
-    problem: &OdeSolverProblem<Eqn>,
-    last_h: Option<Eqn::T>,
-) -> Eqn::T {
-    -last_h.unwrap_or(problem.h0)
-}
-
-/// Set the initial step size of a new adjoint state, from [backward_step_size], for a solver of
-/// order `order`.
+/// Set the initial step size of a new adjoint state, for a solver of order `order`. The state has the
+/// step size `-h0`, which does not change with a fixed step size.
 fn set_step_size<Eqn, State>(
     problem: &OdeSolverProblem<Eqn>,
     state: &mut State,
-    last_h: Option<Eqn::T>,
     order: usize,
 ) -> Result<(), DiffsolError>
 where
     Eqn: OdeEquations,
     State: OdeSolverState<Eqn::V>,
 {
-    let h = backward_step_size(problem, last_h);
-    state
-        .as_mut()
-        // the heuristic works on the main state and the main tolerances, so it is the main
-        // equations that are evaluated (the augmented rhs writes one channel per batch lane)
-        .set_step_size(h, &problem.atol, problem.rtol, &problem.eqn, order);
-    state.as_mut().cap_initial_step_size(&problem.ode_options)
+    if problem.ode_options.fixed_step {
+        return Ok(());
+    }
+    let mut state = state.as_mut();
+    // the heuristic works on the main state and the main tolerances, so it is the main
+    // equations that are evaluated (the augmented rhs writes one channel per batch lane)
+    state.set_step_size(
+        -problem.h0,
+        &problem.atol,
+        problem.rtol,
+        &problem.eqn,
+        order,
+    );
+    state.cap_initial_step_size(&problem.ode_options)
 }
 
 /// The consistent state for the adjoint equations.
@@ -48,17 +45,16 @@ where
     S: OdeSolverMethod<'a, Eqn>,
     State: OdeSolverState<Eqn::V>,
 {
-    let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
+    let t = adjoint_eqn.last_t();
     let mut state = State::new_without_initialise_augmented_at(problem, adjoint_eqn, t)?;
+    *state.as_mut().h = -problem.h0;
     // with no mass matrix the new state is already consistent
     if problem.eqn.mass().is_some() {
         let mut state = state.as_mut();
-        // (the consistent derivative of the algebraic adjoint states uses the step size)
-        *state.h = backward_step_size(problem, h);
         state.set_consistent::<LS, _>(problem)?;
         state.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)?;
     }
-    set_step_size(problem, &mut state, h, order)?;
+    set_step_size(problem, &mut state, order)?;
     Ok(state)
 }
 
@@ -75,15 +71,16 @@ where
     S: OdeSolverMethod<'a, Eqn>,
     State: OdeSolverState<Eqn::V>,
 {
-    let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
+    let t = adjoint_eqn.last_t();
     let mut state =
         State::new_without_initialise_augmented2_at(problem, adjoint_eqn, adjoint2_eqn, t)?;
+    *state.as_mut().h = -problem.h0;
     if problem.eqn.mass().is_some() {
         let mut state = state.as_mut();
         state.set_consistent::<LS, _>(problem)?;
         state.set_consistent_augmented::<LS, _, _>(problem, adjoint_eqn)?;
         state.set_consistent_augmented2::<LS, _, _>(problem, adjoint2_eqn)?;
     }
-    set_step_size(problem, &mut state, h, order)?;
+    set_step_size(problem, &mut state, order)?;
     Ok(state)
 }
