@@ -38,7 +38,21 @@
 //!
 //! If the equations change at a reset, for example with [crate::OdeEquations::set_model_index], each
 //! segment of the solve between two resets needs its own solver. Solve forwards with
-//! [StepVjp::solve_soln_vjp], which returns at each root, and backwards with a [VjpPass]:
+//! [StepVjp::solve_soln_vjp], which returns at each root and applies the reset at the start of the
+//! next stage:
+//! ```ignore
+//! let mut solver = problem.bdf::<LS>()?;
+//! let mut tape = DenseVjpTape::new(&solver);
+//! while !soln.is_complete() {
+//!     solver = solver.solve_soln_vjp(&mut soln, &mut tape)?;
+//!     let Some((_, root_idx)) = tape.stop() else { break };
+//!     let state = solver.into_state();
+//!     problem.eqn_mut().set_model_index(root_idx);
+//!     solver = problem.bdf_solver::<LS>(state)?;
+//! }
+//! drop(solver); // it borrows the problem
+//! ```
+//! Then solve backwards with a [VjpPass]:
 //! ```ignore
 //! let mut pass = VjpPass::new(&problem, &tape, &dgdu_eval)?;
 //! while let Some(segment) = pass.next_segment() {
@@ -68,6 +82,7 @@ use crate::ode_solver::adjoint_reset::AdjointResetPlus;
 use crate::ode_solver::adjoint_stop::terminal_root_correction;
 use crate::ode_solver::method::write_output;
 use crate::ode_solver::sensitivities::dense_loop;
+use crate::ode_solver::sensitivities_reset::ResetEvent;
 use crate::ode_solver::solution::{Solution, SolutionMode};
 use crate::ode_solver::state::consistent_derivative_matrix;
 use crate::{
@@ -102,6 +117,9 @@ pub struct DenseVjpTape<V: Vector, S> {
     /// the steps and the resets differentiated the forward sensitivities of the states: the tape is
     /// from [crate::StepVjp2::solve_dense_vjp2_fwd] or [crate::StepVjp2::solve_soln_vjp2]
     pub(crate) with_sens: bool,
+    /// the values before the reset at the last root, which [crate::StepVjp2::solve_soln_vjp2]
+    /// applies at the start of its next stage
+    pub(crate) pending_reset: Option<ResetEvent<V>>,
 }
 
 /// A root at which a [DenseVjpTape] applied a reset or stopped.
@@ -148,6 +166,7 @@ impl<V: Vector, S: OdeSolverState<V>> DenseVjpTape<V, S> {
             records: Vec::new(),
             events: Vec::new(),
             with_sens: false,
+            pending_reset: None,
         }
     }
 
@@ -487,11 +506,12 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
     /// as [OdeSolverMethod::solve_soln], and `tape` keeps the steps for the backward pass.
     ///
     /// `soln` must come from [Solution::new_dense], and `tape` from [DenseVjpTape::new] with the
-    /// first solver. The solve returns at each root, with [Solution::stop_reason], and does not
-    /// apply the reset. If the problem has a reset and `soln` is not complete, change the equations,
-    /// apply the reset to the state, and call this with a new solver from that state and the same
-    /// `soln` and `tape`. If the problem has no reset, the solve is at its end: write the stop column
-    /// with [Solution::truncate].
+    /// first solver. The solve returns at each root, with [Solution::stop_reason] and the state before
+    /// the reset. If the problem has a reset and `soln` is not complete, change the equations and call
+    /// this with a new solver from that state (or with the same solver, if the equations do not
+    /// change), and the same `soln` and `tape`. It then applies the reset of the new equations; it is
+    /// an error if the state was changed. If the problem has no reset, the solve is at its end: write
+    /// the stop column with [Solution::truncate].
     ///
     /// After an error, `tape` must not be reused.
     fn solve_soln_vjp(
@@ -518,8 +538,20 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
         soln.ensure_ode_allocation(problem.context(), nout, nout, eqn.rhs().nstates())?;
         let (ys, u) = (&mut soln.ys, &mut soln.tmp_nout);
         let on_time = |i, t, y: &Eqn::V, _s: Option<&Eqn::V>| write_output(eqn, y, t, ys, i, u);
-        let (stop_reason, col) =
-            forward_stage(&mut self, &soln.ts, start_col, tape, false, on_time)?;
+        let (stop_reason, col) = forward_stage(
+            &mut self,
+            &soln.ts,
+            start_col,
+            tape,
+            false,
+            on_time,
+            |s, _| {
+                s.apply_reset()?;
+                // the solver was made for the state before the reset
+                s.set_state(s.state_clone());
+                Ok(())
+            },
+        )?;
         soln.stop_reason = Some(stop_reason);
         soln.mode = SolutionMode::Tevals(col);
         Ok(self)
@@ -701,8 +733,15 @@ where
     let mut tape = DenseVjpTape::new(solver);
     let mut col = 0;
     loop {
-        let (reason, next_col) =
-            forward_stage(solver, t_eval, col, &mut tape, with_sens, &mut on_time)?;
+        let (reason, next_col) = forward_stage(
+            solver,
+            t_eval,
+            col,
+            &mut tape,
+            with_sens,
+            &mut on_time,
+            &mut reset,
+        )?;
         col = next_col;
         let OdeSolverStopReason::RootFound(_, root_idx) = reason else {
             return Ok(tape);
@@ -710,9 +749,9 @@ where
         if solver.problem().eqn.reset().is_none() {
             return Ok(tape);
         }
-        // also at the last time, as in solve_dense
-        reset(solver, root_idx)?;
         if col == t_eval.len() {
+            // also at the last time, as in solve_dense
+            reset(solver, root_idx)?;
             return Ok(tape);
         }
     }
@@ -720,7 +759,8 @@ where
 
 /// Take the steps of [dense_forward_pass] from the solver's state up to the next root or the last
 /// time, and add them to `tape`. The columns before `start_col` are already on the tape. At a root,
-/// the solver is moved back to it, and a reset is not applied.
+/// the solver is moved back to it. The reset there is applied at the start of the next stage, with
+/// `reset(solver, root_idx)`.
 ///
 /// Returns the stop reason and the first column that was not reached (the stop column at a stop).
 pub(crate) fn forward_stage<'a, Eqn, S>(
@@ -730,6 +770,7 @@ pub(crate) fn forward_stage<'a, Eqn, S>(
     tape: &mut DenseVjpTape<Eqn::V, S::State>,
     with_sens: bool,
     mut on_time: impl FnMut(usize, Eqn::T, &Eqn::V, Option<&Eqn::V>),
+    reset: impl FnOnce(&mut S, usize) -> Result<(), DiffsolError>,
 ) -> Result<(OdeSolverStopReason<Eqn::T>, usize), DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
@@ -786,6 +827,19 @@ where
         ..
     } = tape;
     if let Some(event) = events.last_mut().filter(|event| event.plus.is_none()) {
+        let (state, minus) = (solver.state(), event.minus.as_ref());
+        let differs = |a: &Eqn::V, b: &Eqn::V| {
+            let mut d = a.clone();
+            d -= b;
+            d.norm(2) != Eqn::T::zero()
+        };
+        if differs(state.y, minus.y) || (with_sens && differs(state.s, minus.s)) {
+            return Err(ode_solver_error!(
+                Other,
+                "the state changed after the last stage: the next stage applies the reset, so do not apply it to the state"
+            ));
+        }
+        reset(solver, event.root_idx)?;
         event.plus = Some(solver.state_clone());
     }
 
@@ -3080,7 +3134,8 @@ mod tests {
         fn staged_matches_one_solver() {
             use crate::OdeSolverMethod;
             macro_rules! staged {
-                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $from_state:ident, $t_eval:expr;)+) => {$({
+                ($($d:ty, $solver:ident $(::<$ls:ty>)?, $from_state:ident, $t_eval:expr;)+) => {$(
+                  for new_solver in [true, false] {
                     let what = concat!(stringify!($d), " ", stringify!($solver));
                     let problem = problem::<$d>(&P);
                     let mut full = problem.$solver$(::<$ls>)?().unwrap();
@@ -3089,18 +3144,18 @@ mod tests {
                     let mut soln = Solution::new_dense($t_eval.to_vec()).unwrap();
                     let mut solver = problem.$solver$(::<$ls>)?().unwrap();
                     let mut tape = DenseVjpTape::new(&solver);
-                    loop {
+                    while !soln.is_complete() {
                         solver = solver.solve_soln_vjp(&mut soln, &mut tape).unwrap();
-                        if soln.is_complete() {
+                        if tape.stop().is_none() {
                             break;
                         }
                         if problem.eqn.reset().is_none() {
                             soln.truncate(&problem, solver.state()).unwrap();
                             break;
                         }
-                        let mut state = solver.into_state();
-                        state.as_mut().apply_reset_with_mass::<LS, _>(&problem).unwrap();
-                        solver = problem.$from_state$(::<$ls>)?(state).unwrap();
+                        if new_solver {
+                            solver = problem.$from_state$(::<$ls>)?(solver.into_state()).unwrap();
+                        }
                     }
                     assert_eq!(soln.ts, full_tape.t_eval(), "{what}");
                     assert_eq!(tape.t_eval(), full_tape.t_eval(), "{what}");
@@ -3130,7 +3185,8 @@ mod tests {
                         let grad = pass.into_gradient().unwrap();
                         assert_close(&grad.clone_as_vec(), &expected.clone_as_vec(), rtol, what);
                     }
-                })+};
+                  }
+                )+};
             }
             staged! {
                 LogisticReset, bdf::<LS>, bdf_solver, RESET_T_EVAL;
@@ -3146,6 +3202,7 @@ mod tests {
 
         #[test]
         fn staged_misuse_is_an_error() {
+            use crate::OdeSolverMethod;
             fn check_err<T>(result: Result<T, crate::error::DiffsolError>, expected: &str) {
                 let err = result.err().expect(expected).to_string();
                 assert!(err.contains(expected), "{err}");
@@ -3175,6 +3232,17 @@ mod tests {
             check_err(
                 solver.solve_soln_vjp(&mut other, &mut tape),
                 "end of the tape",
+            );
+
+            // a reset applied by the caller
+            let mut soln = Solution::new_dense(RESET_T_EVAL.to_vec()).unwrap();
+            let solver = reset.tsit45().unwrap();
+            let mut tape = DenseVjpTape::new(&solver);
+            let mut solver = solver.solve_soln_vjp(&mut soln, &mut tape).unwrap();
+            solver.apply_reset().unwrap();
+            check_err(
+                solver.solve_soln_vjp(&mut soln, &mut tape),
+                "do not apply it",
             );
 
             // a stage after a stop

@@ -156,7 +156,7 @@ The discrete adjoint does the same as `solve_dense` when it finds a root:
 
 The time of a root changes with the parameters, and the gradient includes this change. For this, the backwards pass uses the formula of the exact problem, the same as the forward sensitivities. Thus, with root events, the gradient agrees with the forward sensitivities, but with finite differences of the solve only to the solver tolerances.
 
-If the equations change at a reset (for example with `set_model_index`), each segment between two resets needs its own solver. Solve forwards with `solve_soln_vjp`, which returns at each root so that you can change the equations and apply the reset. Then go back through the segments with a `VjpPass` and `solve_dense_vjp_bkwd_segment`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad/index.html) shows the loop.
+If the equations change at a reset (for example with `set_model_index`), each segment between two resets needs its own solver. Solve forwards with `solve_soln_vjp`, which returns at each root so that you can change the equations. Do not apply the reset: the next call does this, with the new equations. Then go back through the segments with a `VjpPass` and `solve_dense_vjp_bkwd_segment`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad/index.html) shows the loop.
 
 ### Hessian-vector products
 
@@ -166,7 +166,7 @@ The [`solve_dense_vjp2`](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_
 
 These methods do the same as `solve_dense_vjp` at [root events](#root-events): they go through resets, or stop at a root with a stop column. The Hessian-vector products include the change of the root time with the parameters, and agree with the second-order forward sensitivities. In the stop column, `du_i` also includes the change of the stop time.
 
-If the equations change at a reset, use `solve_soln_vjp2` for each segment of the forward solve, and a `VjpPass2` with `solve_dense_vjp2_bkwd_segment` for the backwards pass. Between two forward segments, apply the reset to the state and also to its sensitivities: call `reset_event_sens`, change the equations, and then call `apply_reset_event_with_sens_mass`. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/index.html) shows both loops.
+If the equations change at a reset, use `solve_soln_vjp2` for each segment of the forward solve, and a `VjpPass2` with `solve_dense_vjp2_bkwd_segment` for the backwards pass. Between two segments, only change the equations: the next call of `solve_soln_vjp2` applies the reset to the state and to its sensitivities. The [module documentation](https://docs.rs/diffsol/latest/diffsol/ode_solver/step_ad2/index.html) shows both loops.
 
 ### Limits
 

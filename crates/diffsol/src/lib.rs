@@ -256,9 +256,8 @@
 //! [SensitivitiesOdeSolverMethod::solve_soln_with_sens_checkpointing] for the second order.
 //!
 //! The table is for the continuous adjoint. With the discrete adjoint ([StepVjp] and [StepVjp2]),
-//! [VjpPass] and [VjpPass2] do both stages of the adjoint jump. You change the equations between two
-//! segments, and apply only the forward jump: that of the state for [StepVjp::solve_soln_vjp], and
-//! also that of the first-order sensitivities for [StepVjp2::solve_soln_vjp2].
+//! [StepVjp::solve_soln_vjp] and [StepVjp2::solve_soln_vjp2] do the forward jump, and [VjpPass] and
+//! [VjpPass2] do both stages of the adjoint jump. You only change the equations between two segments.
 //!
 //! ## Nonlinear and linear solvers
 //!

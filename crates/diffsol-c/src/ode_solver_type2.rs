@@ -64,27 +64,6 @@ where
     Ok(soln)
 }
 
-/// Apply the reset at the root `root_idx` to `state` and its first-order sensitivities, and change
-/// the model of `problem` to the one after the reset.
-fn apply_reset_with_sens<M, Eqn, LS, S>(
-    problem: &mut OdeSolverProblem<Eqn>,
-    state: &mut S,
-    root_idx: usize,
-) -> Result<(), DiffsolError>
-where
-    M: Matrix<T: Scalar> + DefaultSolver,
-    M::V: DefaultDenseMatrix,
-    LS: LinearSolver<M>,
-    Eqn: OdeEquationsImplicitSecondOrderAdjoint<M = M, T = M::T, V = M::V, C = M::C>,
-    S: OdeSolverState<M::V>,
-{
-    let event = state.as_mut().reset_event_sens(problem, root_idx)?;
-    problem.eqn.set_model_index(root_idx);
-    state
-        .as_mut()
-        .apply_reset_event_with_sens_mass::<LS, _>(problem, event)
-}
-
 /// The forward pass of the adjoint: solve with the first-order sensitivities, and keep
 /// checkpoints of the solution and the sensitivities. `soln` gets only the solution.
 #[allow(clippy::type_complexity)]
@@ -111,7 +90,11 @@ where
             break;
         }
         let mut state = solver.into_state();
-        apply_reset_with_sens::<M, Eqn, LS, _>(problem, &mut state, root_idx)?;
+        let event = state.as_mut().reset_event_sens(problem, root_idx)?;
+        problem.eqn.set_model_index(root_idx);
+        state
+            .as_mut()
+            .apply_reset_event_with_sens_mass::<LS, _>(problem, event)?;
         solver = Tag::solver_sens_with_state::<LS>(problem, state)?;
     }
     Ok((soln, path))
@@ -280,8 +263,8 @@ where
             soln.truncate_sens(problem, solver.state())?;
             break;
         }
-        let mut state = solver.into_state();
-        apply_reset_with_sens::<M, Eqn, LS, _>(problem, &mut state, root_idx)?;
+        let state = solver.into_state();
+        problem.eqn.set_model_index(root_idx);
         solver = Tag::solver_vjp2_with_state::<LS>(problem, state)?;
     }
     let payload = Vjp2Payload {

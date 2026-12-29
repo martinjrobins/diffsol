@@ -215,6 +215,7 @@ where
 
 /// The second derivative of the time `τ(p)` of a root, on the pair lanes of [Sens2Lanes]. The
 /// second-order corrections at a reset and at a stop both use it.
+#[derive(Clone)]
 pub(crate) struct Sens2Event<V: Vector> {
     /// the state parts `s_k + f τ_k` and `s_l + f τ_l` of the directions with time `ξ_k`, `ξ_l`
     pub(crate) y1: V,

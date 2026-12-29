@@ -480,10 +480,16 @@ where
     let mut solver = Tag::solver_vjp::<LS>(problem)?;
     let mut tape = DenseVjpTape::new(&solver);
     while !soln.is_complete() {
-        let mut state = solver.solve_soln_vjp(&mut soln, &mut tape)?.into_state();
-        if !continue_after_root(problem, &mut soln, &mut state)? {
+        solver = solver.solve_soln_vjp(&mut soln, &mut tape)?;
+        let Some(root_idx) = pending_root(&soln) else {
+            continue;
+        };
+        if problem.eqn.reset().is_none() {
+            soln.truncate(problem, solver.state())?;
             break;
         }
+        let state = solver.into_state();
+        problem.eqn.set_model_index(root_idx);
         solver = Tag::solver_vjp_with_state::<LS>(problem, state)?;
     }
     let checkpoint =
