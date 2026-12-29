@@ -16,13 +16,14 @@ use crate::{
     error::DiffsolRtError, linear_solver_type::LinearSolverType, ode_solver_type::OdeSolverType,
 };
 
-/// The typed data of a [Checkpoint]. The equations and the solver tag of the forward pass are
-/// part of the type, so only a backward pass with the same types can read it.
-pub(crate) struct CheckpointData<Eqn: OdeEquations, Tag, P> {
+/// The typed data of a [Checkpoint]. The equations of the forward pass and the payload (with the
+/// state of its solver) are part of the type, so only a backward pass with the same types can read
+/// it. Methods can have the same state, so the backward pass must use [Checkpoint::method].
+pub(crate) struct CheckpointData<Eqn: OdeEquations, P> {
     /// the parameters of all the lanes
     pub(crate) params: Eqn::V,
     pub(crate) payload: P,
-    _types: PhantomData<fn() -> (Eqn, Tag)>,
+    _eqn: PhantomData<fn() -> Eqn>,
 }
 
 /// The checkpoint of a forward pass.
@@ -35,9 +36,9 @@ pub(crate) struct Checkpoint {
 }
 
 impl Checkpoint {
-    /// The checkpoint of a forward pass of the equations `Eqn` with the solver `Tag`, which is the
-    /// solver for `method`. `nt` is the number of times of its solution.
-    pub(crate) fn new<Eqn, Tag, P>(
+    /// The checkpoint of a forward pass of the equations `Eqn` with the solver for
+    /// `method`. `nt` is the number of times of its solution.
+    pub(crate) fn new<Eqn, P>(
         params: Eqn::V,
         payload: P,
         nt: usize,
@@ -46,13 +47,12 @@ impl Checkpoint {
     ) -> Self
     where
         Eqn: OdeEquations<V: Send> + 'static,
-        Tag: 'static,
         P: Send + 'static,
     {
-        let data = CheckpointData::<Eqn, Tag, P> {
+        let data = CheckpointData::<Eqn, P> {
             params,
             payload,
-            _types: PhantomData,
+            _eqn: PhantomData,
         };
         Self {
             method,
@@ -78,10 +78,9 @@ impl Checkpoint {
     }
 
     /// The data, if the types are those of the forward pass.
-    pub(crate) fn data<Eqn, Tag, P>(&self) -> Result<&CheckpointData<Eqn, Tag, P>, DiffsolError>
+    pub(crate) fn data<Eqn, P>(&self) -> Result<&CheckpointData<Eqn, P>, DiffsolError>
     where
         Eqn: OdeEquations + 'static,
-        Tag: 'static,
         P: 'static,
     {
         self.data.downcast_ref().ok_or_else(|| {

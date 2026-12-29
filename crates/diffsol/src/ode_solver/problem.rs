@@ -3,12 +3,12 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     error::DiffsolError, vector::Vector, Adjoint2Equations, AdjointContext, AdjointEquations,
-    AugmentedOdeEquations, AugmentedOdeEquationsImplicit, BacktrackingLineSearch, Bdf, BdfState,
-    CheckpointingPath, Context, DefaultDenseMatrix, DenseMatrix, ExplicitRk, LinearSolver,
-    MatrixRef, OdeEquations, OdeEquationsAdjoint, OdeEquationsImplicit,
-    OdeEquationsImplicitAdjoint, OdeEquationsImplicitHessian,
-    OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens, OdeSolverMethod,
-    OdeSolverState, Op, RkState, Scalar, Sdirk, Sens2Equations, SensEquations, Tableau, VectorRef,
+    BacktrackingLineSearch, Bdf, BdfMethod, BdfState, CheckpointingPath, Context,
+    DefaultDenseMatrix, ExplicitRk, ExplicitRkMethod, LinearSolver, MatrixRef, OdeEquations,
+    OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
+    OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
+    OdeMethod, OdeMethodAdjoint, OdeMethodAdjoint2, OdeMethodSens, OdeMethodSens2, OdeSolverMethod,
+    Op, RkState, Scalar, Sdirk, SdirkMethod, Sens2Equations, SensEquations, Tableau, VectorRef,
 };
 
 /// Options for the initial condition solver used to find consistent initial conditions
@@ -294,10 +294,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicit,
         {
-            self.sdirk_solver(
-                state,
-                Tableau::<Eqn::T>::$tableau(),
-            )
+            SdirkMethod::<LS, _>::$tableau().solver_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with forward sensitivities, given the initial state.\n\n",
@@ -319,10 +316,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            self.sdirk_solver_sens(
-                state,
-                Tableau::<Eqn::T>::$tableau(),
-            )
+            SdirkMethod::<LS, _>::$tableau().solver_sens_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for adjoint sensitivity analysis.\n\n",
@@ -349,12 +343,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            self.sdirk_solver_adjoint(
-                Tableau::<Eqn::T>::$tableau(),
-                checkpointer,
-                solver,
-                nout_override,
-            )
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint(self, checkpointer, solver, nout_override)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK adjoint initial state.")]
@@ -365,10 +354,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            self.sdirk_state_adjoint::<LS, _>(
-                Tableau::<Eqn::T>::$tableau(),
-                adjoint_eqn,
-            )
+            SdirkMethod::<LS, _>::$tableau().state_adjoint(self, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK adjoint solver instance from an existing state.")]
@@ -387,11 +373,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitAdjoint,
         {
-            self.sdirk_solver_adjoint_from_state(
-                Tableau::<Eqn::T>::$tableau(),
-                state,
-                adjoint_eqn,
-            )
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint_from_state(self, state, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with a consistent initial state.\n\n",
@@ -406,10 +388,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicit,
         {
-            let tableau =
-                Tableau::<Eqn::T>::$tableau();
-            let state = self.rk_state_and_consistent::<LS>(&tableau)?;
-            self.sdirk_solver(state, tableau)
+            SdirkMethod::<LS, _>::$tableau().solver(self)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with forward sensitivities and consistent initial state.\n\n",
@@ -429,10 +408,7 @@ macro_rules! sdirk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            let tableau =
-                Tableau::<Eqn::T>::$tableau();
-            let state = self.rk_state_sens_and_consistent::<LS>(&tableau)?;
-            self.sdirk_solver_sens(state, tableau)
+            SdirkMethod::<LS, _>::$tableau().solver_sens(self)
         }
     };
 }
@@ -452,10 +428,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquations,
         {
-            self.explicit_rk_solver(
-                state,
-                Tableau::<Eqn::T>::$tableau(),
-            )
+            ExplicitRkMethod::$tableau().solver_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance with forward sensitivities, given the initial state.\n\n",
@@ -475,10 +448,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            self.explicit_rk_solver_sens(
-                state,
-                Tableau::<Eqn::T>::$tableau(),
-            )
+            ExplicitRkMethod::$tableau().solver_sens_from_state(self, state)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance for adjoint sensitivity analysis.\n\n",
@@ -502,14 +472,9 @@ macro_rules! rk_solver_from_tableau {
             DiffsolError,
         >
         where
-            Eqn: OdeEquationsAdjoint,
+            Eqn: OdeEquationsImplicitAdjoint,
         {
-            self.explicit_rk_solver_adjoint(
-                Tableau::<Eqn::T>::$tableau(),
-                checkpointer,
-                solver,
-                nout_override,
-            )
+            ExplicitRkMethod::$tableau().solver_adjoint(self, checkpointer, solver, nout_override)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta adjoint initial state.")]
@@ -518,12 +483,9 @@ macro_rules! rk_solver_from_tableau {
             adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
         ) -> Result<RkState<Eqn::V>, DiffsolError>
         where
-            Eqn: OdeEquationsAdjoint,
+            Eqn: OdeEquationsImplicitAdjoint,
         {
-            self.explicit_rk_state_adjoint(
-                Tableau::<Eqn::T>::$tableau(),
-                adjoint_eqn,
-            )
+            ExplicitRkMethod::$tableau().state_adjoint(self, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta adjoint solver instance from an existing state.")]
@@ -536,13 +498,9 @@ macro_rules! rk_solver_from_tableau {
             DiffsolError,
         >
         where
-            Eqn: OdeEquationsAdjoint,
+            Eqn: OdeEquationsImplicitAdjoint,
         {
-            self.explicit_rk_solver_adjoint_from_state(
-                Tableau::<Eqn::T>::$tableau(),
-                state,
-                adjoint_eqn,
-            )
+            ExplicitRkMethod::$tableau().solver_adjoint_from_state(self, state, adjoint_eqn)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance with initial state.\n\n",
@@ -554,10 +512,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquations,
         {
-            let tableau =
-                Tableau::<Eqn::T>::$tableau();
-            let state = self.rk_state(&tableau)?;
-            self.explicit_rk_solver(state, tableau)
+            ExplicitRkMethod::$tableau().solver(self)
         }
 
         #[doc = concat!("Create a new ", stringify!($tableau), " explicit Runge-Kutta solver instance with forward sensitivities.\n\n",
@@ -574,10 +529,7 @@ macro_rules! rk_solver_from_tableau {
         where
             Eqn: OdeEquationsImplicitSens,
         {
-            let tableau =
-                Tableau::<Eqn::T>::$tableau();
-            let state = self.rk_state_sens(&tableau)?;
-            self.explicit_rk_solver_sens(state, tableau)
+            ExplicitRkMethod::$tableau().solver_sens(self)
         }
     };
 }
@@ -708,889 +660,7 @@ where
 
 impl<Eqn> OdeSolverProblem<Eqn>
 where
-    Eqn: OdeEquations,
-    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
-    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
-    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
-{
-    /// Create a new state for the Bdf solver. This will provide a consistent initial state,
-    /// so might require solving a nonlinear system if a mass matrix is present.
-    pub fn bdf_state<LS: LinearSolver<Eqn::M>>(&self) -> Result<BdfState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        BdfState::new_and_consistent::<LS, Eqn>(self, 1)
-    }
-
-    /// Create a new state for the Bdf solver with sensitivities. This will provide a consistent initial state,
-    /// so might require solving a nonlinear system if a mass matrix is present.
-    pub fn bdf_state_sens<LS: LinearSolver<Eqn::M>>(&self) -> Result<BdfState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        BdfState::new_with_sensitivities_and_consistent::<LS, Eqn>(self, 1)
-    }
-
-    /// Create a new BDF solver instance for the problem with the given initial state.
-    ///
-    /// This method creates a BDF solver with a Newton nonlinear solver using the specified
-    /// linear solver type. The state must be provided and should typically be created using
-    /// [`Self::bdf_state`], which ensures consistency for problems with mass matrices.
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type used in the Newton solver
-    ///
-    /// # Arguments
-    /// - `state`: The initial state for the solver
-    ///
-    /// # Returns
-    /// A BDF solver instance configured for this problem
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_solver<LS: LinearSolver<Eqn::M>>(
-        &self,
-        state: BdfState<Eqn::V>,
-    ) -> Result<Bdf<'_, Eqn, LS>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        Bdf::new(self, state, LS::default())
-    }
-
-    /// Create a new BDF solver instance for the problem. This will create a consistent initial state,
-    /// so might require solving a nonlinear system if a mass matrix is present.
-    ///
-    /// This is a convenience method that combines [`Self::bdf_state`] and [`Self::bdf_solver`].
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type used in the Newton solver
-    ///
-    /// # Returns
-    /// A BDF solver instance configured for this problem with a consistent initial state
-    #[allow(clippy::type_complexity)]
-    pub fn bdf<LS: LinearSolver<Eqn::M>>(&self) -> Result<Bdf<'_, Eqn, LS>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        let state = self.bdf_state::<LS>()?;
-        self.bdf_solver(state)
-    }
-
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn bdf_solver_aug<
-        LS: LinearSolver<Eqn::M>,
-        Aug: AugmentedOdeEquationsImplicit<Eqn>,
-    >(
-        &self,
-        state: BdfState<Eqn::V>,
-        aug_eqn: Aug,
-    ) -> Result<Bdf<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, Aug>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        Bdf::new_augmented(state, self, aug_eqn, LS::default())
-    }
-
-    /// Create a new BDF solver instance for the backwards solve for the adjoint equations. This requires
-    /// a checkpointer to provide the forward solution during the backward solve.
-    ///
-    /// If you are computing adjoint sensitivites of the continuous integral of the outputs, the number
-    /// of output equations are taken from the equations being solved. If you are computing adjoint sensitivities
-    /// for a discrete sum of outputs not in your equations, you must override the number of outputs via `nout_override`.
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type used in the Newton solver
-    /// - `S`: The forward solver method type used for checkpointing (this can be auto-deduced from the `checkpointer`)
-    ///
-    /// # Arguments
-    /// - `checkpointer`: The checkpointing path containing the forward solution segments
-    /// - `nout_override`: Optional override for the number of output equations
-    ///
-    /// # Returns
-    /// An initial BDF state configured for adjoint sensitivity analysis
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_state_adjoint<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
-        &'a self,
-        augmented_eqn: &mut AdjointEquations<'a, Eqn, S>,
-    ) -> Result<BdfState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitAdjoint,
-    {
-        let h = augmented_eqn.last_h();
-        let t = augmented_eqn.last_t();
-        let mut state = BdfState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        // no forward step -> use the negative of the problem's initial step size
-        *state.as_mut().h = -h.unwrap_or(self.h0);
-        // with no mass matrix the new state is already consistent
-        if self.eqn.mass().is_some() {
-            state.as_mut().set_consistent::<LS, _>(self)?;
-            state
-                .as_mut()
-                .set_consistent_augmented::<LS, _, _>(self, augmented_eqn)?;
-        }
-        let h = state.h;
-        let atol = &self.atol;
-        let rtol = self.rtol;
-        state
-            .as_mut()
-            // the heuristic works on the main state and the main tolerances, so it is the main
-            // equations that are evaluated (the augmented rhs writes one channel per batch lane)
-            .set_step_size(h, atol, rtol, &self.eqn, 1);
-        state.as_mut().cap_initial_step_size(&self.ode_options)?;
-
-        Ok(state)
-    }
-
-    /// Create a new BDF solver instance for the backwards solve for the adjoint equations, using
-    /// a caller-supplied state.
-    ///
-    /// The state must be consistent with the equations, as for [Self::bdf_solver]. A state from
-    /// [Self::bdf_state_adjoint] is consistent. If you change the state (for example with
-    /// [crate::StateRefMut::apply_reset_with_adjoint]), call [crate::StateRefMut::set_consistent]
-    /// and then [crate::StateRefMut::set_consistent_augmented] with `augmented_eqn` first.
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_solver_adjoint_from_state<
-        'a,
-        LS: LinearSolver<Eqn::M>,
-        S: OdeSolverMethod<'a, Eqn>,
-    >(
-        &'a self,
-        state: BdfState<Eqn::V>,
-        augmented_eqn: AdjointEquations<'a, Eqn, S>,
-    ) -> Result<
-        Bdf<'a, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, AdjointEquations<'a, Eqn, S>>,
-        DiffsolError,
-    >
-    where
-        Eqn: OdeEquationsImplicitAdjoint,
-    {
-        Bdf::new_augmented(state, self, augmented_eqn, LS::default())
-    }
-
-    /// Create a new BDF solver instance for the backwards solve for the adjoint equations.
-    ///
-    /// This method creates a solver for the backward adjoint equations using BDF and requires
-    /// a checkpointer to provide the forward solution during the backward solve.
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type used in the Newton solver
-    /// - `S`: The forward solver method type used for checkpointing
-    ///
-    /// # Arguments
-    /// - `checkpointer`: The checkpointing path containing the stored forward solution segments and interpolation data across reset events
-    /// - `solver`: Optional replay solver used to rebuild checkpoint interpolation segments when interpolation leaves the current segment. This may be `None` only when the existing checkpoint segments already cover all required interpolation times
-    /// - `nout_override`: Optional override for the number of adjoint output equations. Use this when the backward solve should track a different output dimension than `eqn.nout()`
-    ///
-    /// # Returns
-    /// A BDF solver instance configured for adjoint sensitivity analysis
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_solver_adjoint<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
-        &'a self,
-        checkpointer: CheckpointingPath<Eqn, S::State>,
-        solver: Option<S>,
-        nout_override: Option<usize>,
-    ) -> Result<
-        Bdf<'a, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, AdjointEquations<'a, Eqn, S>>,
-        DiffsolError,
-    >
-    where
-        Eqn: OdeEquationsImplicitAdjoint,
-    {
-        let mut augmented_eqn = self.adjoint_equations(checkpointer, solver, nout_override)?;
-        let state = self.bdf_state_adjoint::<LS, _>(&mut augmented_eqn)?;
-        self.bdf_solver_adjoint_from_state::<LS, _>(state, augmented_eqn)
-    }
-
-    /// Create a new BDF solver instance for the problem with forward sensitivities, given the initial state.
-    ///
-    /// This method creates a BDF solver that simultaneously solves the state equations and the
-    /// forward sensitivity equations with respect to the parameters.
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type used in the Newton solver
-    ///
-    /// # Arguments
-    /// - `state`: The initial state for the solver (including sensitivities)
-    ///
-    /// # Returns
-    /// A BDF solver instance configured for forward sensitivity analysis
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_solver_sens<LS: LinearSolver<Eqn::M>>(
-        &self,
-        state: BdfState<Eqn::V>,
-    ) -> Result<
-        Bdf<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>>,
-        DiffsolError,
-    >
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        let sens_eqn = SensEquations::new(self)?;
-        self.bdf_solver_aug(state, sens_eqn)
-    }
-
-    /// Create a new BDF solver instance for the problem with forward sensitivities. This will create
-    /// a consistent initial state, so might require solving a nonlinear system if a mass matrix is present.
-    ///
-    /// This is a convenience method that combines [`Self::bdf_state_sens`] and [`Self::bdf_solver_sens`].
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type used in the Newton solver
-    ///
-    /// # Returns
-    /// A BDF solver instance configured for forward sensitivity analysis with a consistent initial state
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_sens<LS: LinearSolver<Eqn::M>>(
-        &self,
-    ) -> Result<
-        Bdf<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>>,
-        DiffsolError,
-    >
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        let state = self.bdf_state_sens::<LS>()?;
-        self.bdf_solver_sens(state)
-    }
-
-    /// Create a new state for the Runge-Kutta solvers (explict or implicit).
-    /// Note: This function will not provide a consistent initial state for
-    /// problems with a mass matrix, for this case please use [Self::rk_state_and_consistent]
-    /// or initialise the state manually.
-    ///
-    /// Note that in-built tableaus (e.g. TR-BDF2, ESDIRK34) have their own methods, so
-    /// only use this method for custom tableaus.
-    pub fn rk_state(&self, tableau: &Tableau<Eqn::T>) -> Result<RkState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquations,
-    {
-        RkState::new(self, tableau.order())
-    }
-
-    /// Create a new state for the Runge-Kutta solvers (explict or implicit). This will provide
-    /// a consistent initial state for problems with a mass matrix, so might require solving
-    /// a nonlinear system if a mass matrix is present.
-    pub fn rk_state_and_consistent<LS: LinearSolver<Eqn::M>>(
-        &self,
-        tableau: &Tableau<Eqn::T>,
-    ) -> Result<RkState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        RkState::new_and_consistent::<LS, _>(self, tableau.order())
-    }
-
-    /// Create a new state for the Runge-Kutta solvers with sensitivities. Note: This function will not
-    /// provide a consistent initial state for problems with a mass matrix, for this case please use
-    /// [Self::rk_state_sens_and_consistent] or initialise the state manually.
-    pub fn rk_state_sens(&self, tableau: &Tableau<Eqn::T>) -> Result<RkState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        RkState::new_with_sensitivities(self, tableau.order())
-    }
-
-    /// Create a new state for the Runge-Kutta solvers with sensitivities. This will provide
-    /// a consistent initial state for problems with a mass matrix, so might require solving
-    /// a nonlinear system if a mass matrix is present.
-    pub fn rk_state_sens_and_consistent<LS: LinearSolver<Eqn::M>>(
-        &self,
-        tableau: &Tableau<Eqn::T>,
-    ) -> Result<RkState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        RkState::new_with_sensitivities_and_consistent::<LS, _>(self, tableau.order())
-    }
-
-    /// Create a new SDIRK (Singly Diagonally Implicit Runge-Kutta) solver instance with a custom tableau.
-    ///
-    /// This method creates an SDIRK solver using the provided Butcher tableau. For built-in tableaus
-    /// like TR-BDF2 or ESDIRK34, use the specialized methods [`Self::tr_bdf2_solver`] or [`Self::esdirk34_solver`].
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type
-    /// - `DM`: The dense matrix type used for the solver's internal stage differences
-    ///
-    /// # Arguments
-    /// - `state`: The initial state for the solver
-    /// - `tableau`: The Butcher tableau defining the SDIRK method
-    ///
-    /// # Returns
-    /// An SDIRK solver instance configured for this problem
-    pub fn sdirk_solver<
-        LS: LinearSolver<Eqn::M>,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-    >(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-    ) -> Result<Sdirk<'_, Eqn, LS, DM>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        let linear_solver = LS::default();
-        Sdirk::new(self, state, tableau, linear_solver)
-    }
-
-    pub(crate) fn sdirk_solver_aug<
-        LS: LinearSolver<Eqn::M>,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-        Aug: AugmentedOdeEquationsImplicit<Eqn>,
-    >(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-        aug_eqn: Aug,
-    ) -> Result<Sdirk<'_, Eqn, LS, DM, Aug>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicit,
-    {
-        Sdirk::new_augmented(self, state, tableau, LS::default(), aug_eqn)
-    }
-
-    pub(crate) fn sdirk_solver_adjoint<
-        'a,
-        LS: LinearSolver<Eqn::M>,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-        S: OdeSolverMethod<'a, Eqn>,
-    >(
-        &'a self,
-        tableau: Tableau<Eqn::T>,
-        checkpointer: CheckpointingPath<Eqn, S::State>,
-        solver: Option<S>,
-        nout_override: Option<usize>,
-    ) -> Result<Sdirk<'a, Eqn, LS, DM, AdjointEquations<'a, Eqn, S>>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitAdjoint,
-    {
-        let mut augmented_eqn = self.adjoint_equations(checkpointer, solver, nout_override)?;
-        let state = self.sdirk_state_adjoint::<LS, _>(tableau, &mut augmented_eqn)?;
-        // the solver's stage differences are allocated with its own matrix type
-        let state = RkState::new_from_common(state.into_common());
-        self.sdirk_solver_adjoint_from_state::<LS, DM, _>(tableau, state, augmented_eqn)
-    }
-
-    pub(crate) fn sdirk_state_adjoint<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
-        &'a self,
-        tableau: Tableau<Eqn::T>,
-        augmented_eqn: &mut AdjointEquations<'a, Eqn, S>,
-    ) -> Result<RkState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitAdjoint,
-    {
-        let t = augmented_eqn.last_t();
-        let h = augmented_eqn.last_h();
-        let mut state = RkState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        // no forward step -> use the negative of the problem's initial step size
-        *state.as_mut().h = -h.unwrap_or(self.h0);
-        // with no mass matrix the new state is already consistent
-        if self.eqn.mass().is_some() {
-            state.as_mut().set_consistent::<LS, _>(self)?;
-            state
-                .as_mut()
-                .set_consistent_augmented::<LS, _, _>(self, augmented_eqn)?;
-        }
-        let h = state.h;
-        let atol = &self.atol;
-        let rtol = self.rtol;
-        state
-            .as_mut()
-            // see the comment in `bdf_state_adjoint`
-            .set_step_size(h, atol, rtol, &self.eqn, tableau.order());
-        state.as_mut().cap_initial_step_size(&self.ode_options)?;
-        Ok(state)
-    }
-
-    pub(crate) fn sdirk_solver_adjoint_from_state<
-        'a,
-        LS: LinearSolver<Eqn::M>,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-        S: OdeSolverMethod<'a, Eqn>,
-    >(
-        &'a self,
-        tableau: Tableau<Eqn::T>,
-        state: RkState<Eqn::V, DM>,
-        augmented_eqn: AdjointEquations<'a, Eqn, S>,
-    ) -> Result<Sdirk<'a, Eqn, LS, DM, AdjointEquations<'a, Eqn, S>>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitAdjoint,
-    {
-        Sdirk::new_augmented(self, state, tableau, LS::default(), augmented_eqn)
-    }
-
-    /// Create a new SDIRK solver instance with forward sensitivities using a custom tableau.
-    ///
-    /// This method creates an SDIRK solver that simultaneously solves the state equations and the
-    /// forward sensitivity equations. For built-in tableaus, use specialized methods like
-    /// [`Self::tr_bdf2_solver_sens`] or [`Self::esdirk34_solver_sens`].
-    ///
-    /// # Type Parameters
-    /// - `LS`: The linear solver type
-    /// - `DM`: The dense matrix type used for the solver's internal stage differences
-    ///
-    /// # Arguments
-    /// - `state`: The initial state for the solver (including sensitivities)
-    /// - `tableau`: The Butcher tableau defining the SDIRK method
-    ///
-    /// # Returns
-    /// An SDIRK solver instance configured for forward sensitivity analysis
-    pub fn sdirk_solver_sens<
-        LS: LinearSolver<Eqn::M>,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-    >(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-    ) -> Result<Sdirk<'_, Eqn, LS, DM, SensEquations<'_, Eqn>>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        let sens_eqn = SensEquations::new(self)?;
-        self.sdirk_solver_aug::<LS, DM, _>(state, tableau, sens_eqn)
-    }
-
-    sdirk_solver_from_tableau!(
-        tr_bdf2,
-        tr_bdf2_sens,
-        tr_bdf2_solver,
-        tr_bdf2_solver_sens,
-        tr_bdf2_state_adjoint,
-        tr_bdf2_solver_adjoint,
-        tr_bdf2_solver_adjoint_from_state,
-        tr_bdf2
-    );
-    sdirk_solver_from_tableau!(
-        esdirk34,
-        esdirk34_sens,
-        esdirk34_solver,
-        esdirk34_solver_sens,
-        esdirk34_state_adjoint,
-        esdirk34_solver_adjoint,
-        esdirk34_solver_adjoint_from_state,
-        esdirk34
-    );
-
-    /// Create a new explicit Runge-Kutta solver instance with a custom tableau.
-    ///
-    /// This method creates an explicit RK solver using the provided Butcher tableau. For built-in
-    /// tableaus like Tsitouras 4(5), use the specialized method [`Self::tsit45_solver`].
-    ///
-    /// # Type Parameters
-    /// - `DM`: The dense matrix type used for the solver's internal stage differences
-    ///
-    /// # Arguments
-    /// - `state`: The initial state for the solver
-    /// - `tableau`: The Butcher tableau defining the explicit RK method
-    ///
-    /// # Returns
-    /// An explicit RK solver instance configured for this problem
-    pub fn explicit_rk_solver<DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>>(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-    ) -> Result<ExplicitRk<'_, Eqn, DM>, DiffsolError>
-    where
-        Eqn: OdeEquations,
-    {
-        ExplicitRk::new(self, state, tableau)
-    }
-
-    pub(crate) fn explicit_rk_solver_aug<
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-        Aug: AugmentedOdeEquations<Eqn>,
-    >(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-        aug_eqn: Aug,
-    ) -> Result<ExplicitRk<'_, Eqn, DM, Aug>, DiffsolError>
-    where
-        Eqn: OdeEquations,
-    {
-        ExplicitRk::new_augmented(self, state, tableau, aug_eqn)
-    }
-
-    pub(crate) fn explicit_rk_solver_adjoint<
-        'a,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-        S: OdeSolverMethod<'a, Eqn>,
-    >(
-        &'a self,
-        tableau: Tableau<Eqn::T>,
-        checkpointer: CheckpointingPath<Eqn, S::State>,
-        solver: Option<S>,
-        nout_override: Option<usize>,
-    ) -> Result<ExplicitRk<'a, Eqn, DM, AdjointEquations<'a, Eqn, S>>, DiffsolError>
-    where
-        Eqn: OdeEquationsAdjoint,
-    {
-        let mut augmented_eqn = self.adjoint_equations(checkpointer, solver, nout_override)?;
-        let state = self.explicit_rk_state_adjoint(tableau, &mut augmented_eqn)?;
-        // the solver's stage differences are allocated with its own matrix type
-        let state = RkState::new_from_common(state.into_common());
-        self.explicit_rk_solver_adjoint_from_state(tableau, state, augmented_eqn)
-    }
-
-    pub(crate) fn explicit_rk_state_adjoint<'a, S: OdeSolverMethod<'a, Eqn>>(
-        &'a self,
-        tableau: Tableau<Eqn::T>,
-        augmented_eqn: &mut AdjointEquations<'a, Eqn, S>,
-    ) -> Result<RkState<Eqn::V>, DiffsolError>
-    where
-        Eqn: OdeEquationsAdjoint,
-    {
-        let t = augmented_eqn.last_t();
-        let h = augmented_eqn.last_h();
-        let mut state = RkState::new_without_initialise_augmented_at(self, augmented_eqn, t)?;
-        // no forward step -> use the negative of the problem's initial step size
-        *state.as_mut().h = -h.unwrap_or(self.h0);
-
-        let h = state.h;
-        let atol = &self.atol;
-        let rtol = self.rtol;
-        state
-            .as_mut()
-            // see the comment in `bdf_state_adjoint`
-            .set_step_size(h, atol, rtol, &self.eqn, tableau.order());
-        state.as_mut().cap_initial_step_size(&self.ode_options)?;
-        Ok(state)
-    }
-
-    pub(crate) fn explicit_rk_solver_adjoint_from_state<
-        'a,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-        S: OdeSolverMethod<'a, Eqn>,
-    >(
-        &'a self,
-        tableau: Tableau<Eqn::T>,
-        state: RkState<Eqn::V, DM>,
-        augmented_eqn: AdjointEquations<'a, Eqn, S>,
-    ) -> Result<ExplicitRk<'a, Eqn, DM, AdjointEquations<'a, Eqn, S>>, DiffsolError>
-    where
-        Eqn: OdeEquationsAdjoint,
-    {
-        ExplicitRk::new_augmented(self, state, tableau, augmented_eqn)
-    }
-
-    /// Create a new explicit Runge-Kutta solver instance with forward sensitivities using a custom tableau.
-    ///
-    /// This method creates an explicit RK solver that simultaneously solves the state equations and the
-    /// forward sensitivity equations. For built-in tableaus, use specialized methods like [`Self::tsit45_solver_sens`].
-    ///
-    /// # Type Parameters
-    /// - `DM`: The dense matrix type used for the solver's internal stage differences
-    ///
-    /// # Arguments
-    /// - `state`: The initial state for the solver (including sensitivities)
-    /// - `tableau`: The Butcher tableau defining the explicit RK method
-    ///
-    /// # Returns
-    /// An explicit RK solver instance configured for forward sensitivity analysis
-    pub fn explicit_rk_solver_sens<DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>>(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-    ) -> Result<ExplicitRk<'_, Eqn, DM, SensEquations<'_, Eqn>>, DiffsolError>
-    where
-        Eqn: OdeEquationsImplicitSens,
-    {
-        let sens_eqn = SensEquations::new(self)?;
-        self.explicit_rk_solver_aug::<DM, _>(state, tableau, sens_eqn)
-    }
-
-    rk_solver_from_tableau!(
-        tsit45,
-        tsit45_sens,
-        tsit45_solver,
-        tsit45_solver_sens,
-        tsit45_state_adjoint,
-        tsit45_solver_adjoint,
-        tsit45_solver_adjoint_from_state,
-        tsit45
-    );
-}
-
-macro_rules! sdirk_solver_sens2_from_tableau {
-    ($method_sens2:ident, $method_solver_sens2:ident, $tableau:ident) => {
-        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
-            "sensitivities (see [`Sens2Equations`]), given the initial state.")]
-        #[allow(clippy::type_complexity)]
-        pub fn $method_solver_sens2<LS: LinearSolver<Eqn::M>>(
-            &self,
-            state: RkState<Eqn::V>,
-        ) -> Result<
-            Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
-            DiffsolError,
-        > {
-            self.sdirk_solver_sens2(state, Tableau::<Eqn::T>::$tableau())
-        }
-
-        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
-            "sensitivities (see [`Sens2Equations`]) and a consistent initial state.")]
-        #[allow(clippy::type_complexity)]
-        pub fn $method_sens2<LS: LinearSolver<Eqn::M>>(
-            &self,
-        ) -> Result<
-            Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
-            DiffsolError,
-        > {
-            let tableau = Tableau::<Eqn::T>::$tableau();
-            let state = self.rk_state_sens2_and_consistent::<LS>(&tableau)?;
-            self.sdirk_solver_sens2(state, tableau)
-        }
-    };
-}
-
-/// Solvers with second-order forward sensitivities, see [`Sens2Equations`].
-impl<Eqn> OdeSolverProblem<Eqn>
-where
-    Eqn: OdeEquationsImplicitHessian,
-    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
-    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
-    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
-{
-    /// Create a new state for the Bdf solver with first- and second-order forward sensitivities
-    /// (see [`Sens2Equations`]). This will provide a consistent initial state, so might require
-    /// solving a nonlinear system if a mass matrix is present.
-    pub fn bdf_state_sens2<LS: LinearSolver<Eqn::M>>(
-        &self,
-    ) -> Result<BdfState<Eqn::V>, DiffsolError> {
-        let mut sens = SensEquations::new(self)?;
-        let mut sens2 = Sens2Equations::new(self)?;
-        BdfState::new_with_augmented2_and_consistent::<LS, _, _, _>(self, &mut sens, &mut sens2, 1)
-    }
-
-    /// Create a new BDF solver instance with first- and second-order forward sensitivities (see
-    /// [`Sens2Equations`]), given the initial state.
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_solver_sens2<LS: LinearSolver<Eqn::M>>(
-        &self,
-        state: BdfState<Eqn::V>,
-    ) -> Result<
-        Bdf<
-            '_,
-            Eqn,
-            LS,
-            <Eqn::V as DefaultDenseMatrix>::M,
-            SensEquations<'_, Eqn>,
-            Sens2Equations<'_, Eqn>,
-        >,
-        DiffsolError,
-    > {
-        Bdf::new_augmented2(
-            state,
-            self,
-            SensEquations::new(self)?,
-            Sens2Equations::new(self)?,
-            LS::default(),
-        )
-    }
-
-    /// Create a new BDF solver instance with first- and second-order forward sensitivities (see
-    /// [`Sens2Equations`]) and a consistent initial state.
-    #[allow(clippy::type_complexity)]
-    pub fn bdf_sens2<LS: LinearSolver<Eqn::M>>(
-        &self,
-    ) -> Result<
-        Bdf<
-            '_,
-            Eqn,
-            LS,
-            <Eqn::V as DefaultDenseMatrix>::M,
-            SensEquations<'_, Eqn>,
-            Sens2Equations<'_, Eqn>,
-        >,
-        DiffsolError,
-    > {
-        let state = self.bdf_state_sens2::<LS>()?;
-        self.bdf_solver_sens2(state)
-    }
-
-    /// Create a new state for the Runge-Kutta solvers with first- and second-order forward
-    /// sensitivities. This does not provide a consistent initial state for problems with a mass
-    /// matrix: use [Self::rk_state_sens2_and_consistent] for these problems.
-    pub fn rk_state_sens2(
-        &self,
-        tableau: &Tableau<Eqn::T>,
-    ) -> Result<RkState<Eqn::V>, DiffsolError> {
-        let mut sens = SensEquations::new(self)?;
-        let mut sens2 = Sens2Equations::new(self)?;
-        RkState::new_with_augmented2(self, &mut sens, &mut sens2, tableau.order())
-    }
-
-    /// Create a new state for the Runge-Kutta solvers with first- and second-order forward
-    /// sensitivities. This will provide a consistent initial state, so might require solving a
-    /// nonlinear system if a mass matrix is present.
-    pub fn rk_state_sens2_and_consistent<LS: LinearSolver<Eqn::M>>(
-        &self,
-        tableau: &Tableau<Eqn::T>,
-    ) -> Result<RkState<Eqn::V>, DiffsolError> {
-        let mut sens = SensEquations::new(self)?;
-        let mut sens2 = Sens2Equations::new(self)?;
-        RkState::new_with_augmented2_and_consistent::<LS, _, _, _>(
-            self,
-            &mut sens,
-            &mut sens2,
-            tableau.order(),
-        )
-    }
-
-    /// Create a new SDIRK solver instance with first- and second-order forward sensitivities
-    /// (see [`Sens2Equations`]) and a custom tableau.
-    #[allow(clippy::type_complexity)]
-    pub fn sdirk_solver_sens2<
-        LS: LinearSolver<Eqn::M>,
-        DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>,
-    >(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-    ) -> Result<Sdirk<'_, Eqn, LS, DM, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>, DiffsolError>
-    {
-        Sdirk::new_augmented2(
-            self,
-            state,
-            tableau,
-            LS::default(),
-            SensEquations::new(self)?,
-            Sens2Equations::new(self)?,
-        )
-    }
-
-    sdirk_solver_sens2_from_tableau!(tr_bdf2_sens2, tr_bdf2_solver_sens2, tr_bdf2);
-    sdirk_solver_sens2_from_tableau!(esdirk34_sens2, esdirk34_solver_sens2, esdirk34);
-
-    /// Create a new explicit Runge-Kutta solver instance with first- and second-order forward
-    /// sensitivities (see [`Sens2Equations`]) and a custom tableau.
-    pub fn explicit_rk_solver_sens2<DM: DenseMatrix<V = Eqn::V, T = Eqn::T, C = Eqn::C>>(
-        &self,
-        state: RkState<Eqn::V, DM>,
-        tableau: Tableau<Eqn::T>,
-    ) -> Result<
-        ExplicitRk<'_, Eqn, DM, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
-        DiffsolError,
-    > {
-        ExplicitRk::new_augmented2(
-            self,
-            state,
-            tableau,
-            SensEquations::new(self)?,
-            Sens2Equations::new(self)?,
-        )
-    }
-
-    /// Create a new TSIT45 explicit Runge-Kutta solver instance with first- and second-order
-    /// forward sensitivities (see [`Sens2Equations`]), given the initial state.
-    #[allow(clippy::type_complexity)]
-    pub fn tsit45_solver_sens2(
-        &self,
-        state: RkState<Eqn::V>,
-    ) -> Result<
-        ExplicitRk<
-            '_,
-            Eqn,
-            <Eqn::V as DefaultDenseMatrix>::M,
-            SensEquations<'_, Eqn>,
-            Sens2Equations<'_, Eqn>,
-        >,
-        DiffsolError,
-    > {
-        self.explicit_rk_solver_sens2(state, Tableau::<Eqn::T>::tsit45())
-    }
-
-    /// Create a new TSIT45 explicit Runge-Kutta solver instance with first- and second-order
-    /// forward sensitivities (see [`Sens2Equations`]).
-    #[allow(clippy::type_complexity)]
-    pub fn tsit45_sens2(
-        &self,
-    ) -> Result<
-        ExplicitRk<
-            '_,
-            Eqn,
-            <Eqn::V as DefaultDenseMatrix>::M,
-            SensEquations<'_, Eqn>,
-            Sens2Equations<'_, Eqn>,
-        >,
-        DiffsolError,
-    > {
-        let tableau = Tableau::<Eqn::T>::tsit45();
-        let state = self.rk_state_sens2(&tableau)?;
-        self.explicit_rk_solver_sens2(state, tableau)
-    }
-}
-
-macro_rules! sdirk_solver_adjoint2_from_tableau {
-    ($method_solver_adjoint2:ident, $method_solver_adjoint2_from_state:ident, $tableau:ident) => {
-        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
-            "first- and second-order adjoint equations (see [`Self::bdf_solver_adjoint2`]).")]
-        #[allow(clippy::type_complexity)]
-        pub fn $method_solver_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
-            &'a self,
-            checkpointer: CheckpointingPath<Eqn, S::State>,
-            solver: Option<S>,
-            nout_override: Option<usize>,
-        ) -> Result<
-            Sdirk<
-                'a,
-                Eqn,
-                LS,
-                <Eqn::V as DefaultDenseMatrix>::M,
-                AdjointEquations<'a, Eqn, S>,
-                Adjoint2Equations<'a, Eqn, S>,
-            >,
-            DiffsolError,
-        > {
-            self.sdirk_solver_adjoint2::<LS, _>(
-                Tableau::<Eqn::T>::$tableau(),
-                checkpointer,
-                solver,
-                nout_override,
-            )
-        }
-
-        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
-            "first- and second-order adjoint equations, with a caller-supplied state ",
-            "(see [`Self::bdf_solver_adjoint2_from_state`]).")]
-        #[allow(clippy::type_complexity)]
-        pub fn $method_solver_adjoint2_from_state<
-            'a,
-            LS: LinearSolver<Eqn::M>,
-            S: OdeSolverMethod<'a, Eqn>,
-        >(
-            &'a self,
-            state: RkState<Eqn::V>,
-            adjoint_eqn: AdjointEquations<'a, Eqn, S>,
-            adjoint2_eqn: Adjoint2Equations<'a, Eqn, S>,
-        ) -> Result<
-            Sdirk<
-                'a,
-                Eqn,
-                LS,
-                <Eqn::V as DefaultDenseMatrix>::M,
-                AdjointEquations<'a, Eqn, S>,
-                Adjoint2Equations<'a, Eqn, S>,
-            >,
-            DiffsolError,
-        > {
-            Sdirk::new_augmented2(
-                self,
-                state,
-                Tableau::<Eqn::T>::$tableau(),
-                LS::default(),
-                adjoint_eqn,
-                adjoint2_eqn,
-            )
-        }
-    };
-}
-
-/// Solvers of the second-order adjoint (Hessian-vector products), see [`Adjoint2Equations`].
-impl<Eqn> OdeSolverProblem<Eqn>
-where
     Eqn: OdeEquationsImplicitSecondOrderAdjoint,
-    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
-    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
-    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
 {
     /// Create the first-order ([`AdjointEquations`]) and second-order ([`Adjoint2Equations`])
     /// adjoint equations, which share one context of the forward solution. The arguments are as
@@ -1623,51 +693,646 @@ where
             Adjoint2Equations::new(self, adjoint_eqn.context().clone(), self.integrate_out)?;
         Ok((adjoint_eqn, adjoint2_eqn))
     }
+}
 
-    /// Set the initial step size of a new adjoint state: from the last forward step `h` (or the
-    /// problem's initial step size), negative, and capped by the options.
-    fn set_step_size_adjoint2<State: OdeSolverState<Eqn::V>>(
-        &self,
-        mut state: State,
-        h: Option<Eqn::T>,
-        order: usize,
-    ) -> Result<State, DiffsolError> {
-        let h = -h.unwrap_or(self.h0);
-        state
-            .as_mut()
-            // see the comment in `bdf_state_adjoint`
-            .set_step_size(h, &self.atol, self.rtol, &self.eqn, order);
-        state.as_mut().cap_initial_step_size(&self.ode_options)?;
-        Ok(state)
+impl<Eqn> OdeSolverProblem<Eqn>
+where
+    Eqn: OdeEquations,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
+    /// Create a new state for the Bdf solver. This will provide a consistent initial state,
+    /// so might require solving a nonlinear system if a mass matrix is present.
+    pub fn bdf_state<LS: LinearSolver<Eqn::M>>(&self) -> Result<BdfState<Eqn::V>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit,
+    {
+        BdfMethod::<LS>::new().state(self)
     }
 
-    /// Make a new adjoint state consistent if there is a mass matrix (with no mass matrix it
-    /// already is), then set its step size (see [Self::set_step_size_adjoint2]).
-    fn initialise_state_adjoint2<'a, LS, S, State>(
-        &'a self,
-        mut state: State,
-        h: Option<Eqn::T>,
-        adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
-        adjoint2_eqn: &mut Adjoint2Equations<'a, Eqn, S>,
-        order: usize,
-    ) -> Result<State, DiffsolError>
+    /// Create a new state for the Bdf solver with sensitivities. This will provide a consistent initial state,
+    /// so might require solving a nonlinear system if a mass matrix is present.
+    pub fn bdf_state_sens<LS: LinearSolver<Eqn::M>>(&self) -> Result<BdfState<Eqn::V>, DiffsolError>
     where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        BdfMethod::<LS>::new().state_sens(self)
+    }
+
+    /// Create a new BDF solver instance for the problem with the given initial state.
+    ///
+    /// This method creates a BDF solver with a Newton nonlinear solver using the specified
+    /// linear solver type. The state must be provided and should typically be created using
+    /// [`Self::bdf_state`], which ensures consistency for problems with mass matrices.
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type used in the Newton solver
+    ///
+    /// # Arguments
+    /// - `state`: The initial state for the solver
+    ///
+    /// # Returns
+    /// A BDF solver instance configured for this problem
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: BdfState<Eqn::V>,
+    ) -> Result<Bdf<'_, Eqn, LS>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit,
+    {
+        BdfMethod::<LS>::new().solver_from_state(self, state)
+    }
+
+    /// Create a new BDF solver instance for the problem. This will create a consistent initial state,
+    /// so might require solving a nonlinear system if a mass matrix is present.
+    ///
+    /// This is a convenience method that combines [`Self::bdf_state`] and [`Self::bdf_solver`].
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type used in the Newton solver
+    ///
+    /// # Returns
+    /// A BDF solver instance configured for this problem with a consistent initial state
+    #[allow(clippy::type_complexity)]
+    pub fn bdf<LS: LinearSolver<Eqn::M>>(&self) -> Result<Bdf<'_, Eqn, LS>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit,
+    {
+        BdfMethod::<LS>::new().solver(self)
+    }
+
+    /// Create a new BDF solver instance for the backwards solve for the adjoint equations. This requires
+    /// a checkpointer to provide the forward solution during the backward solve.
+    ///
+    /// If you are computing adjoint sensitivites of the continuous integral of the outputs, the number
+    /// of output equations are taken from the equations being solved. If you are computing adjoint sensitivities
+    /// for a discrete sum of outputs not in your equations, you must override the number of outputs via `nout_override`.
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type used in the Newton solver
+    /// - `S`: The forward solver method type used for checkpointing (this can be auto-deduced from the `checkpointer`)
+    ///
+    /// # Arguments
+    /// - `checkpointer`: The checkpointing path containing the forward solution segments
+    /// - `nout_override`: Optional override for the number of output equations
+    ///
+    /// # Returns
+    /// An initial BDF state configured for adjoint sensitivity analysis
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_state_adjoint<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        augmented_eqn: &mut AdjointEquations<'a, Eqn, S>,
+    ) -> Result<BdfState<Eqn::V>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitAdjoint,
+    {
+        BdfMethod::<LS>::new().state_adjoint(self, augmented_eqn)
+    }
+
+    /// Create a new BDF solver instance for the backwards solve for the adjoint equations, using
+    /// a caller-supplied state.
+    ///
+    /// The state must be consistent with the equations, as for [Self::bdf_solver]. A state from
+    /// [Self::bdf_state_adjoint] is consistent. If you change the state (for example with
+    /// [crate::StateRefMut::apply_reset_with_adjoint]), call [crate::StateRefMut::set_consistent]
+    /// and then [crate::StateRefMut::set_consistent_augmented] with `augmented_eqn` first.
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_adjoint_from_state<
+        'a,
         LS: LinearSolver<Eqn::M>,
         S: OdeSolverMethod<'a, Eqn>,
-        State: OdeSolverState<Eqn::V>,
+    >(
+        &'a self,
+        state: BdfState<Eqn::V>,
+        augmented_eqn: AdjointEquations<'a, Eqn, S>,
+    ) -> Result<
+        Bdf<'a, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, AdjointEquations<'a, Eqn, S>>,
+        DiffsolError,
+    >
+    where
+        Eqn: OdeEquationsImplicitAdjoint,
     {
-        if self.eqn.mass().is_some() {
-            state.as_mut().set_consistent::<LS, _>(self)?;
-            state
-                .as_mut()
-                .set_consistent_augmented::<LS, _, _>(self, adjoint_eqn)?;
-            state
-                .as_mut()
-                .set_consistent_augmented2::<LS, _, _>(self, adjoint2_eqn)?;
-        }
-        self.set_step_size_adjoint2(state, h, order)
+        BdfMethod::<LS>::new().solver_adjoint_from_state(self, state, augmented_eqn)
     }
 
+    /// Create a new BDF solver instance for the backwards solve for the adjoint equations.
+    ///
+    /// This method creates a solver for the backward adjoint equations using BDF and requires
+    /// a checkpointer to provide the forward solution during the backward solve.
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type used in the Newton solver
+    /// - `S`: The forward solver method type used for checkpointing
+    ///
+    /// # Arguments
+    /// - `checkpointer`: The checkpointing path containing the stored forward solution segments and interpolation data across reset events
+    /// - `solver`: Optional replay solver used to rebuild checkpoint interpolation segments when interpolation leaves the current segment. This may be `None` only when the existing checkpoint segments already cover all required interpolation times
+    /// - `nout_override`: Optional override for the number of adjoint output equations. Use this when the backward solve should track a different output dimension than `eqn.nout()`
+    ///
+    /// # Returns
+    /// A BDF solver instance configured for adjoint sensitivity analysis
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_adjoint<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+        &'a self,
+        checkpointer: CheckpointingPath<Eqn, S::State>,
+        solver: Option<S>,
+        nout_override: Option<usize>,
+    ) -> Result<
+        Bdf<'a, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, AdjointEquations<'a, Eqn, S>>,
+        DiffsolError,
+    >
+    where
+        Eqn: OdeEquationsImplicitAdjoint,
+    {
+        BdfMethod::<LS>::new().solver_adjoint(self, checkpointer, solver, nout_override)
+    }
+
+    /// Create a new BDF solver instance for the problem with forward sensitivities, given the initial state.
+    ///
+    /// This method creates a BDF solver that simultaneously solves the state equations and the
+    /// forward sensitivity equations with respect to the parameters.
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type used in the Newton solver
+    ///
+    /// # Arguments
+    /// - `state`: The initial state for the solver (including sensitivities)
+    ///
+    /// # Returns
+    /// A BDF solver instance configured for forward sensitivity analysis
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_sens<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: BdfState<Eqn::V>,
+    ) -> Result<
+        Bdf<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>>,
+        DiffsolError,
+    >
+    where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        BdfMethod::<LS>::new().solver_sens_from_state(self, state)
+    }
+
+    /// Create a new BDF solver instance for the problem with forward sensitivities. This will create
+    /// a consistent initial state, so might require solving a nonlinear system if a mass matrix is present.
+    ///
+    /// This is a convenience method that combines [`Self::bdf_state_sens`] and [`Self::bdf_solver_sens`].
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type used in the Newton solver
+    ///
+    /// # Returns
+    /// A BDF solver instance configured for forward sensitivity analysis with a consistent initial state
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_sens<LS: LinearSolver<Eqn::M>>(
+        &self,
+    ) -> Result<
+        Bdf<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>>,
+        DiffsolError,
+    >
+    where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        BdfMethod::<LS>::new().solver_sens(self)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers (explict or implicit).
+    /// Note: This function will not provide a consistent initial state for
+    /// problems with a mass matrix, for this case please use [Self::rk_state_and_consistent]
+    /// or initialise the state manually.
+    ///
+    /// Note that in-built tableaus (e.g. TR-BDF2, ESDIRK34) have their own methods, so
+    /// only use this method for custom tableaus.
+    pub fn rk_state(&self, tableau: &Tableau<Eqn::T>) -> Result<RkState<Eqn::V>, DiffsolError>
+    where
+        Eqn: OdeEquations,
+    {
+        ExplicitRkMethod::new(*tableau).state(self)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers (explict or implicit). This will provide
+    /// a consistent initial state for problems with a mass matrix, so might require solving
+    /// a nonlinear system if a mass matrix is present.
+    pub fn rk_state_and_consistent<LS: LinearSolver<Eqn::M>>(
+        &self,
+        tableau: &Tableau<Eqn::T>,
+    ) -> Result<RkState<Eqn::V>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit,
+    {
+        SdirkMethod::<LS, _>::new(*tableau).state(self)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers with sensitivities. Note: This function will not
+    /// provide a consistent initial state for problems with a mass matrix, for this case please use
+    /// [Self::rk_state_sens_and_consistent] or initialise the state manually.
+    pub fn rk_state_sens(&self, tableau: &Tableau<Eqn::T>) -> Result<RkState<Eqn::V>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        ExplicitRkMethod::new(*tableau).state_sens(self)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers with sensitivities. This will provide
+    /// a consistent initial state for problems with a mass matrix, so might require solving
+    /// a nonlinear system if a mass matrix is present.
+    pub fn rk_state_sens_and_consistent<LS: LinearSolver<Eqn::M>>(
+        &self,
+        tableau: &Tableau<Eqn::T>,
+    ) -> Result<RkState<Eqn::V>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        SdirkMethod::<LS, _>::new(*tableau).state_sens(self)
+    }
+
+    /// Create a new SDIRK (Singly Diagonally Implicit Runge-Kutta) solver instance with a custom tableau.
+    ///
+    /// This method creates an SDIRK solver using the provided Butcher tableau. For built-in tableaus
+    /// like TR-BDF2 or ESDIRK34, use the specialized methods [`Self::tr_bdf2_solver`] or [`Self::esdirk34_solver`].
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type
+    ///
+    /// # Arguments
+    /// - `state`: The initial state for the solver
+    /// - `tableau`: The Butcher tableau defining the SDIRK method
+    ///
+    /// # Returns
+    /// An SDIRK solver instance configured for this problem
+    pub fn sdirk_solver<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: RkState<Eqn::V>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<Sdirk<'_, Eqn, LS>, DiffsolError>
+    where
+        Eqn: OdeEquationsImplicit,
+    {
+        SdirkMethod::<LS, _>::new(tableau).solver_from_state(self, state)
+    }
+
+    /// Create a new SDIRK solver instance with forward sensitivities using a custom tableau.
+    ///
+    /// This method creates an SDIRK solver that simultaneously solves the state equations and the
+    /// forward sensitivity equations. For built-in tableaus, use specialized methods like
+    /// [`Self::tr_bdf2_solver_sens`] or [`Self::esdirk34_solver_sens`].
+    ///
+    /// # Type Parameters
+    /// - `LS`: The linear solver type
+    ///
+    /// # Arguments
+    /// - `state`: The initial state for the solver (including sensitivities)
+    /// - `tableau`: The Butcher tableau defining the SDIRK method
+    ///
+    /// # Returns
+    /// An SDIRK solver instance configured for forward sensitivity analysis
+    #[allow(clippy::type_complexity)]
+    pub fn sdirk_solver_sens<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: RkState<Eqn::V>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<
+        Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>>,
+        DiffsolError,
+    >
+    where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        SdirkMethod::<LS, _>::new(tableau).solver_sens_from_state(self, state)
+    }
+
+    sdirk_solver_from_tableau!(
+        tr_bdf2,
+        tr_bdf2_sens,
+        tr_bdf2_solver,
+        tr_bdf2_solver_sens,
+        tr_bdf2_state_adjoint,
+        tr_bdf2_solver_adjoint,
+        tr_bdf2_solver_adjoint_from_state,
+        tr_bdf2
+    );
+    sdirk_solver_from_tableau!(
+        esdirk34,
+        esdirk34_sens,
+        esdirk34_solver,
+        esdirk34_solver_sens,
+        esdirk34_state_adjoint,
+        esdirk34_solver_adjoint,
+        esdirk34_solver_adjoint_from_state,
+        esdirk34
+    );
+
+    /// Create a new explicit Runge-Kutta solver instance with a custom tableau.
+    ///
+    /// This method creates an explicit RK solver using the provided Butcher tableau. For built-in
+    /// tableaus like Tsitouras 4(5), use the specialized method [`Self::tsit45_solver`].
+    ///
+    /// # Arguments
+    /// - `state`: The initial state for the solver
+    /// - `tableau`: The Butcher tableau defining the explicit RK method
+    ///
+    /// # Returns
+    /// An explicit RK solver instance configured for this problem
+    pub fn explicit_rk_solver(
+        &self,
+        state: RkState<Eqn::V>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<ExplicitRk<'_, Eqn>, DiffsolError>
+    where
+        Eqn: OdeEquations,
+    {
+        ExplicitRkMethod::new(tableau).solver_from_state(self, state)
+    }
+
+    /// Create a new explicit Runge-Kutta solver instance with forward sensitivities using a custom tableau.
+    ///
+    /// This method creates an explicit RK solver that simultaneously solves the state equations and the
+    /// forward sensitivity equations. For built-in tableaus, use specialized methods like [`Self::tsit45_solver_sens`].
+    ///
+    /// # Arguments
+    /// - `state`: The initial state for the solver (including sensitivities)
+    /// - `tableau`: The Butcher tableau defining the explicit RK method
+    ///
+    /// # Returns
+    /// An explicit RK solver instance configured for forward sensitivity analysis
+    #[allow(clippy::type_complexity)]
+    pub fn explicit_rk_solver_sens(
+        &self,
+        state: RkState<Eqn::V>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<
+        ExplicitRk<'_, Eqn, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>>,
+        DiffsolError,
+    >
+    where
+        Eqn: OdeEquationsImplicitSens,
+    {
+        ExplicitRkMethod::new(tableau).solver_sens_from_state(self, state)
+    }
+
+    rk_solver_from_tableau!(
+        tsit45,
+        tsit45_sens,
+        tsit45_solver,
+        tsit45_solver_sens,
+        tsit45_state_adjoint,
+        tsit45_solver_adjoint,
+        tsit45_solver_adjoint_from_state,
+        tsit45
+    );
+}
+
+macro_rules! sdirk_solver_sens2_from_tableau {
+    ($method_sens2:ident, $method_solver_sens2:ident, $tableau:ident) => {
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
+            "sensitivities (see [`Sens2Equations`]), given the initial state.")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_solver_sens2<LS: LinearSolver<Eqn::M>>(
+            &self,
+            state: RkState<Eqn::V>,
+        ) -> Result<
+            Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
+            DiffsolError,
+        > {
+            SdirkMethod::<LS, _>::$tableau().solver_sens2_from_state(self, state)
+        }
+
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance with first- and second-order forward\n",
+            "sensitivities (see [`Sens2Equations`]) and a consistent initial state.")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_sens2<LS: LinearSolver<Eqn::M>>(
+            &self,
+        ) -> Result<
+            Sdirk<'_, Eqn, LS, <Eqn::V as DefaultDenseMatrix>::M, SensEquations<'_, Eqn>, Sens2Equations<'_, Eqn>>,
+            DiffsolError,
+        > {
+            SdirkMethod::<LS, _>::$tableau().solver_sens2(self)
+        }
+    };
+}
+
+/// Solvers with second-order forward sensitivities, see [`Sens2Equations`].
+impl<Eqn> OdeSolverProblem<Eqn>
+where
+    Eqn: OdeEquationsImplicitHessian,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
+    /// Create a new state for the Bdf solver with first- and second-order forward sensitivities
+    /// (see [`Sens2Equations`]). This will provide a consistent initial state, so might require
+    /// solving a nonlinear system if a mass matrix is present.
+    pub fn bdf_state_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+    ) -> Result<BdfState<Eqn::V>, DiffsolError> {
+        BdfMethod::<LS>::new().state_sens2(self)
+    }
+
+    /// Create a new BDF solver instance with first- and second-order forward sensitivities (see
+    /// [`Sens2Equations`]), given the initial state.
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_solver_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: BdfState<Eqn::V>,
+    ) -> Result<
+        Bdf<
+            '_,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        BdfMethod::<LS>::new().solver_sens2_from_state(self, state)
+    }
+
+    /// Create a new BDF solver instance with first- and second-order forward sensitivities (see
+    /// [`Sens2Equations`]) and a consistent initial state.
+    #[allow(clippy::type_complexity)]
+    pub fn bdf_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+    ) -> Result<
+        Bdf<
+            '_,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        BdfMethod::<LS>::new().solver_sens2(self)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers with first- and second-order forward
+    /// sensitivities. This does not provide a consistent initial state for problems with a mass
+    /// matrix: use [Self::rk_state_sens2_and_consistent] for these problems.
+    pub fn rk_state_sens2(
+        &self,
+        tableau: &Tableau<Eqn::T>,
+    ) -> Result<RkState<Eqn::V>, DiffsolError> {
+        ExplicitRkMethod::new(*tableau).state_sens2(self)
+    }
+
+    /// Create a new state for the Runge-Kutta solvers with first- and second-order forward
+    /// sensitivities. This will provide a consistent initial state, so might require solving a
+    /// nonlinear system if a mass matrix is present.
+    pub fn rk_state_sens2_and_consistent<LS: LinearSolver<Eqn::M>>(
+        &self,
+        tableau: &Tableau<Eqn::T>,
+    ) -> Result<RkState<Eqn::V>, DiffsolError> {
+        SdirkMethod::<LS, _>::new(*tableau).state_sens2(self)
+    }
+
+    /// Create a new SDIRK solver instance with first- and second-order forward sensitivities
+    /// (see [`Sens2Equations`]) and a custom tableau.
+    #[allow(clippy::type_complexity)]
+    pub fn sdirk_solver_sens2<LS: LinearSolver<Eqn::M>>(
+        &self,
+        state: RkState<Eqn::V>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<
+        Sdirk<
+            '_,
+            Eqn,
+            LS,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        SdirkMethod::<LS, _>::new(tableau).solver_sens2_from_state(self, state)
+    }
+
+    sdirk_solver_sens2_from_tableau!(tr_bdf2_sens2, tr_bdf2_solver_sens2, tr_bdf2);
+    sdirk_solver_sens2_from_tableau!(esdirk34_sens2, esdirk34_solver_sens2, esdirk34);
+
+    /// Create a new explicit Runge-Kutta solver instance with first- and second-order forward
+    /// sensitivities (see [`Sens2Equations`]) and a custom tableau.
+    #[allow(clippy::type_complexity)]
+    pub fn explicit_rk_solver_sens2(
+        &self,
+        state: RkState<Eqn::V>,
+        tableau: Tableau<Eqn::T>,
+    ) -> Result<
+        ExplicitRk<
+            '_,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        ExplicitRkMethod::new(tableau).solver_sens2_from_state(self, state)
+    }
+
+    /// Create a new TSIT45 explicit Runge-Kutta solver instance with first- and second-order
+    /// forward sensitivities (see [`Sens2Equations`]), given the initial state.
+    #[allow(clippy::type_complexity)]
+    pub fn tsit45_solver_sens2(
+        &self,
+        state: RkState<Eqn::V>,
+    ) -> Result<
+        ExplicitRk<
+            '_,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        ExplicitRkMethod::tsit45().solver_sens2_from_state(self, state)
+    }
+
+    /// Create a new TSIT45 explicit Runge-Kutta solver instance with first- and second-order
+    /// forward sensitivities (see [`Sens2Equations`]).
+    #[allow(clippy::type_complexity)]
+    pub fn tsit45_sens2(
+        &self,
+    ) -> Result<
+        ExplicitRk<
+            '_,
+            Eqn,
+            <Eqn::V as DefaultDenseMatrix>::M,
+            SensEquations<'_, Eqn>,
+            Sens2Equations<'_, Eqn>,
+        >,
+        DiffsolError,
+    > {
+        ExplicitRkMethod::tsit45().solver_sens2(self)
+    }
+}
+
+macro_rules! sdirk_solver_adjoint2_from_tableau {
+    ($method_solver_adjoint2:ident, $method_solver_adjoint2_from_state:ident, $tableau:ident) => {
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
+            "first- and second-order adjoint equations (see [`Self::bdf_solver_adjoint2`]).")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_solver_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
+            &'a self,
+            checkpointer: CheckpointingPath<Eqn, S::State>,
+            solver: Option<S>,
+            nout_override: Option<usize>,
+        ) -> Result<
+            Sdirk<
+                'a,
+                Eqn,
+                LS,
+                <Eqn::V as DefaultDenseMatrix>::M,
+                AdjointEquations<'a, Eqn, S>,
+                Adjoint2Equations<'a, Eqn, S>,
+            >,
+            DiffsolError,
+        > {
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint2(self, checkpointer, solver, nout_override)
+        }
+
+        #[doc = concat!("Create a new ", stringify!($tableau), " SDIRK solver instance for the backwards solve of the ",
+            "first- and second-order adjoint equations, with a caller-supplied state ",
+            "(see [`Self::bdf_solver_adjoint2_from_state`]).")]
+        #[allow(clippy::type_complexity)]
+        pub fn $method_solver_adjoint2_from_state<
+            'a,
+            LS: LinearSolver<Eqn::M>,
+            S: OdeSolverMethod<'a, Eqn>,
+        >(
+            &'a self,
+            state: RkState<Eqn::V>,
+            adjoint_eqn: AdjointEquations<'a, Eqn, S>,
+            adjoint2_eqn: Adjoint2Equations<'a, Eqn, S>,
+        ) -> Result<
+            Sdirk<
+                'a,
+                Eqn,
+                LS,
+                <Eqn::V as DefaultDenseMatrix>::M,
+                AdjointEquations<'a, Eqn, S>,
+                Adjoint2Equations<'a, Eqn, S>,
+            >,
+            DiffsolError,
+        > {
+            SdirkMethod::<LS, _>::$tableau().solver_adjoint2_from_state(self, state, adjoint_eqn, adjoint2_eqn)
+        }
+    };
+}
+
+/// Solvers of the second-order adjoint (Hessian-vector products), see [`Adjoint2Equations`].
+impl<Eqn> OdeSolverProblem<Eqn>
+where
+    Eqn: OdeEquationsImplicitSecondOrderAdjoint,
+    Eqn::V: DefaultDenseMatrix<T = Eqn::T, C = Eqn::C>,
+    for<'b> &'b Eqn::V: VectorRef<Eqn::V>,
+    for<'b> &'b Eqn::M: MatrixRef<Eqn::M>,
+{
     /// Create a new BDF state for the backwards solve of the first- and second-order adjoint
     /// equations (see [`Self::bdf_state_adjoint`]).
     pub fn bdf_state_adjoint2<'a, LS: LinearSolver<Eqn::M>, S: OdeSolverMethod<'a, Eqn>>(
@@ -1675,10 +1340,7 @@ where
         adjoint_eqn: &mut AdjointEquations<'a, Eqn, S>,
         adjoint2_eqn: &mut Adjoint2Equations<'a, Eqn, S>,
     ) -> Result<BdfState<Eqn::V>, DiffsolError> {
-        let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
-        let state =
-            BdfState::new_without_initialise_augmented2_at(self, adjoint_eqn, adjoint2_eqn, t)?;
-        self.initialise_state_adjoint2::<LS, _, _>(state, h, adjoint_eqn, adjoint2_eqn, 1)
+        BdfMethod::<LS>::new().state_adjoint2(self, adjoint_eqn, adjoint2_eqn)
     }
 
     /// Create a new BDF solver instance for the backwards solve of the first- and second-order
@@ -1704,7 +1366,7 @@ where
         >,
         DiffsolError,
     > {
-        Bdf::new_augmented2(state, self, adjoint_eqn, adjoint2_eqn, LS::default())
+        BdfMethod::<LS>::new().solver_adjoint2_from_state(self, state, adjoint_eqn, adjoint2_eqn)
     }
 
     /// Create a new BDF solver instance for the backwards solve of the first- and second-order
@@ -1733,10 +1395,7 @@ where
         >,
         DiffsolError,
     > {
-        let (mut adjoint_eqn, mut adjoint2_eqn) =
-            self.adjoint2_equations(checkpointer, solver, nout_override)?;
-        let state = self.bdf_state_adjoint2::<LS, _>(&mut adjoint_eqn, &mut adjoint2_eqn)?;
-        self.bdf_solver_adjoint2_from_state::<LS, _>(state, adjoint_eqn, adjoint2_eqn)
+        BdfMethod::<LS>::new().solver_adjoint2(self, checkpointer, solver, nout_override)
     }
 
     /// Create a new SDIRK solver instance with a custom tableau for the backwards solve of the
@@ -1759,29 +1418,11 @@ where
         >,
         DiffsolError,
     > {
-        let (mut adjoint_eqn, mut adjoint2_eqn) =
-            self.adjoint2_equations(checkpointer, solver, nout_override)?;
-        let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
-        let state = RkState::<Eqn::V>::new_without_initialise_augmented2_at(
+        SdirkMethod::<LS, _>::new(tableau).solver_adjoint2(
             self,
-            &mut adjoint_eqn,
-            &mut adjoint2_eqn,
-            t,
-        )?;
-        let state = self.initialise_state_adjoint2::<LS, _, _>(
-            state,
-            h,
-            &mut adjoint_eqn,
-            &mut adjoint2_eqn,
-            tableau.order(),
-        )?;
-        Sdirk::new_augmented2(
-            self,
-            state,
-            tableau,
-            LS::default(),
-            adjoint_eqn,
-            adjoint2_eqn,
+            checkpointer,
+            solver,
+            nout_override,
         )
     }
 
@@ -1816,18 +1457,7 @@ where
         >,
         DiffsolError,
     > {
-        let (mut adjoint_eqn, mut adjoint2_eqn) =
-            self.adjoint2_equations(checkpointer, solver, nout_override)?;
-        let (t, h) = (adjoint_eqn.last_t(), adjoint_eqn.last_h());
-        let state = RkState::<Eqn::V>::new_without_initialise_augmented2_at(
-            self,
-            &mut adjoint_eqn,
-            &mut adjoint2_eqn,
-            t,
-        )?;
-        // an explicit solver needs no mass matrix, so the state is consistent
-        let state = self.set_step_size_adjoint2(state, h, tableau.order())?;
-        ExplicitRk::new_augmented2(self, state, tableau, adjoint_eqn, adjoint2_eqn)
+        ExplicitRkMethod::new(tableau).solver_adjoint2(self, checkpointer, solver, nout_override)
     }
 
     /// Create a new TSIT45 explicit Runge-Kutta solver instance for the backwards solve of the
@@ -1849,8 +1479,12 @@ where
         >,
         DiffsolError,
     > {
-        let tableau = Tableau::<Eqn::T>::tsit45();
-        ExplicitRk::new_augmented2(self, state, tableau, adjoint_eqn, adjoint2_eqn)
+        ExplicitRkMethod::tsit45().solver_adjoint2_from_state(
+            self,
+            state,
+            adjoint_eqn,
+            adjoint2_eqn,
+        )
     }
 
     /// Create a new TSIT45 explicit Runge-Kutta solver instance for the backwards solve of the
@@ -1871,12 +1505,7 @@ where
         >,
         DiffsolError,
     > {
-        self.explicit_rk_solver_adjoint2(
-            Tableau::<Eqn::T>::tsit45(),
-            checkpointer,
-            solver,
-            nout_override,
-        )
+        ExplicitRkMethod::tsit45().solver_adjoint2(self, checkpointer, solver, nout_override)
     }
 }
 

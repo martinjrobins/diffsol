@@ -10,19 +10,15 @@
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 
-use diffsol::{
-    DefaultSolver, DenseMatrix, NalgebraContext, NalgebraMat, OdeBuilder, OdeSolverProblem, Op,
-};
+use diffsol::{DenseMatrix, NalgebraContext, NalgebraMat, OdeBuilder, OdeSolverProblem, Op};
 
 use crate::linear_solver_type::LinearSolverType;
 use crate::ode_callbacks::{for_each_batch, OdeCallbackError, OdeCallbacks, OdeCallbacksDesc};
-use crate::ode_solver_type::OdeSolverType;
-use crate::ode_solver_type2;
+use crate::ode_solver_type::{OdeSolverType, RuntimeSolve};
 use crate::solve_eqn::{EqnRequirement, SolveEqn};
 use crate::tensor::{TensorView, TensorViewMut};
 
 type M = NalgebraMat<f64>;
-type LS = <M as DefaultSolver>::LS;
 type Eqn = OdeCallbacks<M>;
 
 // The logistic model `dy/dt = r y (1 - y)`, `y(0) = 0.1`, with `out = y`, a root at `y = 0.9`
@@ -511,94 +507,74 @@ fn run(
     let mut problem = problem(desc);
     let linear_solver = LinearSolverType::Default;
     let ok = match op {
-        Operation::Solve => method
-            .solve_dense::<M, Eqn, LS>(&mut problem, &T_EVAL)
+        Operation::Solve => RuntimeSolve(&mut problem)
+            .solve_dense(method, linear_solver, &T_EVAL)
             .is_ok(),
-        Operation::FwdSens => method
-            .solve_fwd_sens::<M, Eqn, LS>(&mut problem, &T_EVAL)
+        Operation::FwdSens => RuntimeSolve(&mut problem)
+            .solve_fwd_sens(method, linear_solver, &T_EVAL)
             .is_ok(),
         Operation::ContinuousAdjoint => {
             problem.integrate_out = true;
-            method
-                .solve_continuous_adjoint::<M, Eqn, LS>(&mut problem, FINAL_TIME)
+            RuntimeSolve(&mut problem)
+                .solve_continuous_adjoint(method, linear_solver, FINAL_TIME)
                 .is_ok()
         }
         Operation::SplitAdjoint => {
-            let fwd = method.solve_adjoint_fwd::<M, Eqn, LS>(
-                &mut problem,
-                &T_EVAL,
-                LinearSolverType::Default,
-            );
+            let fwd = RuntimeSolve(&mut problem).solve_adjoint_fwd(method, linear_solver, &T_EVAL);
             let error = problem.eqn.take_callback_error();
             let (ts, checkpoint) = match (fwd, error) {
                 (Ok((soln, checkpoint)), None) => (soln.ts, checkpoint),
                 (fwd, error) => return (fwd.is_ok(), error),
             };
             let dgdu = ones(problem.eqn.nout(), ts.len());
-            method
-                .solve_adjoint_bkwd::<M, Eqn, LS>(&mut problem, &checkpoint, &dgdu, &ts)
+            RuntimeSolve(&mut problem)
+                .solve_adjoint_bkwd(method, linear_solver, &checkpoint, &dgdu, &ts)
                 .is_ok()
         }
         Operation::Vjp => {
-            let fwd = method.solve_vjp_fwd::<M, Eqn, LS>(
-                &mut problem,
-                &T_EVAL,
-                LinearSolverType::Default,
-            );
+            let fwd = RuntimeSolve(&mut problem).solve_vjp_fwd(method, linear_solver, &T_EVAL);
             let error = problem.eqn.take_callback_error();
             let (nt, checkpoint) = match (fwd, error) {
                 (Ok((soln, checkpoint)), None) => (soln.ts.len(), checkpoint),
                 (fwd, error) => return (fwd.is_ok(), error),
             };
             let dgdu = ones(problem.eqn.nout(), nt);
-            OdeSolverType::solve_vjp_bkwd::<M, Eqn>(&mut problem, &checkpoint, &dgdu).is_ok()
+            RuntimeSolve(&mut problem)
+                .solve_vjp_bkwd(&checkpoint, &dgdu)
+                .is_ok()
         }
-        Operation::FwdSens2 => {
-            ode_solver_type2::solve_fwd_sens2(&mut problem, method, linear_solver, &T_EVAL).is_ok()
-        }
+        Operation::FwdSens2 => RuntimeSolve(&mut problem)
+            .solve_fwd_sens2(method, linear_solver, &T_EVAL)
+            .is_ok(),
         Operation::ContinuousAdjoint2 => {
             problem.integrate_out = true;
-            ode_solver_type2::solve_continuous_adjoint2(
-                &mut problem,
-                method,
-                linear_solver,
-                FINAL_TIME,
-            )
-            .is_ok()
+            RuntimeSolve(&mut problem)
+                .solve_continuous_adjoint2(method, linear_solver, FINAL_TIME)
+                .is_ok()
         }
         Operation::SplitAdjoint2 => {
-            let fwd =
-                ode_solver_type2::solve_adjoint2_fwd(&mut problem, method, linear_solver, &T_EVAL);
+            let fwd = RuntimeSolve(&mut problem).solve_adjoint2_fwd(method, linear_solver, &T_EVAL);
             let error = problem.eqn.take_callback_error();
             let (nt, checkpoint) = match (fwd, error) {
                 (Ok((soln, checkpoint)), None) => (soln.ts.len(), checkpoint),
                 (fwd, error) => return (fwd.is_ok(), error),
             };
             let nout = problem.eqn.nout();
-            ode_solver_type2::solve_adjoint2_bkwd(
-                &mut problem,
-                &checkpoint,
-                &ones(nout, nt),
-                &ones(nout, nout * nt),
-            )
-            .is_ok()
+            RuntimeSolve(&mut problem)
+                .solve_adjoint2_bkwd(&checkpoint, &ones(nout, nt), &ones(nout, nout * nt))
+                .is_ok()
         }
         Operation::Vjp2 => {
-            let fwd =
-                ode_solver_type2::solve_vjp2_fwd(&mut problem, method, linear_solver, &T_EVAL);
+            let fwd = RuntimeSolve(&mut problem).solve_vjp2_fwd(method, linear_solver, &T_EVAL);
             let error = problem.eqn.take_callback_error();
             let (nt, checkpoint) = match (fwd, error) {
                 (Ok((soln, checkpoint)), None) => (soln.ts.len(), checkpoint),
                 (fwd, error) => return (fwd.is_ok(), error),
             };
             let nout = problem.eqn.nout();
-            ode_solver_type2::solve_vjp2_bkwd(
-                &mut problem,
-                &checkpoint,
-                &ones(nout, nt),
-                &ones(nout, nout * nt),
-            )
-            .is_ok()
+            RuntimeSolve(&mut problem)
+                .solve_vjp2_bkwd(&checkpoint, &ones(nout, nt), &ones(nout, nout * nt))
+                .is_ok()
         }
     };
     (ok, problem.eqn.take_callback_error())

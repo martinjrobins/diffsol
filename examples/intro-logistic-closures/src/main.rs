@@ -46,6 +46,8 @@ mod solve_discrete_adjoint_sens;
 use solve_discrete_adjoint_sens::solve_discrete_adjoint_sens;
 mod create_solvers;
 use create_solvers::create_solvers;
+mod create_solvers_generic;
+use create_solvers_generic::create_solvers_generic;
 mod create_solvers_uninit;
 use create_solvers_uninit::create_solvers_uninit;
 mod create_solvers_tableau;
@@ -106,6 +108,7 @@ fn main() {
     // CHOOSING A SOLVER
     //
     create_solvers();
+    create_solvers_generic();
     create_solvers_uninit();
     create_solvers_tableau();
     solver_options();

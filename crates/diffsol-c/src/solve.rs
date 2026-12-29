@@ -29,8 +29,9 @@ use paste::paste;
 
 use crate::solve_eqn::{EqnRequirement, SolveEqn};
 use crate::{
-    linear_solver_type::LinearSolverType, matrix_type::MatrixType, ode_solver_type::OdeSolverType,
-    ode_solver_type2,
+    linear_solver_type::LinearSolverType,
+    matrix_type::MatrixType,
+    ode_solver_type::{OdeSolverType, RuntimeSolve},
 };
 use crate::{
     matrix_type::MatrixKind,
@@ -763,17 +764,7 @@ where
             .check_requirement(EqnRequirement::Solve(method))?;
         self.setup_problem(params)?;
         let final_time = M::T::from_f64(final_time).unwrap();
-        let soln = match linear_solver {
-            LinearSolverType::Default => {
-                method.solve::<M, Eqn, <M as DefaultSolver>::LS>(&mut self.problem, final_time)
-            }
-            LinearSolverType::Lu => {
-                method.solve::<M, Eqn, <M as LuValidator<M>>::LS>(&mut self.problem, final_time)
-            }
-            LinearSolverType::Klu => {
-                method.solve::<M, Eqn, <M as KluValidator<M>>::LS>(&mut self.problem, final_time)
-            }
-        };
+        let soln = RuntimeSolve(&mut self.problem).solve(method, linear_solver, final_time);
         Ok(Arc::new(self.finish(soln)?))
     }
 
@@ -790,15 +781,7 @@ where
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
-        let soln =
-            match linear_solver {
-                LinearSolverType::Default => method
-                    .solve_dense::<M, Eqn, <M as DefaultSolver>::LS>(&mut self.problem, &t_eval),
-                LinearSolverType::Lu => method
-                    .solve_dense::<M, Eqn, <M as LuValidator<M>>::LS>(&mut self.problem, &t_eval),
-                LinearSolverType::Klu => method
-                    .solve_dense::<M, Eqn, <M as KluValidator<M>>::LS>(&mut self.problem, &t_eval),
-            };
+        let soln = RuntimeSolve(&mut self.problem).solve_dense(method, linear_solver, &t_eval);
         Ok(Arc::new(self.finish(soln)?))
     }
 
@@ -816,16 +799,8 @@ where
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
-        let soln = self.solve_with_seed(seed, |problem| match linear_solver {
-            LinearSolverType::Default => {
-                method.solve_fwd_sens::<M, Eqn, <M as DefaultSolver>::LS>(problem, &t_eval)
-            }
-            LinearSolverType::Lu => {
-                method.solve_fwd_sens::<M, Eqn, <M as LuValidator<M>>::LS>(problem, &t_eval)
-            }
-            LinearSolverType::Klu => {
-                method.solve_fwd_sens::<M, Eqn, <M as KluValidator<M>>::LS>(problem, &t_eval)
-            }
+        let soln = self.solve_with_seed(seed, |problem| {
+            RuntimeSolve(problem).solve_fwd_sens(method, linear_solver, &t_eval)
         })?;
         Ok(Arc::new(soln))
     }
@@ -845,23 +820,11 @@ where
         let final_time = M::T::from_f64(final_time).unwrap();
         let integrate_out = self.problem.integrate_out;
         self.problem.integrate_out = true;
-        let result = match linear_solver {
-            LinearSolverType::Default => method
-                .solve_continuous_adjoint::<M, Eqn, <M as DefaultSolver>::LS>(
-                    &mut self.problem,
-                    final_time,
-                ),
-            LinearSolverType::Lu => method
-                .solve_continuous_adjoint::<M, Eqn, <M as LuValidator<M>>::LS>(
-                    &mut self.problem,
-                    final_time,
-                ),
-            LinearSolverType::Klu => method
-                .solve_continuous_adjoint::<M, Eqn, <M as KluValidator<M>>::LS>(
-                    &mut self.problem,
-                    final_time,
-                ),
-        };
+        let result = RuntimeSolve(&mut self.problem).solve_continuous_adjoint(
+            method,
+            linear_solver,
+            final_time,
+        );
         self.problem.integrate_out = integrate_out;
         let (integral, gradient) = self.finish(result)?;
         Ok((integral.to_tensor(), self.gradient_to_tensor(gradient)))
@@ -880,25 +843,8 @@ where
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
-        let result = match linear_solver {
-            LinearSolverType::Default => method
-                .solve_adjoint_fwd::<M, Eqn, <M as DefaultSolver>::LS>(
-                    &mut self.problem,
-                    &t_eval,
-                    linear_solver,
-                ),
-            LinearSolverType::Lu => method.solve_adjoint_fwd::<M, Eqn, <M as LuValidator<M>>::LS>(
-                &mut self.problem,
-                &t_eval,
-                linear_solver,
-            ),
-            LinearSolverType::Klu => method
-                .solve_adjoint_fwd::<M, Eqn, <M as KluValidator<M>>::LS>(
-                    &mut self.problem,
-                    &t_eval,
-                    linear_solver,
-                ),
-        };
+        let result =
+            RuntimeSolve(&mut self.problem).solve_adjoint_fwd(method, linear_solver, &t_eval);
         let (soln, checkpoint) = self.finish(result)?;
         Ok((
             Arc::new(soln),
@@ -926,28 +872,13 @@ where
         let dgdu_eval: <M::V as DefaultDenseMatrix>::M =
             self.read_input(dgdu_eval, &lane_shape, "dgdu_eval")?;
 
-        let result = match linear_solver {
-            LinearSolverType::Default => method
-                .solve_adjoint_bkwd::<M, Eqn, <M as DefaultSolver>::LS>(
-                    &mut self.problem,
-                    &checkpoint,
-                    &dgdu_eval,
-                    &t_eval,
-                ),
-            LinearSolverType::Lu => method.solve_adjoint_bkwd::<M, Eqn, <M as LuValidator<M>>::LS>(
-                &mut self.problem,
-                &checkpoint,
-                &dgdu_eval,
-                &t_eval,
-            ),
-            LinearSolverType::Klu => method
-                .solve_adjoint_bkwd::<M, Eqn, <M as KluValidator<M>>::LS>(
-                    &mut self.problem,
-                    &checkpoint,
-                    &dgdu_eval,
-                    &t_eval,
-                ),
-        };
+        let result = RuntimeSolve(&mut self.problem).solve_adjoint_bkwd(
+            method,
+            linear_solver,
+            &checkpoint,
+            &dgdu_eval,
+            &t_eval,
+        );
         let gradient = self.finish(result)?;
         Ok(self.gradient_to_tensor(gradient))
     }
@@ -966,23 +897,7 @@ where
         self.setup_problem(params)?;
 
         let t_eval: Vec<M::T> = read_times(t_eval)?;
-        let result = match linear_solver {
-            LinearSolverType::Default => method.solve_vjp_fwd::<M, Eqn, <M as DefaultSolver>::LS>(
-                &mut self.problem,
-                &t_eval,
-                linear_solver,
-            ),
-            LinearSolverType::Lu => method.solve_vjp_fwd::<M, Eqn, <M as LuValidator<M>>::LS>(
-                &mut self.problem,
-                &t_eval,
-                linear_solver,
-            ),
-            LinearSolverType::Klu => method.solve_vjp_fwd::<M, Eqn, <M as KluValidator<M>>::LS>(
-                &mut self.problem,
-                &t_eval,
-                linear_solver,
-            ),
-        };
+        let result = RuntimeSolve(&mut self.problem).solve_vjp_fwd(method, linear_solver, &t_eval);
         let (soln, checkpoint) = self.finish(result)?;
         Ok((
             Arc::new(soln),
@@ -1005,8 +920,7 @@ where
         let lane_shape = [self.problem.eqn.nout(), checkpoint.nt()];
         let dgdu_eval: <M::V as DefaultDenseMatrix>::M =
             self.read_directions(dgdu_eval, &lane_shape, "dgdu_eval")?;
-        let result =
-            OdeSolverType::solve_vjp_bkwd::<M, Eqn>(&mut self.problem, &checkpoint, &dgdu_eval);
+        let result = RuntimeSolve(&mut self.problem).solve_vjp_bkwd(&checkpoint, &dgdu_eval);
         let gradient = self.finish(result)?;
         Ok(self.gradient_to_tensor(gradient))
     }
@@ -1029,7 +943,7 @@ where
         let soln = self.solve_with_seed(seed, |problem| {
             // the pairs are for this solve only
             problem.sens_pairs = pairs.map(<[_]>::to_vec);
-            let soln = ode_solver_type2::solve_fwd_sens2(problem, method, linear_solver, &t_eval);
+            let soln = RuntimeSolve(problem).solve_fwd_sens2(method, linear_solver, &t_eval);
             problem.sens_pairs = None;
             soln
         })?;
@@ -1051,7 +965,7 @@ where
                 integrate_out: false,
             })?;
         let (soln, checkpoint) = self.fwd2(params, t_eval, seed, |problem, t_eval| {
-            ode_solver_type2::solve_adjoint2_fwd(problem, method, linear_solver, t_eval)
+            RuntimeSolve(problem).solve_adjoint2_fwd(method, linear_solver, t_eval)
         })?;
         Ok((soln, Adjoint2CheckpointWrapper(checkpoint)))
     }
@@ -1073,7 +987,9 @@ where
             &checkpoint,
             dgdu_eval,
             d2gdu2_eval,
-            ode_solver_type2::solve_adjoint2_bkwd,
+            |problem, checkpoint, dgdu, d2gdu2| {
+                RuntimeSolve(problem).solve_adjoint2_bkwd(checkpoint, dgdu, d2gdu2)
+            },
         )
     }
 
@@ -1090,7 +1006,7 @@ where
             .check_requirement(EqnRequirement::Vjp2(method))?;
         self.check_no_integrate_out()?;
         let (soln, checkpoint) = self.fwd2(params, t_eval, seed, |problem, t_eval| {
-            ode_solver_type2::solve_vjp2_fwd(problem, method, linear_solver, t_eval)
+            RuntimeSolve(problem).solve_vjp2_fwd(method, linear_solver, t_eval)
         })?;
         Ok((soln, Vjp2CheckpointWrapper(checkpoint)))
     }
@@ -1109,7 +1025,9 @@ where
             &checkpoint,
             dgdu_eval,
             d2gdu2_eval,
-            ode_solver_type2::solve_vjp2_bkwd,
+            |problem, checkpoint, dgdu, d2gdu2| {
+                RuntimeSolve(problem).solve_vjp2_bkwd(checkpoint, dgdu, d2gdu2)
+            },
         )
     }
 
@@ -1134,8 +1052,7 @@ where
             self.solve_with_seed(seed, |problem| {
                 // the integration of the output is for this solve only
                 let integrate_out = std::mem::replace(&mut problem.integrate_out, true);
-                let result = ode_solver_type2::solve_continuous_adjoint2(
-                    problem,
+                let result = RuntimeSolve(problem).solve_continuous_adjoint2(
                     method,
                     linear_solver,
                     final_time,

@@ -455,32 +455,20 @@ mod tests {
     /// The output `g = y^2` of the logistic model in closed form, with its first and second
     /// derivatives wrt the parameters from central differences.
     fn logistic_reference(p: &[f64], t_eval: &[f64]) -> (Cols, Vec<Cols>, Vec<Cols>) {
-        let g = |p: &[f64], t: f64| Logistic::solution(p, t).powi(2);
-        let shift = |p: &[f64], d: &[(usize, f64)]| {
-            let mut p = p.to_vec();
-            for &(i, h) in d {
-                p[i] += h;
-            }
-            p
-        };
-        let at = |f: &dyn Fn(f64) -> f64| t_eval.iter().map(|&t| vec![f(t)]).collect::<Cols>();
-        let ys = at(&|t| g(p, t));
-        let h = 1e-5;
-        let sens = (0..3)
-            .map(|k| {
-                at(&|t| (g(&shift(p, &[(k, h)]), t) - g(&shift(p, &[(k, -h)]), t)) / (2.0 * h))
-            })
-            .collect();
-        let h = 1e-4;
-        let pairs: Vec<_> = (0..3).flat_map(|k| (k..3).map(move |l| (k, l))).collect();
-        let sens2 = pairs
+        let ys = t_eval
             .iter()
-            .map(|&(k, l)| {
-                at(&|t| {
-                    let gs = |a: f64, b: f64| g(&shift(p, &[(k, a), (l, b)]), t);
-                    (gs(h, h) - gs(h, -h) - gs(-h, h) + gs(-h, -h)) / (4.0 * h * h)
-                })
-            })
+            .map(|&t| vec![Logistic::solution(p, t).powi(2)])
+            .collect();
+        let derivatives: Vec<_> = t_eval
+            .iter()
+            .map(|&t| Logistic::output_derivatives(p, t))
+            .collect();
+        let sens = (0..3)
+            .map(|k| derivatives.iter().map(|(g, _)| vec![g[k]]).collect())
+            .collect();
+        let sens2 = (0..3)
+            .flat_map(|k| (k..3).map(move |l| (k, l)))
+            .map(|(k, l)| derivatives.iter().map(|(_, h)| vec![h[k][l]]).collect())
             .collect();
         (ys, sens, sens2)
     }
@@ -1136,7 +1124,7 @@ mod tests {
             };
             if problem.eqn.reset().is_none() {
                 assert!(matches!(stop, crate::OdeSolverStopReason::RootFound(..)));
-                soln.truncate_sens2::<Ls, _, _>(&solver).unwrap();
+                soln.truncate_sens2(&solver).unwrap();
                 assert_eq!(soln.ts.last(), Some(&t_root));
                 assert!(soln.is_complete());
                 break;

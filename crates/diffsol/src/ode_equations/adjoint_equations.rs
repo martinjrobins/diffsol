@@ -710,8 +710,11 @@ where
         self.context.borrow().checkpointers.last().unwrap().last_t()
     }
 
-    pub fn last_h(&self) -> Option<Eqn::T> {
-        self.context.borrow().checkpointers.last().unwrap().last_h()
+    /// The step size of the forward state at [Self::last_t].
+    pub(crate) fn last_state_h(&self) -> Eqn::T {
+        let context = self.context.borrow();
+        let last = context.checkpointers.last().unwrap();
+        last.last_checkpoint().as_ref().h
     }
 
     pub(crate) fn checkpointing_len(&self) -> usize {

@@ -96,19 +96,6 @@ where
         Some(self.ts[self.ts.len() - 1])
     }
 
-    /// Get the last time step size in the interpolator.
-    ///
-    /// # Returns
-    /// The difference between the last two time points, or `None` if there are
-    /// fewer than two time points.
-    pub fn last_h(&self) -> Option<V::T> {
-        let [.., t0, t1] = self.ts[..] else {
-            return None;
-        };
-        // a segment after a reset at the last time has no length, and so no step
-        (t0 != t1).then(|| t1 - t0)
-    }
-
     /// Replace the samples with those of a new solve from `state0` to `state1`.
     ///
     /// `tstop` is the stop time of the forward solve that made the two states. Near a stop time a
@@ -474,15 +461,6 @@ where
 
     pub fn end_t(&self) -> Eqn::T {
         self.checkpoints[self.checkpoints.len() - 1].as_ref().t
-    }
-
-    /// Get the last time step size in the current segment.
-    ///
-    /// # Returns
-    /// The difference between the last two time points in the current segment,
-    /// or `None` if the segment has fewer than two points.
-    pub fn last_h(&self) -> Option<Eqn::T> {
-        self.segment.borrow().last_h()
     }
 
     /// Interpolate the solution at a given time point.

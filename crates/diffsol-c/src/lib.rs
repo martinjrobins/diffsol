@@ -454,7 +454,6 @@ pub mod ode_options;
 /// `OdeSolverOptions`, using `f64` for floating-point values and `usize` for integer fields.
 #[path = "ode_options_c.rs"]
 pub mod ode_options_c;
-mod ode_solver_tag;
 /// ODE solver method type.
 ///
 /// This module defines [OdeSolverType], an enum specifying which ODE integration method to use:
@@ -462,9 +461,6 @@ mod ode_solver_tag;
 /// - [OdeSolverType::Esdirk34] — Explicit Singly Diagonally Implicit Runge-Kutta (moderately stiff).
 /// - [OdeSolverType::TrBdf2] — Trapezoidal BDF of order 2 (moderately stiff).
 /// - [OdeSolverType::Tsit45] — Tsitouras 4/5th order Explicit Runge-Kutta (non-stiff, explicit).
-///
-/// The internal `solve` methods on this enum dispatch to the appropriate diffsol solver type
-/// via tag structs defined in the private `ode_solver_tag` module.
 pub mod ode_solver_type;
 mod ode_solver_type2;
 /// C FFI functions for querying and converting [OdeSolverType] enum values.

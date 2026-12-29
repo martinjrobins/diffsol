@@ -13,6 +13,7 @@ pub mod explicit_rk;
 pub mod jacobian_update;
 pub mod method;
 pub mod no_checkpointing_solver;
+pub mod ode_method;
 pub mod pi_controller;
 pub mod problem;
 pub(crate) mod root_event;

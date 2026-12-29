@@ -1,8 +1,8 @@
 use crate::{
     ode_equations::sens_equations::ParamTerm, ode_solver::sensitivities2::Sens2Writer,
-    ode_solver_error, Context, DefaultDenseMatrix, DenseMatrix, DiffsolError, LinearSolver, Matrix,
-    MatrixCommon, OdeEquations, OdeEquationsImplicitHessian, OdeEquationsImplicitSens,
-    OdeSolverProblem, OdeSolverStopReason, Scalar, Sensitivities2OdeSolverMethod, StateRef,
+    ode_solver_error, Context, DefaultDenseMatrix, DenseMatrix, DiffsolError, Matrix, MatrixCommon,
+    OdeEquations, OdeEquationsImplicitHessian, OdeEquationsImplicitSens, OdeSolverProblem,
+    OdeSolverStopReason, Scalar, Sensitivities2OdeSolverMethod, StateRef,
 };
 
 pub(crate) enum SolutionMode<T: Scalar> {
@@ -170,10 +170,9 @@ impl<V: DefaultDenseMatrix> Solution<V> {
 
     /// As [Self::truncate_sens], for a solve of the second-order sensitivities with
     /// [`crate::Sensitivities2OdeSolverMethod::solve_soln_second_order_sensitivities`]. `solver`
-    /// is the solver that stopped at the root, and `LS` is the solver for its mass matrix.
-    pub fn truncate_sens2<'a, LS, Eqn, S>(&mut self, solver: &S) -> Result<(), DiffsolError>
+    /// is the solver that stopped at the root.
+    pub fn truncate_sens2<'a, Eqn, S>(&mut self, solver: &S) -> Result<(), DiffsolError>
     where
-        LS: LinearSolver<Eqn::M>,
         Eqn: OdeEquationsImplicitHessian<T = V::T, V = V, C = V::C> + 'a,
         S: Sensitivities2OdeSolverMethod<'a, Eqn>,
         V: 'a,
@@ -190,7 +189,7 @@ impl<V: DefaultDenseMatrix> Solution<V> {
         let state = solver.state();
         let lanes = solver.sens2_eqn().lanes();
         Sens2Writer::new(solver.problem(), solver.augmented_eqn().unwrap(), lanes)
-            .write_stop::<LS>(
+            .write_stop::<S::LS>(
                 lanes,
                 &state,
                 *root_idx,
