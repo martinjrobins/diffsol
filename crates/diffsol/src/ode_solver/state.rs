@@ -1334,21 +1334,14 @@ mod test {
         matrix::dense_nalgebra_serial::NalgebraMat,
         ode_equations::test_models::{
             exponential_decay::exponential_decay_problem,
-            exponential_decay::exponential_decay_problem_sens_with_non_unit_mass,
-            exponential_decay::exponential_decay_with_constant_reset_problem_sens,
+            exponential_decay::exponential_decay_problem_with_mass,
             exponential_decay::exponential_decay_with_reset_problem,
-            exponential_decay::exponential_decay_with_reset_problem_sens,
-            exponential_decay_with_algebraic::exponential_decay_with_algebraic_problem_sens,
-            nonlinear_algebraic::{
-                nonlinear_algebraic_problem, nonlinear_algebraic_time_dependent_mass_problem,
-                power_algebraic_problem,
-            },
+            exponential_decay::exponential_decay_with_shift_reset_problem,
         },
         op::closure_with_sens::ClosureWithSens,
         BdfState, Context, LinearSolver, Matrix, NalgebraLU, NonLinearOp, OdeBuilder, OdeEquations,
         OdeSolverState, ParameterisedOp, Vector, VectorView, VectorViewMut,
     };
-    use num_traits::FromPrimitive;
 
     /// Run a generic state test for each matrix backend (nalgebra, faer sparse) and for
     /// both `BdfState` and `RkState`.
@@ -1426,159 +1419,7 @@ mod test {
         }
     }
 
-    consistency_tests!(test_consistent_initialisation);
-    consistency_tests!(test_consistent_initialisation_from_distant_guess);
-    consistency_tests!(test_consistent_initialisation_after_a_failed_line_search);
-
-    fn test_consistent_initialisation<M: Matrix, S: OdeSolverState<M::V>, LS: LinearSolver<M>>() {
-        let (mut problem, soln) = exponential_decay_with_algebraic_problem_sens::<M>();
-
-        for line_search in [false, true] {
-            problem.ic_options.use_linesearch = line_search;
-
-            let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-            s.as_ref().y.assert_eq_norm(
-                &soln.solution_points[0].state,
-                &problem.atol,
-                problem.rtol,
-                M::T::from_f64(10.).unwrap(),
-            );
-
-            let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
-            s.as_ref().y.assert_eq_norm(
-                &soln.solution_points[0].state,
-                &problem.atol,
-                problem.rtol,
-                M::T::from_f64(10.).unwrap(),
-            );
-            let sens_soln = soln.sens_solution_points.as_ref().unwrap();
-            let nchannels = sens_soln.len();
-            let mut s_i = M::V::zeros(s.as_ref().s.len(), problem.context().clone());
-            for (i, ssoln) in sens_soln.iter().enumerate() {
-                crate::ode_equations::augmented_channel(s.as_ref().s, nchannels, i, &mut s_i);
-                s_i.assert_eq_norm(
-                    &ssoln[0].state,
-                    &problem.atol,
-                    problem.rtol,
-                    M::T::from_f64(10.).unwrap(),
-                );
-            }
-        }
-    }
-
-    consistency_tests!(set_consistent_without_mass_after_state_change);
-    consistency_tests!(consistent_with_non_unit_mass);
-    consistency_tests!(consistent_algebraic_derivatives);
-    consistency_tests!(consistent_algebraic_derivatives_time_dependent_mass);
     consistency_tests!(new_without_initialise_augmented_sets_ds);
-
-    /// #481: with no mass matrix, set_consistent sets dy = f(y) after a change to y.
-    fn set_consistent_without_mass_after_state_change<
-        M: Matrix<T = f64>,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let (problem, _soln) = exponential_decay_problem::<M>(false);
-        let mut s = S::new_without_initialise(&problem).unwrap();
-        s.as_mut().y.fill(M::T::from_f64(2.0).unwrap());
-        s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
-        s.as_ref().dy.assert_eq_st(
-            &M::V::from_vec(vec![-0.2, -0.2], s.as_ref().dy.context().clone()),
-            1e-6,
-        );
-    }
-
-    /// #480: with a mass matrix M = diag(2, 1), dy = M^-1 f and ds = M^-1 (f_y s + f_p).
-    fn consistent_with_non_unit_mass<
-        M: Matrix<T = f64>,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let (problem, _soln) = exponential_decay_problem_sens_with_non_unit_mass::<M>();
-        // f = -k y = (-0.1, -0.1)
-        let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-        s.as_ref().y.assert_eq_st(
-            &M::V::from_vec(vec![1.0, 1.0], s.as_ref().y.context().clone()),
-            1e-6,
-        );
-        s.as_ref().dy.assert_eq_st(
-            &M::V::from_vec(vec![-0.05, -0.1], s.as_ref().dy.context().clone()),
-            1e-6,
-        );
-
-        let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
-        s.as_ref().dy.assert_eq_st(
-            &M::V::from_vec(vec![-0.05, -0.1], s.as_ref().dy.context().clone()),
-            1e-6,
-        );
-        // one channel per lane: s = dy0/dp = (dy0/dk, dy0/dy0) = ((0, 0), (1, 1))
-        s.as_ref().s.assert_eq_st(
-            &M::V::from_vec(vec![0.0, 0.0, 1.0, 1.0], s.as_ref().s.context().clone()),
-            1e-6,
-        );
-        // ds_k = M^-1 (-k s_k - y) = M^-1 (-1, -1), ds_y0 = M^-1 (-k s_y0) = M^-1 (-0.1, -0.1)
-        s.as_ref().ds.assert_eq_st(
-            &M::V::from_vec(
-                vec![-0.5, -1.0, -0.05, -0.1],
-                s.as_ref().ds.context().clone(),
-            ),
-            1e-6,
-        );
-    }
-
-    /// With algebraic states, dv and ds_v are the consistent values. For
-    /// `dy/dt = -k y`, `0 = z - y`: `dz = dy_1 = -k y_1` and `ds_z = ds_1 = -y_1` (s = 0).
-    fn consistent_algebraic_derivatives<
-        M: Matrix<T = f64>,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let (problem, _soln) = exponential_decay_with_algebraic_problem_sens::<M>();
-        let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-        s.as_ref().y.assert_eq_st(
-            &M::V::from_vec(vec![1.0, 1.0, 1.0], s.as_ref().y.context().clone()),
-            1e-6,
-        );
-        s.as_ref().dy.assert_eq_st(
-            &M::V::from_vec(vec![-0.1, -0.1, -0.1], s.as_ref().dy.context().clone()),
-            1e-6,
-        );
-
-        let s = S::new_with_sensitivities_and_consistent::<LS, _>(&problem, 1).unwrap();
-        s.as_ref().dy.assert_eq_st(
-            &M::V::from_vec(vec![-0.1, -0.1, -0.1], s.as_ref().dy.context().clone()),
-            1e-6,
-        );
-        s.as_ref().s.assert_eq_st(
-            &M::V::from_vec(vec![0.0, 0.0, 0.0], s.as_ref().s.context().clone()),
-            1e-6,
-        );
-        s.as_ref().ds.assert_eq_st(
-            &M::V::from_vec(vec![-1.0, -1.0, -1.0], s.as_ref().ds.context().clone()),
-            1e-6,
-        );
-    }
-
-    /// M(t) = diag(t, 0), du/dt = -u + v - 1, 0 = u - v - v^3 at t = 2: u = 2, v = 1, du = -1 and
-    /// dv = g_u du / (1 + 3 v^2) = -0.25.
-    fn consistent_algebraic_derivatives_time_dependent_mass<
-        M: Matrix<T = f64>,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let problem = nonlinear_algebraic_time_dependent_mass_problem::<M>();
-        let mut s = S::new_without_initialise(&problem).unwrap();
-        *s.as_mut().t = M::T::from_f64(2.0).unwrap();
-        s.as_mut().set_consistent::<LS, _>(&problem).unwrap();
-        s.as_ref().y.assert_eq_st(
-            &M::V::from_vec(vec![2.0, 1.0], s.as_ref().y.context().clone()),
-            1e-6,
-        );
-        s.as_ref().dy.assert_eq_st(
-            &M::V::from_vec(vec![-1.0, -0.25], s.as_ref().dy.context().clone()),
-            1e-6,
-        );
-    }
 
     /// new_without_initialise_augmented assumes M = I: ds = f_y s + f_p.
     #[allow(clippy::extra_unused_type_parameters)]
@@ -1587,7 +1428,7 @@ mod test {
         S: OdeSolverState<M::V>,
         LS: LinearSolver<M>,
     >() {
-        let (problem, _soln) = exponential_decay_problem_sens_with_non_unit_mass::<M>();
+        let (problem, _soln) = exponential_decay_problem_with_mass::<M>();
         let s = S::new_with_sensitivities(&problem, 1).unwrap();
         s.as_ref().dy.assert_eq_st(
             &M::V::from_vec(vec![-0.1, -0.1], s.as_ref().dy.context().clone()),
@@ -1603,66 +1444,12 @@ mod test {
         );
     }
 
-    fn test_consistent_initialisation_from_distant_guess<
-        M: Matrix,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let mut problem = nonlinear_algebraic_problem::<M>();
-        let from = |values: [f64; 2]| {
-            M::V::from_vec(
-                values.map(|v| M::T::from_f64(v).unwrap()).to_vec(),
-                problem.context().clone(),
-            )
-        };
-        // du = -u + v - 1 = -2 and dv = du / (1 + 3 v^2) = -0.5
-        let y_expect = from([2.0, 1.0]);
-        let dy_expect = from([-2.0, -0.5]);
-
-        for line_search in [false, true] {
-            problem.ic_options.use_linesearch = line_search;
-
-            let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-            let tol = M::T::from_f64(10.).unwrap();
-            s.as_ref()
-                .y
-                .assert_eq_norm(&y_expect, &problem.atol, problem.rtol, tol);
-            s.as_ref()
-                .dy
-                .assert_eq_norm(&dy_expect, &problem.atol, problem.rtol, tol);
-        }
-    }
-
-    fn test_consistent_initialisation_after_a_failed_line_search<
-        M: Matrix,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let problem = power_algebraic_problem::<M>();
-        let from = |values: [f64; 2]| {
-            M::V::from_vec(
-                values.map(|v| M::T::from_f64(v).unwrap()).to_vec(),
-                problem.context().clone(),
-            )
-        };
-
-        let s = S::new_and_consistent::<LS, _>(&problem, 1).unwrap();
-        let tol = M::T::from_f64(10.).unwrap();
-        s.as_ref()
-            .y
-            .assert_eq_norm(&from([1.0, 1.0]), &problem.atol, problem.rtol, tol);
-        s.as_ref()
-            .dy
-            // du = -u = -1 and dv = du / (10 v^9) = -0.1
-            .assert_eq_norm(&from([-1.0, -0.1]), &problem.atol, problem.rtol, tol);
-    }
-
     #[test]
     fn step_size_preserves_negative_direction() {
         type M = crate::NalgebraMat<f64>;
         type V = crate::NalgebraVec<f64>;
 
-        let (mut problem, _soln) = exponential_decay_problem::<M>(false);
+        let (mut problem, _soln) = exponential_decay_problem::<M>(1);
         problem.h0 = -problem.h0.abs();
 
         let mut state = BdfState::<V>::new_without_initialise(&problem).unwrap();
@@ -1718,47 +1505,6 @@ mod test {
             .unwrap()
     }
 
-    #[allow(dead_code)]
-    fn scalar_problem_adjoint(
-        lambda: f64,
-    ) -> crate::OdeSolverProblem<
-        impl crate::OdeEquationsImplicitAdjoint<
-            M = TestMat,
-            V = TestVec,
-            T = f64,
-            C = crate::NalgebraContext,
-        >,
-    > {
-        OdeBuilder::<TestMat>::new()
-            .p([1.0, -2.0])
-            .integrate_out(true)
-            .rhs_adjoint_implicit(
-                move |x, _p, _t, y| y[0] = lambda * x[0],
-                move |_x, _p, _t, v, y| y[0] = lambda * v[0],
-                move |_x, _p, _t, v, y| y[0] = -lambda * v[0],
-                |_x, _p, _t, _v, y| y.fill(0.0),
-            )
-            .init_adjoint(|_p, _t, y| y[0] = 0.0, |_p, _t, _v, y| y.fill(0.0), 1)
-            .out_adjoint_implicit(
-                |x, _p, _t, y| {
-                    y[0] = x[0];
-                    y[1] = 2.0 * x[0];
-                },
-                |_x, _p, _t, v, y| {
-                    y[0] = v[0];
-                    y[1] = 2.0 * v[0];
-                },
-                |_x, _p, _t, v, y| y[0] = -(v[0] + 2.0 * v[1]),
-                |_x, _p, _t, v, y| {
-                    y[0] = 0.5 * v[0] - 0.25 * v[1];
-                    y[1] = -0.75 * v[0] + 0.5 * v[1];
-                },
-                2,
-            )
-            .build()
-            .unwrap()
-    }
-
     fn scalar_problem_with_mass(
         lambda: f64,
     ) -> crate::OdeSolverProblem<
@@ -1776,59 +1522,6 @@ mod test {
                 }
             })
             .init(|_p, _t, y| y[0] = 0.0, 1)
-            .build()
-            .unwrap()
-    }
-
-    #[allow(dead_code)]
-    fn scalar_problem_with_mass_adjoint(
-        lambda: f64,
-    ) -> crate::OdeSolverProblem<
-        impl crate::OdeEquationsImplicitAdjoint<
-            M = TestMat,
-            V = TestVec,
-            T = f64,
-            C = crate::NalgebraContext,
-        >,
-    > {
-        OdeBuilder::<TestMat>::new()
-            .p([1.0, -2.0])
-            .integrate_out(true)
-            .rhs_adjoint_implicit(
-                move |x, _p, _t, y| y[0] = lambda * x[0],
-                move |_x, _p, _t, v, y| y[0] = lambda * v[0],
-                move |_x, _p, _t, v, y| y[0] = -lambda * v[0],
-                |_x, _p, _t, _v, y| y.fill(0.0),
-            )
-            .mass_adjoint(
-                |v: &[f64], _p: &[f64], _t, beta: f64, y: &mut [f64]| {
-                    for (y, v) in y.iter_mut().zip(v.iter()) {
-                        *y = *v + beta * *y;
-                    }
-                },
-                |v: &[f64], _p: &[f64], _t, beta: f64, y: &mut [f64]| {
-                    for (y, v) in y.iter_mut().zip(v.iter()) {
-                        *y = *v + beta * *y;
-                    }
-                },
-            )
-            .init_adjoint(|_p, _t, y| y[0] = 0.0, |_p, _t, _v, y| y.fill(0.0), 1)
-            .out_adjoint_implicit(
-                |x, _p, _t, y| {
-                    y[0] = x[0];
-                    y[1] = 2.0 * x[0];
-                },
-                |_x, _p, _t, v, y| {
-                    y[0] = v[0];
-                    y[1] = 2.0 * v[0];
-                },
-                |_x, _p, _t, v, y| y[0] = -(v[0] + 2.0 * v[1]),
-                |_x, _p, _t, v, y| {
-                    y[0] = 0.5 * v[0] - 0.25 * v[1];
-                    y[1] = -0.75 * v[0] + 0.5 * v[1];
-                },
-                2,
-            )
             .build()
             .unwrap()
     }
@@ -1995,7 +1688,7 @@ mod test {
 
     #[test]
     fn state_ref_mut_apply_reset_uses_equation_reset() {
-        let (problem, _soln) = exponential_decay_with_reset_problem::<TestMat>();
+        let problem = exponential_decay_with_reset_problem::<TestMat>();
         let mut state = TestState::new_without_initialise(&problem).unwrap();
         {
             let mut state_mut = state.as_mut();
@@ -2015,7 +1708,7 @@ mod test {
     /// apply_reset updates dg for the new y. With no output function, dg = y.
     #[test]
     fn apply_reset_updates_dg() {
-        let (mut problem, _soln) = exponential_decay_with_reset_problem::<TestMat>();
+        let mut problem = exponential_decay_with_reset_problem::<TestMat>();
         problem.integrate_out = true;
         let mut state = TestState::new_without_initialise(&problem).unwrap();
         state.as_mut().y.fill(0.6);
@@ -2096,7 +1789,7 @@ mod test {
     /// ds_k = -k s_k - y and ds_y0 = -k s_y0.
     #[test]
     fn state_ref_mut_apply_reset_with_sens_updates_state_and_sensitivities() {
-        let (problem, _soln) = exponential_decay_with_constant_reset_problem_sens::<TestMat>();
+        let problem = exponential_decay_with_reset_problem::<TestMat>();
         let t_root = 10.0 * f64::ln(5.0 / 3.0);
         for with_mass_variant in [false, true] {
             let mut state = TestState::new_with_sensitivities(&problem, 1).unwrap();
@@ -2142,7 +1835,7 @@ mod test {
 
     #[test]
     fn apply_reset_with_sens_rejects_invalid_root_index() {
-        let (problem, _soln) = exponential_decay_with_reset_problem_sens::<TestMat>();
+        let problem = exponential_decay_with_shift_reset_problem::<TestMat>();
         let mut state = TestState::new_with_sensitivities(&problem, 1).unwrap();
 
         let err = state
@@ -2619,80 +2312,5 @@ mod test {
             err,
             DiffsolError::OdeSolverError(OdeSolverError::MassMatrixNotSupported)
         ));
-    }
-
-    /// A 2-state DAE with `u' = -u` and `0 = v - u`, and the mass matrix
-    /// `M = [[1, m01], [m10, 0]]`: `v` is algebraic (zero on the diagonal).
-    fn dae_problem_with_mass<M: Matrix<T = f64>>(
-        m01: f64,
-        m10: f64,
-    ) -> crate::OdeSolverProblem<impl crate::OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>>
-    {
-        OdeBuilder::<M>::new()
-            .rhs_implicit(
-                |x: &[f64], _p: &[f64], _t, y: &mut [f64]| {
-                    y[0] = -x[0];
-                    y[1] = x[1] - x[0];
-                },
-                |_x: &[f64], _p: &[f64], _t, v: &[f64], y: &mut [f64]| {
-                    y[0] = -v[0];
-                    y[1] = v[1] - v[0];
-                },
-            )
-            .mass(move |v: &[f64], _p: &[f64], _t, beta: f64, y: &mut [f64]| {
-                y[0] = v[0] + m01 * v[1] + beta * y[0];
-                y[1] = m10 * v[0] + beta * y[1];
-            })
-            .init(
-                |_p: &[f64], _t, y: &mut [f64]| {
-                    y[0] = 1.0;
-                    y[1] = 1.0;
-                },
-                2,
-            )
-            .build()
-            .unwrap()
-    }
-
-    consistency_tests!(set_consistent_rejects_off_diagonal_mass_in_algebraic_rows_and_columns);
-    consistency_tests!(set_consistent_accepts_dae_mass_with_zero_algebraic_rows_and_columns);
-
-    /// #490: a non-zero mass entry in the row or column of an algebraic state is an error.
-    fn set_consistent_rejects_off_diagonal_mass_in_algebraic_rows_and_columns<
-        M: Matrix<T = f64>,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        // (m01, m10, expected position of the first off-diagonal entry found)
-        for (m01, m10, expected) in [(1.0, 0.0, (0, 1)), (0.0, 1.0, (1, 0))] {
-            let problem = dae_problem_with_mass::<M>(m01, m10);
-            let mut state = S::new_without_initialise(&problem).unwrap();
-            let err = state
-                .as_mut()
-                .set_consistent::<LS, _>(&problem)
-                .unwrap_err();
-            match err {
-                DiffsolError::OdeSolverError(OdeSolverError::MassMatrixAlgebraicOffDiagonal {
-                    row,
-                    col,
-                }) => assert_eq!((row, col), expected),
-                e => panic!("unexpected error: {e}"),
-            }
-        }
-    }
-
-    /// #490: a DAE mass matrix with zero algebraic rows and columns is accepted.
-    fn set_consistent_accepts_dae_mass_with_zero_algebraic_rows_and_columns<
-        M: Matrix<T = f64>,
-        S: OdeSolverState<M::V>,
-        LS: LinearSolver<M>,
-    >() {
-        let problem = dae_problem_with_mass::<M>(0.0, 0.0);
-        let mut state = S::new_without_initialise(&problem).unwrap();
-        state.as_mut().set_consistent::<LS, _>(&problem).unwrap();
-        state.as_ref().y.assert_eq_st(
-            &M::V::from_vec(vec![1.0, 1.0], state.as_ref().y.context().clone()),
-            1e-10,
-        );
     }
 }

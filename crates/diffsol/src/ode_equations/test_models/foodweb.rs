@@ -427,7 +427,6 @@ where
 fn soln<M: Matrix>(ctx: M::C) -> OdeSolverSolution<M::V> {
     let mut soln = OdeSolverSolution {
         solution_points: Vec::new(),
-        sens_solution_points: None,
         rtol: M::T::from_f64(1e-4).unwrap(),
         atol: M::V::from_element(2 * NUM_SPECIES, M::T::from_f64(1e-4).unwrap(), ctx.clone()),
         negative_time: false,

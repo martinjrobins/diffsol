@@ -115,7 +115,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             nalgebra_bdf,
             bdf,
             NalgebraLU,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             NalgebraMat<f64>
         );
         bench_implicit!(
@@ -123,7 +123,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             nalgebra_esdirk34,
             esdirk34,
             NalgebraLU,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             NalgebraMat<f64>
         );
         bench_implicit!(
@@ -131,14 +131,14 @@ fn criterion_benchmark(c: &mut Criterion) {
             nalgebra_tr_bdf2,
             tr_bdf2,
             NalgebraLU,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             NalgebraMat<f64>
         );
         bench_explicit!(
             g,
             nalgebra_tsit45,
             tsit45,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             NalgebraMat<f64>
         );
         bench_implicit!(
@@ -146,7 +146,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             faer_bdf,
             bdf,
             FaerLU,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             FaerMat<f64>
         );
         bench_implicit!(
@@ -154,7 +154,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             faer_esdirk34,
             esdirk34,
             FaerLU,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             FaerMat<f64>
         );
         bench_implicit!(
@@ -162,7 +162,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             faer_tr_bdf2,
             tr_bdf2,
             FaerLU,
-            exponential_decay_problem,
+            exponential_decay_problem(1),
             FaerMat<f64>
         );
         g.finish();
@@ -178,7 +178,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             nalgebra_bdf,
             bdf,
             NalgebraLU,
-            robertson,
+            robertson(false),
             NalgebraMat<f64>
         );
         bench_implicit!(
@@ -186,7 +186,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             nalgebra_esdirk34,
             esdirk34,
             NalgebraLU,
-            robertson,
+            robertson(false),
             NalgebraMat<f64>
         );
         bench_implicit!(
@@ -194,12 +194,26 @@ fn criterion_benchmark(c: &mut Criterion) {
             nalgebra_tr_bdf2,
             tr_bdf2,
             NalgebraLU,
-            robertson,
+            robertson(false),
             NalgebraMat<f64>
         );
-        bench_implicit!(g, faer_bdf, bdf, FaerLU, robertson, FaerMat<f64>);
-        bench_implicit!(g, faer_esdirk34, esdirk34, FaerLU, robertson, FaerMat<f64>);
-        bench_implicit!(g, faer_tr_bdf2, tr_bdf2, FaerLU, robertson, FaerMat<f64>);
+        bench_implicit!(g, faer_bdf, bdf, FaerLU, robertson(false), FaerMat<f64>);
+        bench_implicit!(
+            g,
+            faer_esdirk34,
+            esdirk34,
+            FaerLU,
+            robertson(false),
+            FaerMat<f64>
+        );
+        bench_implicit!(
+            g,
+            faer_tr_bdf2,
+            tr_bdf2,
+            FaerLU,
+            robertson(false),
+            FaerMat<f64>
+        );
 
         bench_diffsl!(
             g,

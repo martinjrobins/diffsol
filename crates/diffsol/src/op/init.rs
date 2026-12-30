@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_initop() {
-        let (problem, _soln) = exponential_decay_with_algebraic_problem::<Mcpu>(false);
+        let (problem, _soln) = exponential_decay_with_algebraic_problem::<Mcpu>(1);
         let y0 = Vcpu::from_vec(vec![1.0, 2.0, 3.0], *problem.context());
         let dy0 = Vcpu::from_vec(vec![4.0, 5.0, 6.0], *problem.context());
         let t = 0.0;
@@ -369,33 +369,10 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_initop_batched() {
-        use crate::{
-            ode_equations::test_models::exponential_decay_with_algebraic::{
-                exponential_decay_with_algebraic_batched,
-                exponential_decay_with_algebraic_init_batched,
-                exponential_decay_with_algebraic_jacobian_batched,
-                exponential_decay_with_algebraic_mass_batched,
-            },
-            CudaContext, CudaMat, CudaVec, OdeBuilder,
-        };
+        use crate::{CudaMat, CudaVec};
 
-        let nbatch = 2;
-        let ctx = CudaContext::default().with_nbatch(nbatch);
-        let p_f64 = vec![0.1, 0.2];
-        let problem = OdeBuilder::<CudaMat<f64>>::new()
-            .context(ctx.clone())
-            .p(p_f64)
-            .rhs_implicit(
-                exponential_decay_with_algebraic_batched::<CudaMat<f64>>,
-                exponential_decay_with_algebraic_jacobian_batched::<CudaMat<f64>>,
-            )
-            .mass(exponential_decay_with_algebraic_mass_batched::<CudaMat<f64>>)
-            .init(
-                exponential_decay_with_algebraic_init_batched::<CudaMat<f64>>,
-                3,
-            )
-            .build()
-            .unwrap();
+        let (problem, _soln) = exponential_decay_with_algebraic_problem::<CudaMat<f64>>(2);
+        let ctx = problem.context().clone();
 
         let y0 = CudaVec::from_vec(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0], ctx.clone());
         let t = 0.0;

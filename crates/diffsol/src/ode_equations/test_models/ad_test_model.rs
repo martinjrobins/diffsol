@@ -117,6 +117,9 @@ impl<M: Matrix> NonLinearOpJacobian for AdTestRhs<M> {
 
 /// `y = -J^T v`
 impl<M: Matrix> NonLinearOpAdjoint for AdTestRhs<M> {
+    fn adjoint_sparsity(&self) -> Option<M::Sparsity> {
+        full_sparsity::<M>()
+    }
     fn jac_transpose_mul_inplace(&self, x: &M::V, _t: M::T, v: &M::V, y: &mut M::V) {
         let (p, dae) = (self.p, self.dae);
         y.for_each_batch([x, v], move |y, [x, v], _| {
@@ -151,6 +154,9 @@ impl<M: Matrix> NonLinearOpSens for AdTestRhs<M> {
 
 /// `y = -f_p^T v`
 impl<M: Matrix> NonLinearOpSensAdjoint for AdTestRhs<M> {
+    fn sens_adjoint_sparsity(&self) -> Option<M::Sparsity> {
+        full_sparsity::<M>()
+    }
     fn sens_transpose_mul_inplace(&self, x: &M::V, _t: M::T, v: &M::V, y: &mut M::V) {
         let dae = self.dae;
         y.for_each_batch([x, v], move |y, [x, v], _| {
@@ -300,6 +306,9 @@ impl<M: Matrix> LinearOp for AdTestMass<M> {
 }
 
 impl<M: Matrix> LinearOpTranspose for AdTestMass<M> {
+    fn transpose_sparsity(&self) -> Option<M::Sparsity> {
+        full_sparsity::<M>()
+    }
     fn gemv_transpose_inplace(&self, x: &M::V, _t: M::T, beta: M::T, y: &mut M::V) {
         Self::gemv(x, beta, y);
     }
@@ -402,6 +411,21 @@ pub fn ad_test_problem<M: Matrix>(
         Default::default(),
     )
     .unwrap()
+}
+
+/// The model for the tests of the sensitivities, with derivative solves that converge to 1e-6.
+/// `max_iter` limits them, if given.
+#[cfg(test)]
+pub(crate) fn ad_test_problem_for_sens<M: Matrix<T = f64>>(
+    dae: bool,
+    max_iter: Option<usize>,
+) -> OdeSolverProblem<AdTestEqn<M>> {
+    let mut problem = ad_test_problem::<M>([1.5, 3.0, 1.0], dae, 1e-8);
+    problem.ode_options.derivative_solve_tolerance = 1e-6;
+    if let Some(max_iter) = max_iter {
+        problem.ode_options.derivative_solve_max_iter = max_iter;
+    }
+    problem
 }
 
 #[cfg(test)]

@@ -25,8 +25,8 @@ use num_traits::{abs, FromPrimitive, One, ToPrimitive, Zero};
 
 use super::jacobian_update::SolverState;
 use super::method::{
-    check_interpolate_bounds, check_interpolate_shape, check_interpolate_time, root_at_tstop,
-    tstop_roundoff,
+    at_stop_time, check_interpolate_bounds, check_interpolate_shape, check_interpolate_time,
+    root_at_tstop, tstop_roundoff,
 };
 use super::pi_controller::pi_controller_raw;
 use super::OdeSolverStatistics;
@@ -545,12 +545,12 @@ where
         if self.problem.ode_options.fixed_step {
             return Err(DiffsolError::from(OdeSolverError::StopTimeWithFixedStep));
         }
-        self.tstop = Some(tstop);
+        // a stop time that is rejected is not kept
+        self.tstop = None;
         if let Some(OdeSolverStopReason::TstopReached) = self.handle_tstop(tstop)? {
-            let error = OdeSolverError::StopTimeAtCurrentTime;
-            self.tstop = None;
-            return Err(DiffsolError::from(error));
+            return Err(DiffsolError::from(OdeSolverError::StopTimeAtCurrentTime));
         }
+        self.tstop = Some(tstop);
         Ok(())
     }
 
@@ -560,12 +560,12 @@ where
     pub(crate) fn check_tstop(
         &mut self,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
-        let Some(tstop) = self.tstop else {
+        let Some(tstop) = self.tstop.take() else {
             return Ok(None);
         };
         let reason = self.handle_tstop(tstop)?;
-        if reason.is_some() {
-            self.tstop = None;
+        if reason.is_none() {
+            self.tstop = Some(tstop);
         }
         Ok(reason)
     }
@@ -943,23 +943,13 @@ where
         tstop: Eqn::T,
     ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
         let state = &mut self.state;
-        // check if the we are at tstop
-        let troundoff = tstop_roundoff(tstop, state.h);
-        if abs(state.t - tstop) <= troundoff {
+        if at_stop_time(state.t, state.h, tstop)? {
             state.t = tstop;
             return Ok(Some(OdeSolverStopReason::TstopReached));
-        } else if (state.h > Eqn::T::zero() && tstop < state.t - troundoff)
-            || (state.h < Eqn::T::zero() && tstop > state.t + troundoff)
-        {
-            return Err(DiffsolError::from(
-                OdeSolverError::StopTimeBeforeCurrentTime {
-                    stop_time: tstop.to_f64().unwrap(),
-                    state_time: (state.t).to_f64().unwrap(),
-                },
-            ));
         }
 
         // check if the next step will be beyond tstop, if so adjust the step size
+        let troundoff = tstop_roundoff(tstop, state.h);
         if (state.h > Eqn::T::zero() && state.t + state.h > tstop + troundoff)
             || (state.h < Eqn::T::zero() && state.t + state.h < tstop - troundoff)
         {
@@ -1855,7 +1845,7 @@ mod tests {
 
     #[test]
     fn explicit_rk_rejects_mass_matrices() {
-        let (problem, _soln) = exponential_decay_with_algebraic_problem::<M>(false);
+        let (problem, _soln) = exponential_decay_with_algebraic_problem::<M>(1);
         let err = Rk::<_, M>::check_explicit_rk(&problem, &Tableau::tsit45()).unwrap_err();
         assert!(matches!(
             err,
@@ -1865,7 +1855,7 @@ mod tests {
 
     #[test]
     fn explicit_rk_rejects_invalid_a_diagonal() {
-        let (problem, _soln) = exponential_decay_problem::<M>(false);
+        let (problem, _soln) = exponential_decay_problem::<M>(1);
         let err =
             Rk::<_, M>::check_explicit_rk(&problem, &make_invalid_explicit_tableau()).unwrap_err();
         expect_invalid_tableau(err);
@@ -1873,7 +1863,7 @@ mod tests {
 
     #[test]
     fn sdirk_rk_rejects_invalid_first_diagonal_entry() {
-        let (problem, _soln) = exponential_decay_problem::<M>(false);
+        let (problem, _soln) = exponential_decay_problem::<M>(1);
         let err = check_sdirk_for_problem(&problem, &make_invalid_sdirk_tableau()).unwrap_err();
         expect_invalid_tableau(err);
     }

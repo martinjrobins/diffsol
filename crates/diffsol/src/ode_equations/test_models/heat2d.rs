@@ -97,42 +97,9 @@ pub fn heat2d_diffsl_problem<
     (problem, soln)
 }
 
-fn _pde_solution<T: Scalar>(x: T, y: T, t: T, max_terms: usize) -> T {
-    let mut u = T::zero();
-    let pi = T::from_f64(std::f64::consts::PI).unwrap();
-    let four = T::from_f64(4.0).unwrap();
-    let two = T::from_f64(2.0).unwrap();
-    let sixteen = T::from_f64(16.0).unwrap();
-
-    for n in 1..=max_terms {
-        let nt = T::from_f64(n as f64).unwrap();
-        for m in 1..=max_terms {
-            let mt = T::from_f64(m as f64).unwrap();
-            let pi_mt = pi * mt;
-            let pi_nt = pi * nt;
-            let pi_cubed = pi * pi * pi;
-            let mt_cubed = mt * mt * mt;
-            let nt_cubed = nt * nt * nt;
-            let ii = (-pi * mt * pi_mt.sin() - two * pi_mt.cos() + two) / (pi_cubed * mt_cubed);
-            let jj = (-pi * nt * pi_nt.sin() - two * pi_nt.cos() + two) / (pi_cubed * nt_cubed);
-            let coefficient = four * sixteen * ii * jj;
-
-            let sin_term = (pi_nt * x).sin() * (pi_mt * y).sin();
-            let nt_pi_sq = pi_nt * pi_nt;
-            let mt_pi_sq = pi_mt * pi_mt;
-            let exp_term = ((-nt_pi_sq - mt_pi_sq) * t).exp();
-
-            u += coefficient * sin_term * exp_term;
-        }
-    }
-
-    u
-}
-
 fn soln<M: Matrix>(ctx: M::C) -> OdeSolverSolution<M::V> {
     let mut soln = OdeSolverSolution {
         solution_points: Vec::new(),
-        sens_solution_points: None,
         rtol: M::T::from_f64(1e-5).unwrap(),
         atol: M::V::from_element(1, M::T::from_f64(1e-5).unwrap(), ctx.clone()),
         negative_time: false,

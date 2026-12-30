@@ -245,7 +245,7 @@ cargo +nightly test --release -p diffsol --features autodiff
 
 ### Writing Tests
 
-When adding new functionality or fixing bugs, [include tests](https://doc.rust-lang.org/book/ch11-00-testing.html). diffsol currently only has unit tests and some documentation tests, but please feel free to add integration tests as needed.
+When adding new functionality or fixing bugs, [include tests](https://doc.rust-lang.org/book/ch11-00-testing.html). A test of what a solver does (its solution, sensitivities, adjoints, events, or errors) is normally an integration test that runs on all the solvers. A test of private code, or of behaviour that only one solver has (for example the order control of BDF), is a unit test.
 
 #### Unit Tests
 
@@ -265,16 +265,46 @@ mod tests {
 
 #### Integration Tests
 
-Add integration tests in the `tests/` directory at the root of the crate:
+The integration tests of the solvers are in `crates/diffsol/tests/`, with one file for each functionality:
+
+| File | Functionality |
+|---|---|
+| `solve.rs` | solutions, output integrals, stop times, roots, resets, checkpoints |
+| `sens.rs`, `sens2.rs` | first- and second-order forward sensitivities |
+| `adjoint.rs`, `adjoint2.rs` | first- and second-order continuous adjoints |
+| `step_vjp.rs`, `step_vjp2.rs` | first- and second-order discrete adjoints |
+
+Each file has generic `check_*` functions, and a `solver_tests!` table that runs them on the solvers and the linear algebra backends:
 
 ```rust
-// tests/my_integration_test.rs
-use diffsol::*;
-
-#[test]
-fn test_integration() {
-    // Your integration test here
+solver_tests! {
+    mod nalgebra<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
+        stop_times: check_stop_times(exponential_decay_problem::<M>(1));
+    }
 }
+```
+
+This row makes the tests `nalgebra::bdf::stop_times`, `nalgebra::tr_bdf2::stop_times`, and so on. To run them:
+
+```bash
+cargo test -p diffsol --test solve stop_times
+```
+
+To add a test:
+
+- **A new model or backend for an existing check**: add a row. All the solvers run on `nalgebra`, and the other backends have a small sample of the rows. Stiff problems and problems with a mass matrix are in the groups without `tsit45`.
+- **A new check**: write a `check_*` function that is generic over the solver, with one of the `OdeMethod*` traits. It takes the method, then the arguments in the row.
+- **An invalid input**: add a test to the `errors` module of the file.
+- **A new model**: add it to `crates/diffsol/src/ode_equations/test_models/`, which the unit tests, the integration tests and the benchmarks share.
+
+Compare vectors with the helpers in `tests/common/check.rs`, such as `assert_state`. They use the norm and the tolerances of the solver, and a factor for the error that is permitted.
+
+If a test finds a bug that you do not fix, give it `#[ignore = "bug: ..."]` and describe the bug in `crates/diffsol/tests/FOLLOW_UP.md`.
+
+The `statistics` modules have [insta](https://insta.rs) snapshots of the number of steps, solver iterations and function calls. They fail when a change makes a solver do more or less work. If the change is intended, update them and include them in your pull request (requires `cargo-insta`):
+
+```bash
+cargo insta test -p diffsol --review
 ```
 
 #### Documentation Tests

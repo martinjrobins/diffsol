@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
 
+use super::{exact_solution, logistic::logistic_state};
 use crate::{
     ode_solver::problem::OdeSolverSolution, ConstantOp, ConstantOpSens, ConstantOpSensAdjoint,
     Context, CudaContext, CudaMat, CudaVec, NonLinearOp, NonLinearOpAdjoint, NonLinearOpJacobian,
@@ -251,86 +252,9 @@ pub fn logistic_cuda_problem<T: ScalarCuda>(
         Default::default(),
     )
     .unwrap();
-    let mut soln = OdeSolverSolution {
-        atol: problem.atol.clone(),
-        rtol: problem.rtol,
-        ..Default::default()
-    };
-    for i in 0..10 {
-        let t = i as f64;
-        let y = |r: f64| {
-            let e = (r * t).exp();
-            Y0 * e / (1.0 - Y0 + Y0 * e)
-        };
-        let dydr = lanes(&|r| t * y(r) * (1.0 - y(r)));
-        soln.push_sens(lanes(&y), T::from_f64(t).unwrap(), &[dydr]);
-    }
+    let y0 = T::from_f64(Y0).unwrap();
+    let soln = exact_solution(&problem, (0..10).map(f64::from), |p, t| {
+        vec![logistic_state(p[0], T::one(), y0, t)]
+    });
     (problem, soln)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ode_solver::tests::{
-            setup_test_adjoint_sum_squares, test_adjoint_sum_squares, test_ode_solver,
-        },
-        CudaLU, OdeSolverMethod,
-    };
-
-    const RATES: [f64; 2] = [1.0, 0.5];
-
-    #[test]
-    fn bdf_cuda_kernels_logistic() {
-        for rates in [&RATES[..1], &RATES[..]] {
-            let (problem, soln) = logistic_cuda_problem::<f64>(rates);
-            let mut s = problem.bdf::<CudaLU<f64>>().unwrap();
-            test_ode_solver(&mut s, soln, None, false, false);
-        }
-    }
-
-    #[test]
-    fn bdf_cuda_kernels_logistic_f32() {
-        let (problem, soln) = logistic_cuda_problem::<f32>(&RATES);
-        let mut s = problem.bdf::<CudaLU<f32>>().unwrap();
-        test_ode_solver(&mut s, soln, Some(1e-3), false, false);
-    }
-
-    #[test]
-    fn sdirk_cuda_kernels_logistic() {
-        let (problem, soln) = logistic_cuda_problem::<f64>(&RATES);
-        let mut s = problem.tr_bdf2::<CudaLU<f64>>().unwrap();
-        test_ode_solver(&mut s, soln, None, false, false);
-        let (problem, soln) = logistic_cuda_problem::<f64>(&RATES);
-        let mut s = problem.esdirk34::<CudaLU<f64>>().unwrap();
-        test_ode_solver(&mut s, soln, None, false, false);
-    }
-
-    #[test]
-    fn tsit45_cuda_kernels_logistic() {
-        let (problem, soln) = logistic_cuda_problem::<f64>(&RATES);
-        let mut s = problem.tsit45().unwrap();
-        test_ode_solver(&mut s, soln, None, false, false);
-    }
-
-    #[test]
-    fn bdf_cuda_kernels_logistic_sens() {
-        let (problem, soln) = logistic_cuda_problem::<f64>(&RATES);
-        let mut s = problem.bdf_sens::<CudaLU<f64>>().unwrap();
-        test_ode_solver(&mut s, soln, None, false, true);
-    }
-
-    #[test]
-    fn bdf_cuda_kernels_logistic_adjoint() {
-        let (mut problem, soln) = logistic_cuda_problem::<f64>(&RATES);
-        let times = soln.solution_points.iter().map(|p| p.t).collect::<Vec<_>>();
-        let (dgdp, data) = setup_test_adjoint_sum_squares::<CudaLU<f64>, _>(&mut problem, &times);
-        let (problem, _) = logistic_cuda_problem::<f64>(&RATES);
-        let mut s = problem.bdf::<CudaLU<f64>>().unwrap();
-        let (checkpointer, soln, _) = s.solve_dense_with_checkpointing(&times, None).unwrap();
-        let adjoint = problem
-            .bdf_solver_adjoint::<CudaLU<f64>, _>(checkpointer, Some(s), Some(dgdp.ncols()))
-            .unwrap();
-        test_adjoint_sum_squares(adjoint, dgdp, soln, data, &times);
-    }
 }

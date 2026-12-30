@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn solver_default_clone_and_config_accessors_panic() {
         type M = NalgebraMat<f64>;
-        let (problem, _) = exponential_decay_problem::<M>(false);
+        let (problem, _) = exponential_decay_problem::<M>(1);
         let mut solver = make_solver(&problem);
         let _clone = solver.clone();
 
@@ -248,7 +248,7 @@ mod tests {
     fn solver_state_and_problem_methods_panic() {
         type M = NalgebraMat<f64>;
         type LS = NalgebraLU<f64>;
-        let (problem, _) = exponential_decay_problem::<M>(false);
+        let (problem, _) = exponential_decay_problem::<M>(1);
         let mut solver = make_solver(&problem);
 
         assert_panics_with!(
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn solver_step_interpolation_and_matrix_methods_panic() {
         type M = NalgebraMat<f64>;
-        let (problem, _) = exponential_decay_problem::<M>(false);
+        let (problem, _) = exponential_decay_problem::<M>(1);
         let mut solver = make_solver(&problem);
         let mut y = problem.eqn.init().call(problem.t0);
         let mut dy = y.clone();

@@ -26,8 +26,8 @@ macro_rules! setup_problem {
 pub(crate) use setup_problem;
 
 macro_rules! bench_implicit {
-    ($g:ident, $name:ident, $solver:ident, $ls:ident, $problem:ident, $m:ty) => {
-        let (problem, t_evals) = $crate::common::setup_problem!($problem::<$m>(false));
+    ($g:ident, $name:ident, $solver:ident, $ls:ident, $problem:ident($arg:expr), $m:ty) => {
+        let (problem, t_evals) = $crate::common::setup_problem!($problem::<$m>($arg));
         $g.bench_function(stringify!($name), |b| {
             b.iter(|| {
                 $crate::common::$solver::<_, $ls<_>>(&problem, &t_evals);
@@ -70,8 +70,8 @@ macro_rules! bench_implicit_rt {
 pub(crate) use bench_implicit_rt;
 
 macro_rules! bench_explicit {
-    ($g:ident, $name:ident, $solver:ident, $problem:ident, $m:ty) => {
-        let (problem, t_evals) = $crate::common::setup_problem!($problem::<$m>(false));
+    ($g:ident, $name:ident, $solver:ident, $problem:ident($arg:expr), $m:ty) => {
+        let (problem, t_evals) = $crate::common::setup_problem!($problem::<$m>($arg));
         $g.bench_function(stringify!($name), |b| {
             b.iter(|| {
                 $crate::common::$solver::<_>(&problem, &t_evals);
