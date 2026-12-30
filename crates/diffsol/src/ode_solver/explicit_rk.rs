@@ -302,7 +302,7 @@ where
             }
             let error_norm =
                 self.rk
-                    .error_norm(h, self.augmented_eqn.as_mut(), |_err: &mut Eqn::V| Ok(()))?;
+                    .error_norm(h, self.augmented_eqn.as_ref(), |_err: &mut Eqn::V| Ok(()))?;
             let factor = self.rk.factor(
                 error_norm,
                 1.0,

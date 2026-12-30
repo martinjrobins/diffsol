@@ -760,29 +760,21 @@ where
                 // no error control: accept the step
                 break 'step (Eqn::T::one(), Eqn::T::zero());
             }
-            let error_norm = if self.problem().eqn().mass().is_some() && self.op.is_some() {
-                let linear_solver = |x: &mut Eqn::V| {
-                    let mass = self.op.as_ref().unwrap().current_mass();
+            let has_mass = self.problem().eqn().mass().is_some();
+            let linear_solver = |x: &mut Eqn::V| {
+                if has_mass {
+                    let mass = match (self.op.as_ref(), self.s_op.as_ref()) {
+                        (Some(op), _) => op.current_mass(),
+                        // an adjoint solve backwards
+                        (None, s_op) => s_op.unwrap().current_mass(),
+                    };
                     let new_x = x.clone();
                     mass.gemv(Eqn::T::one(), &new_x, Eqn::T::zero(), x);
-                    self.nonlinear_solver.solve_linearised_in_place(x)
-                };
-                self.rk.error_norm(
-                    h,
-                    self.s_op.as_mut().map(|s_op| s_op.eqn_mut()),
-                    linear_solver,
-                )?
-            } else {
-                let linear_solver =
-                    |x: &mut Eqn::V| self.nonlinear_solver.solve_linearised_in_place(x);
-                // let linear_solver = |_x: &mut Eqn::V| Ok(());
-                self.rk.error_norm(
-                    h,
-                    self.s_op.as_mut().map(|s_op| s_op.eqn_mut()),
-                    linear_solver,
-                )?
+                }
+                self.nonlinear_solver.solve_linearised_in_place(x)
             };
-            //let error_norm = self.rk.error_norm(h, self.s_op.as_mut().map(|s_op| s_op.eqn_mut()), |_err: &mut Eqn::V| Ok(()))?;
+            let s_eqn = self.s_op.as_ref().map(|s_op| s_op.eqn());
+            let error_norm = self.rk.error_norm(h, s_eqn, linear_solver)?;
 
             let maxiter = self.convergence.max_iter() as f64;
             let niter = self.convergence.niter() as f64;

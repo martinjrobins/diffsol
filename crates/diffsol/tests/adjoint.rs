@@ -988,6 +988,38 @@ mod statistics {
         statistics
     }
 
+    /// The algebraic adjoint is `y` times a differential one, so its stages have a lower order: if
+    /// its error is in the error test, about one step in three fails.
+    #[cfg(feature = "diffsl-llvm")]
+    #[test]
+    fn algebraic_adjoint_does_not_fail_error_tests() {
+        let problem = diffsol::OdeBuilder::<M>::new()
+            .rtol(1e-8)
+            .atol([1e-8])
+            .p([1.0, 0.5])
+            .integrate_out(true)
+            .build_from_diffsl::<diffsol::LlvmModule>(
+                "
+                in_i { k = 1.0, q = 0.5 }
+                u_i { y = 1, z = 1.05 }
+                dudt_i { dydt = 0, dzdt = 0 }
+                M_i { dydt, 0 }
+                F_i { k * y * (1 - 0.3 * z), z - y - 0.1 * q * y * y }
+                out_i { y * z }
+                ",
+            )
+            .unwrap();
+        let mut solver = problem.esdirk34::<LS>().unwrap();
+        let (path, ..) = solver.solve_with_checkpointing(3.0, None).unwrap();
+        let mut adjoint = problem
+            .esdirk34_solver_adjoint::<LS, _>(path, Some(solver), None)
+            .unwrap();
+        step_to(&mut adjoint, 0.0);
+        let stats = adjoint.get_statistics();
+        assert!(stats.number_of_steps > 50);
+        assert!(stats.number_of_error_test_failures < 5, "{stats:?}");
+    }
+
     #[test]
     fn decay_integral() {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
@@ -1031,7 +1063,7 @@ mod statistics {
             |method: &_, problem: &_, _: &_| run_data(method, problem, &T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf          47        0      52       0     14      1      0      0     0    13   162    15     5   198
-        tr_bdf2      49        0     117       0     10      1      0      0     0     9   208    15     5   162
+        tr_bdf2      49        0     117       0     10      1      0      0     0     9   208    15     5   163
         esdirk34     18        1      74       0     10      1      0      0     1     8   188    15     5   193
         "###);
     }
@@ -1043,8 +1075,8 @@ mod statistics {
             |method: &_, problem: &_, _: &_| run_data(method, problem, &ROBERTSON_T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf         118        1     211       6     37      1      6      0     1    29  1129    33    11  1537
-        tr_bdf2     105        0     538       4     24      1      4      0     0    19  1499    27     9  1700
-        esdirk34     90        0     626       8     30      1      6      2     0    21  1985    33    11  2305
+        tr_bdf2     105        0     538       4     24      1      4      0     0    19  1350    27     9  1453
+        esdirk34     90        0     626       8     30      1      6      2     0    21  1579    33    11  1787
         "###);
     }
 

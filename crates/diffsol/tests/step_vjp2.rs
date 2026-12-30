@@ -1039,8 +1039,8 @@ mod statistics {
             (logistic::<LogisticDaeReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf         219       23     698       0    116      1      6      0    23    86     0     0     0     0
-        tr_bdf2     607        1    6270       0     88      1      0      0     1    86     0     0     0     0
-        esdirk34    313      121    7690       0    275      1      3      0   121   150     0     0     0     0
+        tr_bdf2     589        0    6207       0     82      1      1      0     0    80     0     0     0     0
+        esdirk34    136        1    2469       1     27      1      2      0     1    23     0     0     0     0
         "###);
     }
 }
