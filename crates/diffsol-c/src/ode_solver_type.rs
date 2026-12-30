@@ -609,11 +609,9 @@ where
 
 #[cfg(all(test, any(feature = "diffsl-cranelift", feature = "diffsl-llvm")))]
 mod tests {
-    use diffsol::{
-        CodegenModuleCompile, CodegenModuleJit, DenseMatrix, OdeBuilder, OdeSolverProblem,
-    };
     #[cfg(feature = "diffsl-llvm")]
     use diffsol::{DefaultDenseMatrix, Matrix, MatrixCommon, Op, Vector};
+    use diffsol::{DenseMatrix, DiffSlCompile, OdeBuilder, OdeSolverProblem};
 
     use crate::linear_solver_type::LinearSolverType;
     use crate::test_support::{
@@ -629,7 +627,7 @@ mod tests {
 
     fn build_problem<CG>(code: &str) -> OdeSolverProblem<diffsol::DiffSl<M, CG>>
     where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<diffsol::NalgebraVec<f64>>,
     {
         OdeBuilder::<M>::new()
             .p([2.0])
@@ -659,7 +657,7 @@ mod tests {
 
     fn test_all_solver_variants<CG>()
     where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<diffsol::NalgebraVec<f64>>,
     {
         let t_eval = [0.25, 0.5, 1.0];
         for method in [
@@ -692,7 +690,7 @@ mod tests {
 
     fn test_all_hybrid_solver_variants<CG>()
     where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<diffsol::NalgebraVec<f64>>,
     {
         let t_eval = [0.5, 1.0, 1.25, 1.5, 2.0];
         for method in [
@@ -725,7 +723,7 @@ mod tests {
 
     fn test_all_solver_variants_with_lu<CG>()
     where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<diffsol::NalgebraVec<f64>>,
     {
         let t_eval = [0.25, 0.5, 1.0];
         for method in [
@@ -752,7 +750,7 @@ mod tests {
 
     fn test_all_hybrid_solver_variants_with_lu<CG>()
     where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<diffsol::NalgebraVec<f64>>,
     {
         let t_eval = [0.5, 1.0, 1.25, 1.5, 2.0];
         for method in [
@@ -779,7 +777,7 @@ mod tests {
 
     fn assert_direct_hybrid_restart_path_for_method<CG>(method: OdeSolverType)
     where
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<diffsol::NalgebraVec<f64>>,
     {
         let t_eval = [0.5, 1.0, 1.25, 1.5, 2.0];
 

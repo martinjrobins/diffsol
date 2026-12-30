@@ -29,7 +29,7 @@ pub fn foodweb_diffsl_problem<M, CG, const NX: usize>() -> (
 )
 where
     M: Matrix<T = f64>,
-    CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
+    CG: crate::DiffSlCompile<M::V>,
 {
     use crate::OdeBuilder;
 

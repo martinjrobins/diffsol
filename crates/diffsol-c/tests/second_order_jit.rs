@@ -38,6 +38,7 @@ fn new_ode(
         linear_solver,
         ode_solver,
         second_order,
+        1,
     )
     .unwrap()
 }
@@ -267,6 +268,7 @@ fn cranelift_rejects_the_second_order_option() {
         LinearSolverType::Default,
         OdeSolverType::Bdf,
         true,
+        1,
     ));
     assert!(err.contains("Cranelift"), "{err}");
 }

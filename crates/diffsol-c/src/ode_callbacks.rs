@@ -382,12 +382,9 @@ pub type DiffsolOdeCallbacksF64 = OdeCallbacksDesc<f64>;
 pub type DiffsolOdeCallbacksF32 = OdeCallbacksDesc<f32>;
 
 impl<T> OdeCallbacksDesc<T> {
-    /// Check that `nbatch` is at least 1, and that the largest buffer of the solver (one
-    /// vector for each lane and each parameter) has a size that does not overflow.
+    /// Check that the size of the largest buffer of the solver (one vector for each lane and each
+    /// parameter) does not overflow.
     pub(crate) fn check_nbatch(&self, nbatch: usize) -> Result<(), DiffsolRtError> {
-        if nbatch == 0 {
-            return Err(DiffsolError::Other("nbatch must be greater than 0".to_string()).into());
-        }
         let len = self.nstates.max(self.nout).max(self.nparams).max(1);
         let bytes = nbatch
             .checked_mul(self.nparams.max(1))
@@ -623,13 +620,16 @@ mod sealed {
 }
 
 /// Return the default context of `C` with `nbatch` lanes.
-fn batch_context<C: Context>(nbatch: usize) -> Result<C, diffsol::LaError> {
+pub(crate) fn batch_context<C: Context>(nbatch: usize) -> Result<C, diffsol::LaError> {
     C::default().clone_with_nbatch(nbatch)
 }
 
 /// Return the context of the CUDA device `device` (its default stream) with `nbatch` lanes.
 #[cfg(feature = "cuda")]
-fn cuda_context(device: usize, nbatch: usize) -> Result<diffsol::CudaContext, diffsol::LaError> {
+pub(crate) fn cuda_context(
+    device: usize,
+    nbatch: usize,
+) -> Result<diffsol::CudaContext, diffsol::LaError> {
     diffsol::CudaContext::new(device)?.clone_with_nbatch(nbatch)
 }
 
@@ -908,8 +908,8 @@ impl<M: CallbackMatrix> OdeCallbacks<M> {
         eqn.callbacks
             .validate()
             .map_err(|msg| DiffsolError::Other(format!("Invalid ODE callbacks: {msg}")))?;
-        // the solver needs all lanes to find the same root at the same time, and it cannot
-        // report an error if they do not
+        // the solver needs all lanes to find the same root at the same time, which cannot be
+        // checked for callbacks before the solve
         if eqn.ctx.nbatch() > 1 && (eqn.callbacks.root.is_some() || eqn.callbacks.reset.is_some()) {
             return Err(DiffsolError::Other(
                 "Invalid ODE callbacks: the 'root' and 'reset' callbacks are not available with \

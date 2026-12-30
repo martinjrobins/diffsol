@@ -23,6 +23,7 @@ fn main() {
         LinearSolverType::Default,
         OdeSolverType::Bdf,
         true, // also compile the second derivatives
+        1,
     )
     .unwrap();
     // ANCHOR_END: create

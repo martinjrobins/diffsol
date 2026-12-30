@@ -39,6 +39,7 @@ fn make_ode(
         LinearSolverType::Default,
         ode_solver,
         false,
+        1,
     )
     .unwrap();
     ode.set_sens_rtol(Some(1e-6)).unwrap();
@@ -721,6 +722,7 @@ fn seeded_sensitivities_match_combination_of_parameters() {
             LinearSolverType::Default,
             ode_solver,
             false,
+            1,
         )
         .unwrap();
         ode.set_rtol(1e-8).unwrap();
@@ -790,6 +792,7 @@ fn multi_direction_vjp_matches_each_direction() {
             LinearSolverType::Default,
             ode_solver,
             false,
+            1,
         )
         .unwrap();
         let (_, checkpoint) = ode
@@ -863,6 +866,7 @@ fn bdf_split_adjoint_matches_finite_difference_gradient_for_logistic_model() {
         LinearSolverType::Default,
         OdeSolverType::Bdf,
         false,
+        1,
     )
     .unwrap();
     ode.set_rtol(1e-8).unwrap();
@@ -923,6 +927,7 @@ fn bdf_split_adjoint_matches_finite_difference_gradient_for_logistic_model() {
         LinearSolverType::Default,
         OdeSolverType::Bdf,
         false,
+        1,
     )
     .unwrap();
     ode_adj.set_rtol(1e-8).unwrap();
@@ -986,6 +991,7 @@ fn bdf_continuous_adjoint_matches_finite_difference_gradient_for_logistic_integr
         LinearSolverType::Default,
         OdeSolverType::Bdf,
         false,
+        1,
     )
     .unwrap();
     ode.set_rtol(1e-8).unwrap();

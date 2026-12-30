@@ -2,10 +2,34 @@
 
 pub mod second_order;
 
-use diffsol_c::{tensor::Tensor, JitBackendType, OdeSolverType, OdeWrapper, SolutionWrapper};
+use diffsol_c::{
+    tensor::Tensor, JitBackendType, MatrixType, OdeSolverType, OdeWrapper, SolutionWrapper,
+};
 
 pub const ASSERT_TOL: f64 = 1e-5;
 pub const LOGISTIC_X0: f64 = 0.1;
+
+#[cfg(not(miri))]
+pub const ALL_MATRIX_TYPES: [MatrixType; 3] = [
+    MatrixType::NalgebraDense,
+    MatrixType::FaerDense,
+    MatrixType::FaerSparse,
+];
+
+// TODO: add `MatrixType::FaerSparse` again when dyn-stack has a fix. The sparse LU of faer uses
+// `dyn_stack::MemStack::collect` (dyn-stack 0.13.2), which is UB under Tree Borrows:
+// https://codeberg.org/sarah-quinones/dyn-stack
+#[cfg(miri)]
+pub const ALL_MATRIX_TYPES: [MatrixType; 2] = [MatrixType::NalgebraDense, MatrixType::FaerDense];
+
+/// The logistic model with the growth rate `r` as input.
+pub const LOGISTIC_CODE: &str = "
+    in_i { r = 1 }
+    k { r * 1 }
+    u_i { y = 0.1 }
+    F_i { k * y * (1 - y) }
+    out_i { y }
+";
 
 pub fn all_ode_solvers() -> [OdeSolverType; 4] {
     [

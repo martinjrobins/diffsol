@@ -294,10 +294,8 @@ pub fn negative_exponential_decay_problem<M: Matrix + 'static>() -> (
 
 /// With the output `(y0 + 2 y1, 3 y0 + 4 y1)` if `prep_adjoint`, which is integrated.
 #[cfg(feature = "diffsl")]
-pub fn exponential_decay_problem_diffsl<
-    M: Matrix<T = f64>,
-    CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
->(
+pub fn exponential_decay_problem_diffsl<M: Matrix<T = f64>, CG: crate::DiffSlCompile<M::V>>(
+    nbatch: usize,
     prep_adjoint: bool,
 ) -> (
     OdeSolverProblem<crate::DiffSl<M, CG>>,
@@ -308,7 +306,7 @@ pub fn exponential_decay_problem_diffsl<
     } else {
         "u_i"
     };
-    let problem = builder::<M>(1)
+    let problem = builder::<M>(nbatch)
         .sens_rtol(1e-6)
         .sens_atol([1e-6])
         .param_rtol(1e-6)
@@ -552,7 +550,7 @@ mod tests {
             NonLinearOpSensAdjoint, OdeEquations, Op, Vector,
         };
         let (problem, _soln) =
-            exponential_decay_problem_diffsl::<NalgebraMat<f64>, crate::LlvmModule>(true);
+            exponential_decay_problem_diffsl::<NalgebraMat<f64>, crate::LlvmModule>(1, true);
         let ctx = problem.eqn.context();
         let x = NalgebraVec::from_vec(vec![1.0, 2.0], *ctx);
         let t = 0.0;

@@ -40,11 +40,11 @@ static int32_t view(const double *data, size_t ndim, const size_t *shape, Tensor
 
 int main(void) {
     /* ANCHOR: create */
-    /* the last argument is 1: also compile the second derivatives */
+    /* second_order is 1: also compile the second derivatives. nbatch is 1: one lane */
     OdeWrapper *ode = diffsol_ode_new_jit(CODE, DIFFSOL_JIT_BACKEND_TYPE_LLVM,
                                           DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE,
                                           DIFFSOL_LINEAR_SOLVER_TYPE_DEFAULT,
-                                          DIFFSOL_ODE_SOLVER_TYPE_BDF, 1);
+                                          DIFFSOL_ODE_SOLVER_TYPE_BDF, 1, 1);
     if (ode == NULL) {
         return fail("diffsol_ode_new_jit");
     }

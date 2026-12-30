@@ -12,6 +12,8 @@ pub mod adjoint2_equations;
 pub mod adjoint_equations;
 #[cfg(feature = "diffsl")]
 pub mod diffsl;
+#[cfg(feature = "diffsl")]
+pub mod diffsl_backend;
 pub mod sens2_equations;
 pub mod sens_equations;
 pub mod test_models;

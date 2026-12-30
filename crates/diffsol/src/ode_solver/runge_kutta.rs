@@ -1175,7 +1175,7 @@ where
                 &root_fn,
                 &self.state.y,
                 self.state.t,
-            );
+            )?;
             if let Some((mut root, root_idx)) = ret {
                 if let Some(tstop) = root_at_tstop(root, self.tstop, self.state.h) {
                     self.state.t = tstop;

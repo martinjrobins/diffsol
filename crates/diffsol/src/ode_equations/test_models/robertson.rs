@@ -13,10 +13,7 @@ fn robertson_builder<M: Matrix>() -> OdeBuilder<M> {
 
 #[cfg(feature = "diffsl")]
 #[allow(clippy::type_complexity)]
-pub fn robertson_diffsl_problem<
-    M: Matrix<T = f64>,
-    CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
->() -> (
+pub fn robertson_diffsl_problem<M: Matrix<T = f64>, CG: crate::DiffSlCompile<M::V>>() -> (
     OdeSolverProblem<impl crate::OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>>,
     OdeSolverSolution<M::V>,
 ) {

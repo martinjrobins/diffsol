@@ -526,6 +526,15 @@ pub unsafe extern "C" fn set_id(id: *mut f64) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_rhs_work(work: *mut u32) {
+    if !work.is_null() {
+        unsafe {
+            *work = 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_dims(
     states: *mut u32,
     inputs: *mut u32,

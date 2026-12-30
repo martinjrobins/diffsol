@@ -47,6 +47,11 @@ pub(crate) trait SolveEqn {
         Ok(())
     }
 
+    /// Check that the current parameters are valid for the solver.
+    fn check_params(&self) -> Result<(), DiffsolRtError> {
+        Ok(())
+    }
+
     /// Take and clear the message of the error that the equations recorded during evaluation,
     /// if any.
     fn take_error(&self) -> Option<String> {

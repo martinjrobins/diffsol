@@ -23,6 +23,7 @@ fn main() {
         LinearSolverType::Default,
         OdeSolverType::Bdf,
         false,
+        1,
     )
     .unwrap();
     // ANCHOR_END: create_wrapper

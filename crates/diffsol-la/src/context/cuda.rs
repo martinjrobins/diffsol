@@ -79,6 +79,7 @@ kernel_set!(
     vec_squared_norm,
     vec_squared_norm_small,
     lane_sum_max,
+    vec_has_root,
     vec_root_finding,
     mat_get_diagonal,
     mat_from_diagonal,
@@ -121,7 +122,7 @@ static DEVICES: LazyLock<Mutex<HashMap<usize, DeviceEntry>>> =
 
 /// Device scratch that the reductions reuse, rather than allocate per call.
 pub(crate) struct ReduceScratch {
-    /// The one cell that the maximum over lanes lands in, as an IEEE bit pattern.
+    /// The one cell that a reduction leaves its result in.
     pub(crate) out: CudaSlice<u64>,
     /// Per-lane partial sums, for the large kernels. Raw bytes, used as the scalar type of the
     /// reduction, sized for the widest (`f64`).
@@ -297,7 +298,9 @@ impl CudaContext {
     /// scratch. Sharing is safe: the clone uses the same stream, and the mutex serializes the
     /// reductions.
     fn clone_with_nbatch_inner(&self, nbatch: usize) -> Result<Self, LaError> {
-        assert!(nbatch > 0, "nbatch must be > 0");
+        if nbatch == 0 {
+            return Err(LaError::Other("nbatch must be greater than 0".to_string()));
+        }
         let fits = {
             let scratch = self
                 .scratch

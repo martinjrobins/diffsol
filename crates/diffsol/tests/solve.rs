@@ -1331,7 +1331,7 @@ fn dae_with_mass<M: Matrix<T = f64> + 'static>(
 }
 
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
-fn ball_problem<CG: diffsol::CodegenModuleJit + diffsol::CodegenModuleCompile>(
+fn ball_problem<CG: diffsol::DiffSlCompile<diffsol::NalgebraVec<f64>>>(
 ) -> OdeSolverProblem<diffsol::DiffSl<NalgebraMat<f64>, CG>> {
     OdeBuilder::<NalgebraMat<f64>>::new()
         .build_from_diffsl(
@@ -1516,6 +1516,10 @@ solver_tests! {
 
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
+        #[cfg(feature = "diffsl-llvm")]
+        decay_llvm_batched: check_steps(diffsol::ode_equations::test_models::exponential_decay::exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, false));
+        #[cfg(feature = "diffsl-llvm")]
+        heat1d_llvm: check_steps(diffsol::ode_equations::test_models::heat1d::heat1d_diffsl_problem::<M, diffsol::LlvmModule, 10>());
         decay: check_steps(exponential_decay_problem::<M>(1));
         decay_batched: check_steps(exponential_decay_problem::<M>(2));
         resets_batched: check_batched_reset(exponential_decay_with_time_reset_problem::<M>(2));
@@ -1525,6 +1529,8 @@ solver_tests! {
 
     #[cfg(feature = "cuda")]
     mod cuda_implicit<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34] {
+        #[cfg(feature = "diffsl-llvm")]
+        robertson_llvm: check_steps(diffsol::ode_equations::test_models::robertson::robertson_diffsl_problem::<M, diffsol::LlvmModule>());
         dae_batched: check_steps(exponential_decay_with_algebraic_problem::<M>(2));
     }
 
@@ -1632,7 +1638,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(diffsol::CudaLU<f64>, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem::<diffsol::CudaMat<f64>>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          43        0      46       0     13      1      0      0     0    12    48     2     1     0
+        bdf          43        0      46       0     12      1      0      0     0    11    48     2     1     0
         tr_bdf2      46        0     110       0      8      1      0      0     0     7   112     2     1     0
         esdirk34     18        0      66       0      6      1      0      0     0     5    68     2     1     0
         tsit45        9        0       0       0      0      0      0      0     0     0    56     0     0     0

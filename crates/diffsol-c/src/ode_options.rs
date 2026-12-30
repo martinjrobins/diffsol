@@ -217,6 +217,7 @@ mod tests {
             LinearSolverType::Default,
             OdeSolverType::Bdf,
             false,
+            1,
         )
         .unwrap()
         .get_options()

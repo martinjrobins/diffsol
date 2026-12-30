@@ -585,7 +585,9 @@ solver_tests! {
         small_parameter_with_scale: check_small_parameter(small_parameter::<M>());
 
         #[cfg(feature = "diffsl-llvm")]
-        solve_llvm: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(false).0, &T_EVAL, decay::<2>, FACTOR);
+        solve_llvm: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(1, false).0, &T_EVAL, decay::<2>, FACTOR);
+        #[cfg(feature = "diffsl-llvm")]
+        solve_llvm_batched: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, false).0, &T_EVAL, decay::<2>, FACTOR);
     }
 
     // stiff problems and mass matrices
@@ -633,7 +635,9 @@ solver_tests! {
         resets_batched: check_solve(exponential_decay_with_time_reset_problem::<M>(2).0, &T_EVAL, decay_with_time_reset, RESETS_FACTOR);
 
         #[cfg(feature = "diffsl-llvm")]
-        solve_llvm: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(false).0, &T_EVAL, decay::<2>, FACTOR);
+        solve_llvm: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(1, false).0, &T_EVAL, decay::<2>, FACTOR);
+        #[cfg(feature = "diffsl-llvm")]
+        solve_llvm_batched: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, false).0, &T_EVAL, decay::<2>, FACTOR);
     }
 
     mod faer_sparse_implicit<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34] {
@@ -652,6 +656,8 @@ solver_tests! {
 
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
+        #[cfg(feature = "diffsl-llvm")]
+        solve_llvm_batched: check_solve(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, false).0, &T_EVAL, decay::<2>, FACTOR);
         solve_batched: check_solve(exponential_decay_problem_sens::<M>(2, false).0, &T_EVAL, decay::<2>, FACTOR);
         resets_batched: check_solve(exponential_decay_with_time_reset_problem::<M>(2).0, &T_EVAL, decay_with_time_reset, RESETS_FACTOR);
         logistic_kernels: check_solve(diffsol::ode_equations::test_models::logistic_cuda::logistic_cuda_problem::<f64>(&[1.0]).0, &T_EVAL, logistic_kernels_exact, FACTOR);
@@ -787,7 +793,7 @@ mod statistics {
     fn decay_llvm() {
         use diffsol::LlvmModule;
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
-            exponential_decay_problem_diffsl::<M, LlvmModule>(false), run), @r###"
+            exponential_decay_problem_diffsl::<M, LlvmModule>(1, false), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf          54        0     114       0     13      1      0      0     0    12     0     0     0     0
         tr_bdf2      90        0     418       0     10      1      0      0     0     9     0     0     0     0

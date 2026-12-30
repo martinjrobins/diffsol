@@ -28,6 +28,7 @@ fn make_no_reset_stop_ode(ode_solver: OdeSolverType) -> OdeWrapper {
         LinearSolverType::Default,
         ode_solver,
         false,
+        1,
     )
     .unwrap();
     ode.set_rtol(1e-8).unwrap();

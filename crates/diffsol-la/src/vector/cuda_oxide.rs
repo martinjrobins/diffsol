@@ -19,7 +19,7 @@ use cuda_core::{
 use cuda_device::atomic::DeviceAtomicU64;
 use cuda_host::RowWidth;
 
-use super::{VectorIndex, VectorView, VectorViewMut};
+use super::{common_root, VectorIndex, VectorView, VectorViewMut};
 use crate::context::broadcast_batch;
 use crate::context::cuda_oxide::{copy_at, read_at};
 use crate::cuda_common::flat_count;
@@ -27,6 +27,7 @@ use crate::cuda_oxide_kernels::{
     LaneArgs, LaneArgsMut, BLOCK_SIZE, REDUCE_BATCH_SMALL_NSTATES, REDUCE_ELEM_SMALL_NSTATES,
     SMALL_NSTATES, WARPS_PER_BLOCK,
 };
+use crate::error::LaError;
 use crate::{
     Context, DefaultDenseMatrix, IndexType, OxideContext, OxideMat, ScalarCuda, Scale, Vector,
     VectorCommon,
@@ -1540,10 +1541,10 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let dest = self.operand_mut();
         launch_assign(&ctx, AssignOp::Div, dest, nstates, &src);
     }
-    fn root_finding(&self, g1: &Self) -> (bool, Self::T, i32) {
+    fn root_finding(&self, g1: &Self) -> Result<(bool, Self::T, i32), LaError> {
         let nstates = self.len();
         if nstates == 0 {
-            return (false, T::zero(), -1);
+            return Ok((false, T::zero(), -1));
         }
         let ctx = self.context.clone();
         ctx.assert_broadcastable_into(g1.context.nbatch(), "root_finding");
@@ -1595,8 +1596,7 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
         let h_max_idxs = max_idxs.to_host_vec(stream).expect("copy max_idxs");
         let h_flags = flags.to_host_vec(stream).expect("copy flags");
 
-        let mut first_result: Option<(bool, T, i32)> = None;
-        for b in 0..nbatch {
+        common_root((0..nbatch).map(|b| {
             let start = b * blocks_per_batch as usize;
             let end = start + blocks_per_batch as usize;
             let found_root = h_flags[start..end].iter().any(|&f| f != 0);
@@ -1608,19 +1608,8 @@ impl<T: ScalarCuda> Vector for OxideVec<T> {
                     max_idx = h_max_idxs[i];
                 }
             }
-            let result = (found_root, max_val, max_idx);
-            if let Some(ref first) = first_result {
-                if first.0 != result.0 || first.2 != result.2 {
-                    panic!(
-                        "Root finding results differ across batches: batch 0 = {:?}, batch {} = {:?}",
-                        first, b, result
-                    );
-                }
-            } else {
-                first_result = Some(result);
-            }
-        }
-        first_result.unwrap()
+            (found_root, max_val, max_idx)
+        }))
     }
     fn assign_at_indices(&mut self, indices: &Self::Index, value: Self::T) {
         let ctx = self.context.clone();

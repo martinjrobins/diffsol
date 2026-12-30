@@ -127,27 +127,6 @@ fn bench_vector_construct<V>(
     group.finish();
 }
 
-fn bench_vector_rb<V>(
-    c: &mut Criterion,
-    label: &str,
-    sizes: &[usize],
-    op: fn(&V, &V) -> (bool, f64, i32),
-) where
-    V: Vector<T = f64> + 'static,
-    V::C: Default + Clone,
-{
-    let mut group = c.benchmark_group(label);
-    for &ns in sizes {
-        group.bench_with_input(BenchmarkId::from_parameter(ns), &ns, |b, &ns| {
-            let ctx = V::C::default();
-            let v = V::from_element(ns, 1.0, ctx.clone());
-            let g = V::from_element(ns, -1.0, ctx.clone());
-            b.iter(|| op(&v, &g));
-        });
-    }
-    group.finish();
-}
-
 fn bench_matrix_op<M>(
     c: &mut Criterion,
     label: &str,
@@ -920,12 +899,29 @@ where
     group.finish();
 }
 
-/// 🟢 root_finding — Event detection between steps
-fn bench_root_finding<V: Vector<T = f64> + 'static>(c: &mut Criterion, label: &str)
+/// `(rows, lanes)` cells for `root_finding`. A model has one row for each `stop` element.
+const ROOT_CELLS: &[(usize, usize)] = &[(1, 1), (10, 1), (500, 1), (1, 100), (3, 1000), (100, 100)];
+
+/// 🟢 root_finding — Event detection between steps. Most steps have no root; with a `root`, the
+/// last row changes its sign in every lane.
+fn bench_root_finding<V: Vector<T = f64> + 'static>(c: &mut Criterion, label: &str, root: bool)
 where
     V::C: Default + Clone,
 {
-    bench_vector_rb::<V>(c, label, VSIZES, |v, g| v.root_finding(g));
+    let mut group = c.benchmark_group(label);
+    for &(n, nb) in ROOT_CELLS {
+        group.bench_function(cell_id(n, nb), |b| {
+            let ctx = ctx_with_nbatch::<V::C>(nb);
+            let g0 = V::from_element(n, 1.0, ctx.clone());
+            let mut g1 = vec![2.0; n * nb];
+            if root {
+                g1.iter_mut().skip(n - 1).step_by(n).for_each(|g| *g = -1.0);
+            }
+            let g1 = V::from_vec(g1, ctx);
+            b.iter(|| g0.root_finding(&g1).unwrap());
+        });
+    }
+    group.finish();
 }
 
 /// 🟢 from_element — Vector construction
@@ -1481,7 +1477,8 @@ macro_rules! bench_vector_backend {
         bench_norm::<$V>($c, concat!("norm_l2/", $label));
         bench_set_index::<$V>($c, concat!("set_index/", $label));
         bench_get_index::<$V>($c, concat!("get_index/", $label));
-        bench_root_finding::<$V>($c, concat!("root_finding/", $label));
+        bench_root_finding::<$V>($c, concat!("root_finding/", $label), true);
+        bench_root_finding::<$V>($c, concat!("root_finding_none/", $label), false);
         bench_from_element::<$V>($c, concat!("from_element/", $label));
         bench_from_vec::<$V>($c, concat!("from_vec/", $label));
         bench_zeros::<$V>($c, concat!("zeros/", $label));

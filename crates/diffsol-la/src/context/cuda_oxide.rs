@@ -138,7 +138,9 @@ impl OxideContext {
     /// `clone_with_nbatch` with the scratch resized, shared by the builder and
     /// the [`crate::Context`] method.
     fn clone_with_nbatch_inner(&self, nbatch: usize) -> Result<Self, LaError> {
-        assert!(nbatch > 0, "nbatch must be > 0");
+        if nbatch == 0 {
+            return Err(LaError::Other("nbatch must be greater than 0".to_string()));
+        }
         let scratch = ReduceScratch::new(&self.stream, nbatch, self.target_blocks)?;
         Ok(Self {
             stream: self.stream.clone(),

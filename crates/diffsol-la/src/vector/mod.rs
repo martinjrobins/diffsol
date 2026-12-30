@@ -1,3 +1,4 @@
+use crate::error::LaError;
 use crate::matrix::DenseMatrix;
 use crate::scalar::Scale;
 use crate::{Context, IndexType, Scalar};
@@ -22,6 +23,31 @@ pub mod cuda_oxide;
 /// `fill_batched/<backend>/3`).
 #[cfg(any(feature = "faer", feature = "nalgebra"))]
 pub(crate) const SHORT_FILL_LEN: usize = 8;
+
+/// The result of [Vector::root_finding] from the results of the batches, which must have the same
+/// flag and index. The fractions can differ by rounding, so the result has that of batch 0.
+#[cfg(any(
+    feature = "faer",
+    feature = "nalgebra",
+    feature = "cuda",
+    feature = "cuda-oxide"
+))]
+pub(crate) fn common_root<T: Scalar>(
+    batches: impl Iterator<Item = (bool, T, i32)>,
+) -> Result<(bool, T, i32), LaError> {
+    let mut common = None;
+    for (b, root) in batches.enumerate() {
+        let first = *common.get_or_insert(root);
+        if (root.0, root.2) != (first.0, first.2) {
+            return Err(LaError::Other(format!(
+                "root finding results differ across batches: all batches must have their roots at \
+                 the same time, but batch 0 has (found, fraction, index) = {first:?} and batch {b} \
+                 has {root:?}"
+            )));
+        }
+    }
+    Ok(common.unwrap_or((false, T::zero(), -1)))
+}
 
 /// A trait for types that represent a collection of indices into a vector.
 ///
@@ -259,6 +285,20 @@ pub trait Vector:
 
     /// Get a mutable view of a single batch (with nbatch=1 context).
     fn get_batch_mut(&mut self, batch: usize) -> Self::ViewMut<'_>;
+
+    /// The pointer `p` and the stride of the lanes in host memory: lane `b` is the `len()`
+    /// initialised elements from `p + b * stride`. The elements between the lanes can be
+    /// uninitialised. The pointer is valid while the vector is borrowed.
+    ///
+    /// `None` if the vector is not in host memory.
+    fn host_lanes(&self) -> Option<(*const Self::T, IndexType)> {
+        None
+    }
+
+    /// Mutable counterpart of [`Self::host_lanes`].
+    fn host_lanes_mut(&mut self) -> Option<(*mut Self::T, IndexType)> {
+        None
+    }
 
     /// Run `f` once per batch lane **on the host**.
     ///
@@ -583,7 +623,11 @@ pub trait Vector:
     /// - `bool`: true if a zero crossing is found (g1_i == 0 for some i)
     /// - `T`: the interpolation factor at the maximum crossing (0 if none found) (given by maxmimum |g0_i / (g1_i - g0_i)|)
     /// - `i32`: the index of the maximum crossing (-1 if none found)
-    fn root_finding(&self, g1: &Self) -> (bool, Self::T, i32);
+    ///
+    /// # Errors
+    /// Returns an error if the flag or the index is not the same in every batch. The factor can
+    /// differ, and is that of batch 0.
+    fn root_finding(&self, g1: &Self) -> Result<(bool, Self::T, i32), LaError>;
 
     /// Assign `value` to all elements at the specified indices.
     fn assign_at_indices(&mut self, indices: &Self::Index, value: Self::T);
@@ -984,7 +1028,10 @@ macro_rules! generate_vector_tests_batched {
                 $crate::vector::tests::test_batched_root_finding_consistent::<$V>($ctx2);
             }
             #[test]
-            #[should_panic(expected = "differ across batches")]
+            fn [<test_batched_root_finding_large_ $suffix>]() {
+                $crate::vector::tests::test_batched_root_finding_large::<$V>($ctx2);
+            }
+            #[test]
             fn [<test_batched_root_finding_inconsistent_ $suffix>]() {
                 $crate::vector::tests::test_batched_root_finding_inconsistent::<$V>($ctx2);
             }
@@ -1425,21 +1472,21 @@ pub(crate) mod tests {
     pub fn test_root_finding<V: Vector>() {
         let g0 = V::from_vec(fv::<V>(&[1.0, -2.0, 3.0]), Default::default());
         let g1 = V::from_vec(fv::<V>(&[1.0, 2.0, 3.0]), Default::default());
-        let (found_root, max_frac, max_frac_index) = g0.root_finding(&g1);
+        let (found_root, max_frac, max_frac_index) = g0.root_finding(&g1).unwrap();
         assert!(!found_root);
         assert_eq!(max_frac, f::<V>(0.5));
         assert_eq!(max_frac_index, 1);
 
         let g0 = V::from_vec(fv::<V>(&[1.0, -2.0, 3.0]), Default::default());
         let g1 = V::from_vec(fv::<V>(&[1.0, 2.0, 0.0]), Default::default());
-        let (found_root, max_frac, max_frac_index) = g0.root_finding(&g1);
+        let (found_root, max_frac, max_frac_index) = g0.root_finding(&g1).unwrap();
         assert!(found_root);
         assert_eq!(max_frac, f::<V>(0.5));
         assert_eq!(max_frac_index, 1);
 
         let g0 = V::from_vec(fv::<V>(&[1.0, -2.0, 3.0]), Default::default());
         let g1 = V::from_vec(fv::<V>(&[1.0, -2.0, 3.0]), Default::default());
-        let (found_root, max_frac, max_frac_index) = g0.root_finding(&g1);
+        let (found_root, max_frac, max_frac_index) = g0.root_finding(&g1).unwrap();
         assert!(!found_root);
         assert_eq!(max_frac, f::<V>(0.0));
         assert_eq!(max_frac_index, -1);
@@ -1955,16 +2002,45 @@ pub(crate) mod tests {
         assert_eq!(ctx.nbatch(), 2);
         let g0 = V::from_vec(fv::<V>(&[1.0, -1.0, 1.0, -1.0]), ctx.clone());
         let g1 = V::from_vec(fv::<V>(&[-1.0, 1.0, -1.0, 1.0]), ctx);
-        let (found, _frac, idx) = g0.root_finding(&g1);
+        let (found, _frac, idx) = g0.root_finding(&g1).unwrap();
         assert!(!found);
         assert!(idx >= 0);
+    }
+
+    /// Lanes that span several blocks of a device backend, with `g1` broadcast.
+    pub fn test_batched_root_finding_large<V: Vector>(ctx: V::C) {
+        assert_eq!(ctx.nbatch(), 2);
+        let n = 600;
+        let g0 = V::from_element(n, f::<V>(1.0), ctx.clone());
+        let check = |g1_ctx: &V::C, roots: &[(usize, f64)]| {
+            let mut g1 = vec![f::<V>(2.0); n * g1_ctx.nbatch()];
+            for &(i, value) in roots {
+                g1[i] = f::<V>(value);
+            }
+            g0.root_finding(&V::from_vec(g1, g1_ctx.clone()))
+        };
+        let one = V::C::default();
+        for g1_ctx in [&ctx, &one] {
+            assert_eq!(check(g1_ctx, &[]).unwrap(), (false, f::<V>(0.0), -1));
+        }
+        let expected = (true, f::<V>(0.75), 599);
+        let roots = [(10, 0.0), (300, -1.0), (599, -3.0)];
+        assert_eq!(check(&one, &roots).unwrap(), expected);
+        let all = [roots, roots.map(|(i, value)| (n + i, value))].concat();
+        assert_eq!(check(&ctx, &all).unwrap(), expected);
+        // only the last element of the last lane
+        for value in [0.0, -1.0] {
+            let err = check(&ctx, &[(2 * n - 1, value)]).unwrap_err().to_string();
+            assert!(err.contains("differ across batches"), "{err}");
+        }
     }
 
     pub fn test_batched_root_finding_inconsistent<V: Vector>(ctx: V::C) {
         assert_eq!(ctx.nbatch(), 2);
         let g0 = V::from_vec(fv::<V>(&[1.0, 1.0, 1.0, -1.0]), ctx.clone());
         let g1 = V::from_vec(fv::<V>(&[-1.0, 1.0, 1.0, 1.0]), ctx);
-        let _result = g0.root_finding(&g1);
+        let err = g0.root_finding(&g1).unwrap_err().to_string();
+        assert!(err.contains("differ across batches"), "{err}");
     }
 
     // --- Broadcasting tests ---
@@ -2748,7 +2824,7 @@ pub(crate) mod tests {
         assert!(e.clone_as_vec().is_empty());
         assert_eq!(a.norm(2), f::<V>(0.0));
         assert_eq!(a.squared_norm(&b, &empty(), f::<V>(1.0)), f::<V>(0.0));
-        assert_eq!(a.root_finding(&b), (false, f::<V>(0.0), -1));
+        assert_eq!(a.root_finding(&b).unwrap(), (false, f::<V>(0.0), -1));
     }
 
     // --- Grouped broadcast tests: `B` batches feeding `B * P` batches ---

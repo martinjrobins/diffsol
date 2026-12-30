@@ -36,7 +36,11 @@ impl crate::Context for FaerContext {
     }
 
     fn clone_with_nbatch(&self, nbatch: usize) -> Result<Self, crate::LaError> {
-        assert!(nbatch > 0, "nbatch must be > 0");
+        if nbatch == 0 {
+            return Err(crate::LaError::Other(
+                "nbatch must be greater than 0".to_string(),
+            ));
+        }
         Ok(Self {
             par: self.par,
             nbatch,

@@ -5,7 +5,7 @@ use crate::{ode_solver::problem::OdeSolverSolution, Matrix, OdeSolverProblem, Ve
 #[allow(clippy::type_complexity)]
 pub fn heat1d_diffsl_problem<
     M: Matrix<T = f64>,
-    CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
+    CG: crate::DiffSlCompile<M::V>,
     const MGRID: usize,
 >() -> (
     OdeSolverProblem<impl crate::OdeEquationsImplicit<M = M, V = M::V, T = M::T, C = M::C>>,

@@ -4,13 +4,14 @@
 #[cfg(feature = "diffsl-external-dynamic")]
 use std::path::PathBuf;
 
+#[cfg(any(feature = "external", feature = "diffsl-external-dynamic"))]
+use diffsol::DiffSlHostBackend;
 use diffsol::{
-    error::DiffsolError, matrix::Matrix, DefaultDenseMatrix, DiffSl, ObjectModule, Vector,
+    error::DiffsolError, matrix::Matrix, DefaultDenseMatrix, DiffSl, DiffSlBackend, DiffSlEmit,
+    DiffSlLoad, ObjectModule, Vector,
 };
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
-use diffsol::{
-    CodegenModule, CodegenModuleCompile, CodegenModuleJit, DiffSlCompileOptions, OdeBuilder,
-};
+use diffsol::{DiffSlCompile, DiffSlCompileOptions, OdeBuilder};
 
 use crate::error::{unsupported, DiffsolRtError};
 #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
@@ -18,6 +19,7 @@ use crate::jit::JitBackendType;
 use crate::linear_solver_type::LinearSolverType;
 use crate::matrix_type::MatrixType;
 use crate::ode::OdeWrapper;
+use crate::ode_callbacks::batch_context;
 use crate::ode_solver_type::OdeSolverType;
 #[cfg(feature = "external")]
 use crate::scalar_type::ExternalScalar;
@@ -94,7 +96,17 @@ impl OdeWrapper {
     /// [Self::solve_fwd_sens2], [Self::solve_adjoint2_fwd], [Self::solve_continuous_adjoint2] and
     /// [Self::solve_vjp2_fwd].
     /// This makes the compilation slower, and only the LLVM backend supports it.
+    ///
+    /// The solver integrates `nbatch` lanes (independent copies of the system, each with its own
+    /// parameters and state) together. `nbatch` must be at least 1. If it is more than 1, all
+    /// lanes must stop at the same times: the `stop` tensor of the code cannot depend on the
+    /// state, and the parameters that it depends on must be the same in every lane. The `reset`
+    /// tensor can be different in each lane.
+    ///
+    /// With [MatrixType::CudaDense], which needs the LLVM backend and the `cuda` feature, the
+    /// model also runs on the GPU.
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new_jit(
         code: &str,
         jit_backend: JitBackendType,
@@ -103,8 +115,16 @@ impl OdeWrapper {
         linear_solver: LinearSolverType,
         ode_solver: OdeSolverType,
         second_order: bool,
+        nbatch: usize,
     ) -> Result<Self, DiffsolRtError> {
-        let solve = solve_factory_jit(code, jit_backend, matrix_type, scalar_type, second_order)?;
+        let solve = solve_factory_jit(
+            code,
+            jit_backend,
+            matrix_type,
+            scalar_type,
+            second_order,
+            nbatch,
+        )?;
         Self::build(
             code.to_owned(),
             scalar_type,
@@ -119,6 +139,29 @@ impl OdeWrapper {
 /// Evaluate `$solve` with the type `$m` set to the matrix type for the runtime values
 /// `$matrix_type` and `$scalar_type`, and box the result as a [Solve].
 macro_rules! solve_for_matrix_type {
+    // also with the CUDA matrix type, and with `$ctx` set to the context with `$nbatch` lanes
+    ($matrix_type:expr, $scalar_type:expr, $nbatch:expr, |$m:ident, $ctx:ident| $solve:expr) => {
+        match ($matrix_type, $scalar_type) {
+            #[cfg(feature = "cuda")]
+            (MatrixType::CudaDense { device }, scalar_type) => {
+                let $ctx = crate::ode_callbacks::cuda_context(device, $nbatch)?;
+                match scalar_type {
+                    ScalarType::F32 => {
+                        type $m = diffsol::CudaMat<f32>;
+                        Ok(Box::new($solve) as Box<dyn Solve>)
+                    }
+                    ScalarType::F64 => {
+                        type $m = diffsol::CudaMat<f64>;
+                        Ok(Box::new($solve) as Box<dyn Solve>)
+                    }
+                }
+            }
+            (matrix_type, scalar_type) => solve_for_matrix_type!(matrix_type, scalar_type, |$m| {
+                let $ctx = batch_context($nbatch)?;
+                $solve
+            }),
+        }
+    };
     ($matrix_type:expr, $scalar_type:expr, |$m:ident| $solve:expr) => {
         solve_for_matrix_type!(@arms $matrix_type, $scalar_type, $m, $solve, {
             NalgebraDense, F32 => diffsol::NalgebraMat<f32>;
@@ -233,6 +276,7 @@ pub(crate) fn solve_factory_jit(
     matrix_type: MatrixType,
     scalar_type: ScalarType,
     second_order: bool,
+    nbatch: usize,
 ) -> Result<Box<dyn Solve>, DiffsolRtError> {
     match jit_backend {
         #[cfg(feature = "diffsl-cranelift")]
@@ -241,12 +285,18 @@ pub(crate) fn solve_factory_jit(
         ),
         #[cfg(feature = "diffsl-cranelift")]
         JitBackendType::Cranelift => solve_for_matrix_type!(matrix_type, scalar_type, |M| {
-            DiffSlSolve::<M, diffsol::CraneliftJitModule>::compile(code, second_order)?
+            DiffSlSolve::<M, diffsol::CraneliftJitModule>::compile(
+                code,
+                second_order,
+                batch_context(nbatch)?,
+            )?
         }),
         #[cfg(feature = "diffsl-llvm")]
-        JitBackendType::Llvm => solve_for_matrix_type!(matrix_type, scalar_type, |M| {
-            DiffSlSolve::<M, diffsol::LlvmModule>::compile(code, second_order)?
-        }),
+        JitBackendType::Llvm => {
+            solve_for_matrix_type!(matrix_type, scalar_type, nbatch, |M, ctx| {
+                DiffSlSolve::<M, diffsol::LlvmModule>::compile(code, second_order, ctx)?
+            })
+        }
     }
 }
 
@@ -255,17 +305,19 @@ impl<M, CG> DiffSlSolve<M, CG>
 where
     M: Matrix<T: Scalar>,
     M::V: Vector + DefaultDenseMatrix,
-    CG: CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+    CG: DiffSlCompile<M::V>,
     DiffSl<M, CG>: SolveEqn,
 {
-    fn compile(code: &str, second_order: bool) -> Result<Self, DiffsolRtError> {
+    fn compile(code: &str, second_order: bool, ctx: M::C) -> Result<Self, DiffsolRtError> {
         let options = DiffSlCompileOptions {
             second_order,
             ..Default::default()
         };
         let problem = OdeBuilder::<M>::new()
+            .context(ctx)
             .diffsl_options(options)
             .build_from_diffsl::<CG>(code)?;
+        problem.eqn.check_stop_lanes()?;
         Ok(GenericSolve { problem })
     }
 }
@@ -274,9 +326,10 @@ pub(crate) fn solve_factory_from_serialized_diffsl(
     serialized_diffsl: &[u8],
     matrix_type: MatrixType,
     scalar_type: ScalarType,
+    nbatch: usize,
 ) -> Result<Box<dyn Solve>, DiffsolRtError> {
-    solve_for_matrix_type!(matrix_type, scalar_type, |M| {
-        DiffSlSolve::<M, ObjectModule>::from_serialized_diffsl(serialized_diffsl)?
+    solve_for_matrix_type!(matrix_type, scalar_type, nbatch, |M, ctx| {
+        DiffSlSolve::<M, ObjectModule>::from_serialized_diffsl(serialized_diffsl, ctx)?
     })
 }
 
@@ -285,6 +338,7 @@ impl<M> DiffSlSolve<M, diffsl::ExternalModule<M::T>>
 where
     M: Matrix<T: ExternalScalar>,
     M::V: Vector + DefaultDenseMatrix,
+    diffsl::ExternalModule<M::T>: DiffSlHostBackend<M::V>,
 {
     pub fn from_external(
         deps: diffsol::DiffSlDeps,
@@ -304,6 +358,7 @@ impl<M> DiffSlSolve<M, diffsl::ExternalDynModule<M::T>>
 where
     M: Matrix<T: Scalar>,
     M::V: Vector + DefaultDenseMatrix,
+    diffsl::ExternalDynModule<M::T>: DiffSlHostBackend<M::V>,
 {
     pub fn from_external_dynamic(
         path: impl Into<PathBuf>,
@@ -324,9 +379,14 @@ impl<M> DiffSlSolve<M, ObjectModule>
 where
     M: Matrix<T: Scalar>,
     M::V: Vector + DefaultDenseMatrix,
+    ObjectModule: DiffSlLoad<M::V> + DiffSlEmit<M::V>,
 {
-    pub fn from_serialized_diffsl(serialized_diffsl: &[u8]) -> Result<Self, DiffsolRtError> {
-        let eqn = serde_json::from_slice::<DiffSl<M, ObjectModule>>(serialized_diffsl)
+    pub fn from_serialized_diffsl(
+        serialized_diffsl: &[u8],
+        ctx: M::C,
+    ) -> Result<Self, DiffsolRtError> {
+        let mut deserializer = serde_json::Deserializer::from_slice(serialized_diffsl);
+        let eqn = DiffSl::<M, ObjectModule>::deserialize_with_context(&mut deserializer, ctx)
             .map_err(|e| DiffsolRtError::from(DiffsolError::Other(e.to_string())))?;
         Self::from_eqn(eqn)
     }
@@ -369,11 +429,12 @@ fn check_diffsl_requirement(
 /// `$scalar`. The serialization depends on the backend `$cg`, so each backend gives its own
 /// `serialized` body, with `$eqn` the equations.
 macro_rules! impl_solve_eqn_for_diffsl {
-    ($cg:ty, $scalar:path, |$eqn:ident| $serialized:expr) => {
+    ($cg:ty: $backend:ident, $scalar:path, |$eqn:ident| $serialized:expr) => {
         impl<M> SolveEqn for DiffSl<M, $cg>
         where
             M: Matrix<T: $scalar>,
             M::V: Vector + DefaultDenseMatrix,
+            $cg: $backend<M::V>,
         {
             fn serialized(&self) -> Result<Vec<u8>, DiffsolRtError> {
                 let $eqn = self;
@@ -383,36 +444,38 @@ macro_rules! impl_solve_eqn_for_diffsl {
             fn check_requirement(&self, requirement: EqnRequirement) -> Result<(), DiffsolRtError> {
                 check_diffsl_requirement(requirement, self.supports_second_order())
             }
+
+            fn check_params(&self) -> Result<(), DiffsolRtError> {
+                Ok(self.check_stop_lanes()?)
+            }
         }
     };
 }
 
 #[cfg(feature = "diffsl-llvm")]
-impl_solve_eqn_for_diffsl!(diffsol::LlvmModule, Scalar, |eqn| serialize_json(eqn));
+impl_solve_eqn_for_diffsl!(diffsol::LlvmModule: DiffSlEmit, Scalar, |eqn| serialize_json(eqn));
 
-impl_solve_eqn_for_diffsl!(diffsol::ObjectModule, Scalar, |eqn| serialize_json(eqn));
+impl_solve_eqn_for_diffsl!(diffsol::ObjectModule: DiffSlEmit, Scalar, |eqn| serialize_json(eqn));
 
 #[cfg(feature = "diffsl-cranelift")]
-impl_solve_eqn_for_diffsl!(diffsol::CraneliftJitModule, Scalar, |_eqn| unsupported(
+impl_solve_eqn_for_diffsl!(diffsol::CraneliftJitModule: DiffSlBackend, Scalar, |_eqn| unsupported(
     "ODE serialization is not supported for Cranelift-backed solvers"
 ));
 
 #[cfg(feature = "external")]
-impl_solve_eqn_for_diffsl!(diffsl::ExternalModule<M::T>, ExternalScalar, |_eqn| {
+impl_solve_eqn_for_diffsl!(diffsl::ExternalModule<M::T>: DiffSlBackend, ExternalScalar, |_eqn| {
     unsupported("ODE serialization is only supported for JIT-backed solvers")
 });
 
 #[cfg(feature = "diffsl-external-dynamic")]
-impl_solve_eqn_for_diffsl!(diffsl::ExternalDynModule<M::T>, Scalar, |_eqn| unsupported(
+impl_solve_eqn_for_diffsl!(diffsl::ExternalDynModule<M::T>: DiffSlBackend, Scalar, |_eqn| unsupported(
     "ODE serialization is only supported for JIT-backed solvers"
 ));
 
 #[cfg(all(test, any(feature = "diffsl-cranelift", feature = "diffsl-llvm")))]
 mod tests {
     use diffsol::MatrixCommon;
-    use diffsol::{
-        CodegenModuleCompile, CodegenModuleJit, Context, OdeBuilder, OdeEquations, Vector,
-    };
+    use diffsol::{Context, DiffSlCompile, OdeBuilder, OdeEquations, Vector};
 
     #[cfg(feature = "diffsl-llvm")]
     use crate::test_support::{hybrid_logistic_state_dr, logistic_state_dr};
@@ -437,7 +500,7 @@ mod tests {
     fn make_generic_solve<T, CG>() -> DiffSlSolve<diffsol::NalgebraMat<T>, CG>
     where
         T: crate::scalar_type::Scalar + diffsol::NalgebraScalar,
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<<diffsol::NalgebraMat<T> as MatrixCommon>::V>,
         diffsol::DiffSl<diffsol::NalgebraMat<T>, CG>: SolveEqn,
         diffsol::NalgebraMat<T>: diffsol::matrix::Matrix,
         <diffsol::NalgebraMat<T> as MatrixCommon>::T: crate::scalar_type::Scalar,
@@ -465,6 +528,7 @@ mod tests {
                     matrix_type,
                     scalar_type,
                     second_order,
+                    1,
                 )
                 .is_ok());
             }
@@ -474,7 +538,7 @@ mod tests {
     fn assert_solve_metadata_and_helpers<T, CG>(tol: f64)
     where
         T: crate::scalar_type::Scalar + diffsol::NalgebraScalar,
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<<diffsol::NalgebraMat<T> as MatrixCommon>::V>,
         diffsol::DiffSl<diffsol::NalgebraMat<T>, CG>: SolveEqn,
         diffsol::NalgebraMat<T>: diffsol::matrix::Matrix,
         <diffsol::NalgebraMat<T> as MatrixCommon>::T: crate::scalar_type::Scalar,
@@ -563,7 +627,7 @@ mod tests {
     fn assert_solve_runtime_paths<T, CG>(tol: f64)
     where
         T: crate::scalar_type::Scalar + diffsol::NalgebraScalar,
-        CG: diffsol::CodegenModule + CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<<diffsol::NalgebraMat<T> as MatrixCommon>::V>,
         diffsol::DiffSl<diffsol::NalgebraMat<T>, CG>: SolveEqn,
         diffsol::NalgebraMat<T>: diffsol::matrix::Matrix,
         <diffsol::NalgebraMat<T> as MatrixCommon>::T: crate::scalar_type::Scalar,
@@ -824,12 +888,30 @@ mod tests {
             let err = result.err().expect("cuda_dense must be rejected");
             assert!(err.to_string().contains(CUDA_UNSUPPORTED), "{err}");
         };
-        let backend = crate::test_support::available_jit_backends()[0];
-        check(solve_factory_jit("", backend, cuda, ScalarType::F64, false));
+        #[cfg(feature = "diffsl-cranelift")]
+        check(solve_factory_jit(
+            "",
+            JitBackendType::Cranelift,
+            cuda,
+            ScalarType::F64,
+            false,
+            1,
+        ));
+        #[cfg(all(feature = "diffsl-llvm", not(feature = "cuda")))]
+        check(solve_factory_jit(
+            "",
+            JitBackendType::Llvm,
+            cuda,
+            ScalarType::F64,
+            false,
+            1,
+        ));
+        #[cfg(not(feature = "cuda"))]
         check(solve_factory_from_serialized_diffsl(
             &[],
             cuda,
             ScalarType::F64,
+            1,
         ));
         #[cfg(feature = "diffsl-external-dynamic")]
         check(solve_factory_external_dynamic(
@@ -843,4 +925,4 @@ mod tests {
     }
 }
 
-const CUDA_UNSUPPORTED: &str = "DiffSL models are not supported with the cuda_dense matrix type";
+const CUDA_UNSUPPORTED: &str = "DiffSL models with the cuda_dense matrix type need the LLVM JIT backend and the `cuda` feature";

@@ -2298,7 +2298,7 @@ where
     /// - The DiffSL code has syntax or semantic errors
     /// - The number of parameters previously given doesn't match the compiled model
     #[cfg(feature = "diffsl")]
-    pub fn build_from_diffsl<CG: crate::CodegenModuleJit + crate::CodegenModuleCompile>(
+    pub fn build_from_diffsl<CG: crate::DiffSlCompile<M::V>>(
         mut self,
         code: &str,
     ) -> Result<OdeSolverProblem<crate::DiffSl<M, CG>>, DiffsolError>
@@ -2314,8 +2314,8 @@ where
         let eqn = crate::DiffSl::from_context(context, include_sensitivities);
         // if the user hasn't set the parameters, resize them to match the number of parameters in the equations
         let nparams = eqn.rhs().nparams();
-        if self.p.len() != nparams && self.p.is_empty() {
-            self.p.resize(nparams, M::T::zero());
+        if self.p.is_empty() {
+            self.p.resize(nparams * self.ctx.nbatch(), M::T::zero());
         }
         self.build_from_eqn(eqn)
     }
@@ -2419,10 +2419,7 @@ mod tests {
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     use crate::{OdeEquations, Op};
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
-    use diffsl::execution::{
-        module::{CodegenModuleCompile, CodegenModuleJit},
-        scalar::Scalar as DiffSlScalar,
-    };
+    use diffsl::execution::scalar::Scalar as DiffSlScalar;
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     use num_traits::Zero;
 
@@ -2440,7 +2437,7 @@ mod tests {
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn build_from_diffsl_resizes_empty_params<CG, M>()
     where
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: crate::DiffSlCompile<M::V>,
         M: crate::Matrix<T: DiffSlScalar>,
     {
         let problem = OdeBuilder::<M>::new()
@@ -2455,7 +2452,7 @@ mod tests {
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn build_from_diffsl_rejects_parameter_mismatch<CG>()
     where
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: crate::DiffSlCompile<crate::NalgebraVec<f64>>,
     {
         let err = match OdeBuilder::<crate::NalgebraMat<f64>>::new()
             .p([1.0, 2.0])
@@ -2470,7 +2467,7 @@ mod tests {
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn build_from_diffsl_sparse_problem_compiles<CG>()
     where
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: crate::DiffSlCompile<crate::FaerVec<f64>>,
     {
         use crate::NonLinearOpJacobian;
 

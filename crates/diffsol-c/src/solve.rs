@@ -446,7 +446,7 @@ where
         let params = self.read_input(params, &[nparams], "params")?;
         // a single lane of parameters broadcasts to all the lanes of the problem
         self.problem.eqn.set_params(&params);
-        Ok(())
+        self.problem.eqn.check_params()
     }
 
     /// Discard any error left over from an earlier evaluation, and reset the model index to 0

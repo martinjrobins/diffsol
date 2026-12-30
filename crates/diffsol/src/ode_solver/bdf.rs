@@ -2072,7 +2072,7 @@ where
                 &root_fn,
                 self.state.as_ref().y,
                 self.state.as_ref().t,
-            );
+            )?;
             if let Some((mut root, root_idx)) = ret {
                 debug!("Root found at time {}", root);
                 if let Some(tstop) = root_at_tstop(root, self.tstop, self.state.h) {
