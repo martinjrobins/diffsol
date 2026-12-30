@@ -744,7 +744,9 @@ solver_tests! {
         zero_h0: check_zero_h0(logistic::<Logistic, M>());
 
         #[cfg(feature = "diffsl-llvm")]
-        solve_llvm: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        solve_llvm: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(1, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        #[cfg(feature = "diffsl-llvm")]
+        solve_llvm_batched: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         #[cfg(feature = "diffsl-llvm")]
         model_index: staged::check_model_index(model_index::ODE, model_index::TO_FIXED_TIME, None);
         #[cfg(feature = "diffsl-llvm")]
@@ -799,7 +801,9 @@ solver_tests! {
         resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
 
         #[cfg(feature = "diffsl-llvm")]
-        solve_llvm: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        solve_llvm: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(1, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
+        #[cfg(feature = "diffsl-llvm")]
+        solve_llvm_batched: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
     }
 
     mod faer_sparse_implicit<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34] {
@@ -814,6 +818,8 @@ solver_tests! {
 
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
+        #[cfg(feature = "diffsl-llvm")]
+        solve_llvm_batched: check_gradients(exponential_decay_problem_diffsl::<M, diffsol::LlvmModule>(2, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         solve_batched: check_gradients(exponential_decay_problem_adjoint::<M>(2, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
         logistic_kernels: check_against_solves(diffsol::ode_equations::test_models::logistic_cuda::logistic_cuda_problem::<f64>(&[1.0, 0.5]).0, diffsol::ode_equations::test_models::logistic_cuda::logistic_cuda_problem::<f64>(&[1.0, 0.5]).0, &T_EVAL);

@@ -295,6 +295,14 @@ pub unsafe extern "C" fn diffsol_ode_new_external_dynamic(
 /// `diffsol_ode_solve_continuous_adjoint2` and `diffsol_ode_solve_vjp2_fwd`. Only the LLVM backend supports it. If it is 0, these
 /// functions return an error.
 ///
+/// The ODE has `nbatch` lanes: independent copies of the system, each with its own parameters and
+/// state, that the solver integrates together. `nbatch` must be at least 1. If it is more than 1,
+/// all lanes must stop at the same times: the `stop` tensor of the code cannot depend on the state,
+/// and the parameters that it depends on must be the same in every lane. The `reset` tensor can be
+/// different in each lane.
+///
+/// With the CUDA matrix type, which needs the LLVM backend, the model also runs on the GPU.
+///
 /// # Safety
 /// `code` must be null or a valid, null-terminated string during this call. The function rejects a
 /// null `code`, code that is not UTF-8, and enum values that are not valid.
@@ -306,6 +314,7 @@ pub unsafe extern "C" fn diffsol_ode_new_jit(
     linear_solver: i32,
     ode_solver: i32,
     second_order: i32,
+    nbatch: usize,
 ) -> *mut OdeWrapper {
     // SAFETY: the caller guarantees that `code` is a valid, null-terminated string
     let args = unsafe { parse_ode_new_jit_args(code, matrix_type, linear_solver, ode_solver) };
@@ -336,6 +345,7 @@ pub unsafe extern "C" fn diffsol_ode_new_jit(
         linear_solver,
         ode_solver,
         second_order,
+        nbatch,
     ) {
         Ok(ode) => Box::into_raw(Box::new(ode)),
         Err(err) => {

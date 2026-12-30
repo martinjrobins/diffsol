@@ -109,6 +109,7 @@ fn make_hybrid_ode(
         linear_solver,
         ode_solver,
         false,
+        1,
     )
     .unwrap();
     let tol = match scalar_type {
@@ -498,6 +499,7 @@ fn model_index_sensitivities_match_finite_differences() {
                 LinearSolverType::Default,
                 ode_solver,
                 false,
+                1,
             )
             .unwrap();
             set_tolerances(&ode, 1e-8, 1e-7, 1e-8);

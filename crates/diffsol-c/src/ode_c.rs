@@ -2433,6 +2433,7 @@ mod jit_tests {
                 linear_solver,
                 ode_solver,
                 0,
+                1,
             )
         }
     }
@@ -2750,6 +2751,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 1,
+                1,
             );
             assert!(!ode.is_null());
             assert_eq!(diffsol_ode_set_rtol(ode, 1e-9), DIFFSOL_OK);
@@ -2902,6 +2904,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 2,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("second_order must be 0 or 1"));
@@ -3036,6 +3039,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 0,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("code is null"));
@@ -3049,6 +3053,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 0,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("valid UTF-8"));
@@ -3062,6 +3067,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 0,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("invalid jit_backend_type"));
@@ -3074,6 +3080,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 0,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("invalid matrix_type"));
@@ -3086,6 +3093,7 @@ mod jit_tests {
                 99,
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 0,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("invalid linear_solver"));
@@ -3098,6 +3106,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 99,
                 0,
+                1,
             )
             .is_null());
             assert!(last_error_message().contains("invalid ode_solver"));
@@ -3111,6 +3120,7 @@ mod jit_tests {
                 linear_solver_to_i32(LinearSolverType::Default),
                 ode_solver_to_i32(OdeSolverType::Bdf),
                 0,
+                1,
             )
             .is_null());
             assert!(diffsol_error_code() != 0);

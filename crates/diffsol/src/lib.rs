@@ -104,6 +104,15 @@
 //! `-prefer-dynamic`, e.g. `diffsl-llvm17-prefer-dynamic`. Or you can use the `diffsl-cranelift`
 //! feature to use the Cranelift backend.
 //!
+//! The matrix type selects where the model runs. With `CudaMat` (the `cuda` feature) and the
+//! `LlvmModule` backend, the model is compiled for the GPU. With the other matrix types it runs on
+//! the CPU. If the context has several batch lanes, each lane has its own parameters.
+//!
+//! The equations of an `LlvmModule` backend can be serialized with `serde`, and deserialized with
+//! the [ObjectModule] backend and the same matrix type, without compiling the model again. A model
+//! for the GPU is saved as PTX, and can be loaded on any device with compute capability 7.0 or
+//! later. Loading it does not need LLVM.
+//!
 //! For more information on the DiffSL language, see the [DiffSL
 //! documentation](https://martinjrobins.github.io/diffsl/)
 //!
@@ -455,6 +464,11 @@ pub use linear_solver::KLU;
 
 #[cfg(feature = "diffsl")]
 pub use ode_equations::diffsl::{DiffSl, DiffSlCompileOptions, DiffSlContext, DiffSlDeps};
+#[cfg(feature = "diffsl")]
+pub use ode_equations::diffsl_backend::{
+    DiffSlBackend, DiffSlCompile, DiffSlEmit, DiffSlFunctions, DiffSlHostBackend, DiffSlLoad,
+    DiffSlObject,
+};
 
 pub use diffsol_la::{
     DefaultSolver, DenseMatrix, FaerMat, FaerSparseMat, Matrix, MatrixCommon, NalgebraMat,

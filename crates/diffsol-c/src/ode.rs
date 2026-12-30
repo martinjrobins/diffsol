@@ -47,6 +47,9 @@ struct OdeWrapperSnapshot {
     jit_backend: JitBackendType,
     scalar_type: ScalarType,
     matrix_type: MatrixType,
+    // a snapshot from before this field has one lane
+    #[serde(default = "one")]
+    nbatch: usize,
     linear_solver: LinearSolverType,
     ode_solver: OdeSolverType,
     rtol: f64,
@@ -62,6 +65,10 @@ struct OdeWrapperSnapshot {
     param_atol: Option<f64>,
     ic_options: InitialConditionSolverOptionsSnapshot,
     ode_options: OdeSolverOptionsSnapshot,
+}
+
+fn one() -> usize {
+    1
 }
 
 /// Check a new tolerance value before it is set. The value must be finite and not negative, and it
@@ -102,6 +109,7 @@ impl OdeWrapper {
             jit_backend,
             scalar_type: ode.scalar_type,
             matrix_type: ode.solve.matrix_type(),
+            nbatch: ode.solve.nbatch(),
             linear_solver: ode.linear_solver,
             ode_solver: ode.ode_solver,
             rtol: ode.solve.rtol(),
@@ -144,6 +152,7 @@ impl OdeWrapper {
             snapshot.equation.as_slice(),
             snapshot.matrix_type,
             snapshot.scalar_type,
+            snapshot.nbatch,
         )?;
         let wrapper = Self::build(
             snapshot.code,

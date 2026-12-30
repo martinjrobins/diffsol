@@ -172,6 +172,30 @@ INSTANTIATE(vec_squared_norm_small,
              atol_stride, atol_nbatch, cols_per_block))
 
 // ---------------------------------------------------------------------------------------------
+// Root finding
+// ---------------------------------------------------------------------------------------------
+
+// Sets `*out` to 1 if `vec_root_finding` would find a zero or a sign change in any batch. One
+// thread per element. The host clears `*out` to zero before the launch.
+template <typename T>
+__device__ __forceinline__ void vec_has_root_impl(u64* out, const T* __restrict__ g0,
+                                                  const T* __restrict__ g1, u32 n, u32 nstates,
+                                                  u32 nbatch, u32 g0_stride, u32 g1_stride,
+                                                  u32 g1_nbatch) {
+    u32 i = flat_index();
+    if (i >= n) return;
+    u32 b, elem;
+    split(i, nstates, &b, &elem);
+    T v0 = g0[(usize)b * g0_stride + elem];
+    T v1 = g1[broadcast_src(b, g1_stride, g1_nbatch, nbatch, elem)];
+    if (v1 == T(0) || v0 * v1 < T(0)) *out = 1;
+}
+INSTANTIATE(vec_has_root,
+            (u64 * out, const T* __restrict__ g0, const T* __restrict__ g1, u32 n, u32 nstates,
+             u32 nbatch, u32 g0_stride, u32 g1_stride, u32 g1_nbatch),
+            (out, g0, g1, n, nstates, nbatch, g0_stride, g1_stride, g1_nbatch))
+
+// ---------------------------------------------------------------------------------------------
 // Root finding (2-D launch: grid.x over the elements, grid.y over the batches)
 // ---------------------------------------------------------------------------------------------
 

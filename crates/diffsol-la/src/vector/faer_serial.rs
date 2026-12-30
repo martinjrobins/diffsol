@@ -4,11 +4,12 @@ use faer::reborrow::{Reborrow, ReborrowMut};
 use faer::{unzip, zip, Col, Mat, MatMut, MatRef};
 
 use crate::context::broadcast_batch;
+use crate::error::LaError;
 use crate::{scalar::Scale, Context, FaerContext, FaerScalar, IndexType, Vector};
 
 use crate::{FaerMat, VectorCommon, VectorIndex, VectorView, VectorViewMut};
 
-use super::{DefaultDenseMatrix, SHORT_FILL_LEN};
+use super::{common_root, DefaultDenseMatrix, SHORT_FILL_LEN};
 
 /// Set every entry of an owned faer `Mat` to `value`, as one contiguous write over its storage.
 ///
@@ -678,6 +679,13 @@ impl<T: FaerScalar> Vector for FaerVec<T> {
             context: FaerContext::default(),
         }
     }
+    fn host_lanes(&self) -> Option<(*const T, IndexType)> {
+        // the column stride of an owned matrix is not negative
+        Some((self.data.as_ptr(), self.data.col_stride() as IndexType))
+    }
+    fn host_lanes_mut(&mut self) -> Option<(*mut T, IndexType)> {
+        Some((self.data.as_ptr_mut(), self.data.col_stride() as IndexType))
+    }
     fn for_each_batch_mut_host<const M: usize, const N: usize>(
         mut mut_args: [&mut Self; M],
         args: [&Self; N],
@@ -814,14 +822,13 @@ impl<T: FaerScalar> Vector for FaerVec<T> {
             .for_each(|unzip!(s, o)| *s *= *o);
         }
     }
-    fn root_finding(&self, g1: &Self) -> (bool, T, i32) {
+    fn root_finding(&self, g1: &Self) -> Result<(bool, T, i32), LaError> {
         self.context
             .assert_broadcastable_into(g1.context.nbatch(), "root_finding");
         assert_eq!(self.len(), g1.len(), "Vector lengths do not match");
-        let mut out = None;
         // the scan runs over `self`'s batches and broadcasts `g1` over them
         let nb = self.data.ncols();
-        for b in 0..nb {
+        common_root((0..nb).map(|b| {
             let mut found = false;
             let mut frac = T::zero();
             let mut idx = -1;
@@ -846,16 +853,8 @@ impl<T: FaerScalar> Vector for FaerVec<T> {
                     }
                 }
             }
-            if let Some(x) = out {
-                assert_eq!(
-                    x,
-                    (found, frac, idx),
-                    "root finding results differ across batches"
-                )
-            }
-            out = Some((found, frac, idx));
-        }
-        out.unwrap_or((false, T::zero(), -1))
+            (found, frac, idx)
+        }))
     }
     fn assign_at_indices(&mut self, idx: &Self::Index, v: T) {
         for b in 0..self.data.ncols() {

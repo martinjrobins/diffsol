@@ -10,12 +10,14 @@ use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Sub, SubAssign};
 
 use cudarc::driver::{result, CudaSlice};
 
-use super::{VectorIndex, VectorView, VectorViewMut};
+use super::{common_root, VectorIndex, VectorView, VectorViewMut};
 use crate::context::broadcast_batch;
 use crate::context::cuda::{
-    copy_at, device_ptr, launch, offset_ptr, read_at, CUDA_BLOCK_SIZE, CUDA_SMALL_NSTATES,
+    copy_at, device_ptr, launch, offset_ptr, read_at, ReduceScratch, CUDA_BLOCK_SIZE,
+    CUDA_SMALL_NSTATES,
 };
 use crate::cuda_common::flat_count;
+use crate::error::LaError;
 use crate::{
     Context, CudaContext, CudaMat, DefaultDenseMatrix, IndexType, ScalarCuda, Scale, Vector,
     VectorCommon,
@@ -405,24 +407,11 @@ enum ReduceOut {
     },
 }
 
-/// Runs one of the reductions and returns the largest per-lane sum.
+/// Clears the one-cell output of the reduction scratch of `ctx`, runs `launch(scratch, out)`, and
+/// returns the cell.
 ///
-/// Both shapes leave the maximum in one device `u64` (the IEEE bit pattern, which is monotonic
-/// for the non-negative sums these kernels make), so the host reads back 8 bytes whatever
-/// `nbatch` is. `sqrt`, `powf(1/k)` and `/nstates` are all monotonic on non-negative values, so
-/// callers apply theirs to this maximum instead of per lane.
-///
-/// The buffers come from the context's reduction scratch, so this costs the kernels and one
-/// 8-byte readback, not an allocation.
-fn reduce<T: ScalarCuda, F>(
-    ctx: &CudaContext,
-    nstates: IndexType,
-    nbatch: IndexType,
-    launch: F,
-) -> f64
-where
-    F: FnOnce(ReduceOut),
-{
+/// The buffers are reused, so this costs the kernels and one 8-byte readback, not an allocation.
+fn reduce_to_cell(ctx: &CudaContext, launch: impl FnOnce(&ReduceScratch, u64)) -> u64 {
     let stream = &ctx.stream;
     stream
         .context()
@@ -434,43 +423,10 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let scratch = &*guard;
     let out = device_ptr(&scratch.out);
-    // SAFETY: `out` is one live 8-byte cell, and zero is the identity for the atomic max the
-    // kernels fold into it.
+    // SAFETY: `out` is one live 8-byte cell.
     unsafe { result::memset_d8_async(out, 0, 8, stream.cu_stream()) }
         .expect("Failed to clear reduction output");
-
-    if nstates as u32 <= CUDA_SMALL_NSTATES {
-        let cols_per_block = CUDA_BLOCK_SIZE / nstates as u32;
-        launch(ReduceOut::Small {
-            out,
-            grid: CudaContext::grid_1d_blocks((nbatch as u32).div_ceil(cols_per_block)),
-            cols_per_block,
-        });
-    } else {
-        // Fill the device: one block per lane when there are enough lanes, several that share
-        // a lane when there are not. Capped at the blocks a lane can keep busy.
-        let blocks_per_lane = (ctx.target_blocks / nbatch as u32)
-            .max(1)
-            .min((nstates as u32).div_ceil(CUDA_BLOCK_SIZE));
-        let lanes_per_pass = (nbatch as u32).min(ctx.target_blocks.div_ceil(blocks_per_lane));
-        // The kernels write `blocks_per_lane * nbatch` slots, which is at most
-        // `max(nbatch, target_blocks)`: the size of `partials` in `ReduceScratch`.
-        const { assert!(size_of::<T>() <= size_of::<f64>() && align_of::<T>() <= align_of::<f64>()) };
-        let partials = device_ptr(&scratch.partials);
-        launch(ReduceOut::Large {
-            out,
-            partials,
-            grid: CudaContext::grid_1d_blocks(blocks_per_lane * lanes_per_pass),
-            blocks_per_lane,
-        });
-        if blocks_per_lane > 1 {
-            // lanes spanned several blocks, so no block wrote a whole lane sum
-            let nb = nbatch as u32;
-            launch!(ctx, &ctx.k::<T>().lane_sum_max, CudaContext::grid_1d(nb);
-                out, partials, nb, blocks_per_lane);
-        }
-    }
-
+    launch(scratch, out);
     // SAFETY: `readback_ptr` is one pinned `u64` that `scratch` owns, and `scratch` is locked,
     // so nothing else uses it.
     let dst = unsafe { std::slice::from_raw_parts_mut(scratch.readback_ptr, 1) };
@@ -481,7 +437,58 @@ where
         .and_then(|()| scratch.done.synchronize())
         .expect("Failed to copy reduction output");
     // SAFETY: the copy into the pinned cell is complete (the event synchronized above).
-    let value = unsafe { std::ptr::read_volatile(scratch.readback_ptr) };
+    unsafe { std::ptr::read_volatile(scratch.readback_ptr) }
+}
+
+/// Runs one of the reductions and returns the largest per-lane sum.
+///
+/// Both shapes leave the maximum in one device `u64` (the IEEE bit pattern, which is monotonic
+/// for the non-negative sums these kernels make), so the host reads back 8 bytes whatever
+/// `nbatch` is. `sqrt`, `powf(1/k)` and `/nstates` are all monotonic on non-negative values, so
+/// callers apply theirs to this maximum instead of per lane.
+fn reduce<T: ScalarCuda, F>(
+    ctx: &CudaContext,
+    nstates: IndexType,
+    nbatch: IndexType,
+    launch: F,
+) -> f64
+where
+    F: FnOnce(ReduceOut),
+{
+    // zero is the identity for the atomic max that the kernels fold into `out`
+    let value = reduce_to_cell(ctx, |scratch, out| {
+        if nstates as u32 <= CUDA_SMALL_NSTATES {
+            let cols_per_block = CUDA_BLOCK_SIZE / nstates as u32;
+            launch(ReduceOut::Small {
+                out,
+                grid: CudaContext::grid_1d_blocks((nbatch as u32).div_ceil(cols_per_block)),
+                cols_per_block,
+            });
+        } else {
+            // Fill the device: one block per lane when there are enough lanes, several that share
+            // a lane when there are not. Capped at the blocks a lane can keep busy.
+            let blocks_per_lane = (ctx.target_blocks / nbatch as u32)
+                .max(1)
+                .min((nstates as u32).div_ceil(CUDA_BLOCK_SIZE));
+            let lanes_per_pass = (nbatch as u32).min(ctx.target_blocks.div_ceil(blocks_per_lane));
+            // The kernels write `blocks_per_lane * nbatch` slots, which is at most
+            // `max(nbatch, target_blocks)`: the size of `partials` in `ReduceScratch`.
+            const { assert!(size_of::<T>() <= size_of::<f64>() && align_of::<T>() <= align_of::<f64>()) };
+            let partials = device_ptr(&scratch.partials);
+            launch(ReduceOut::Large {
+                out,
+                partials,
+                grid: CudaContext::grid_1d_blocks(blocks_per_lane * lanes_per_pass),
+                blocks_per_lane,
+            });
+            if blocks_per_lane > 1 {
+                // lanes spanned several blocks, so no block wrote a whole lane sum
+                let nb = nbatch as u32;
+                launch!(ctx, &ctx.k::<T>().lane_sum_max, CudaContext::grid_1d(nb);
+                out, partials, nb, blocks_per_lane);
+            }
+        }
+    });
     f64::from_bits(value)
 }
 
@@ -998,10 +1005,10 @@ impl<T: ScalarCuda> Vector for CudaVec<T> {
         let dest = self.operand_mut();
         launch_assign(&ctx, AssignOp::Div, dest, nstates, &src);
     }
-    fn root_finding(&self, g1: &Self) -> (bool, Self::T, i32) {
+    fn root_finding(&self, g1: &Self) -> Result<(bool, Self::T, i32), LaError> {
         let nstates = self.len();
         if nstates == 0 {
-            return (false, T::zero(), -1);
+            return Ok((false, T::zero(), -1));
         }
         let ctx = self.context.clone();
         ctx.assert_broadcastable_into(g1.context.nbatch(), "root_finding");
@@ -1016,58 +1023,55 @@ impl<T: ScalarCuda> Vector for CudaVec<T> {
         );
 
         let n = nstates as u32;
-        let blocks_per_batch = n.div_ceil(CUDA_BLOCK_SIZE);
-        let total = blocks_per_batch as usize * nbatch;
-        let max_vals = alloc_zeros::<T>(&ctx, total);
-        let max_idxs = ctx
-            .stream
-            .alloc_zeros::<i32>(total)
-            .expect("Failed to allocate max_idxs");
-        let flags = ctx
-            .stream
-            .alloc_zeros::<i32>(total)
-            .expect("Failed to allocate flags");
-        let g0_op = self.operand();
-        let g1_op = g1.operand();
-        let (vals_ptr, idxs_ptr, flags_ptr) = (
-            device_ptr(&max_vals),
-            device_ptr(&max_idxs),
-            device_ptr(&flags),
-        );
-        launch!(ctx, &ctx.k::<T>().vec_root_finding, CudaContext::grid_2d(n, nbatch as u32);
-            vals_ptr, idxs_ptr, flags_ptr, g0_op.ptr, g1_op.ptr, n, nbatch as u32, g0_op.stride,
-            g1_op.stride, g1_op.nbatch);
-        let stream = &ctx.stream;
-        let h_max_vals = stream.clone_dtoh(&max_vals).expect("copy max_vals");
-        let h_max_idxs = stream.clone_dtoh(&max_idxs).expect("copy max_idxs");
-        let h_flags = stream.clone_dtoh(&flags).expect("copy flags");
-
-        let mut first_result: Option<(bool, T, i32)> = None;
-        for b in 0..nbatch {
-            let start = b * blocks_per_batch as usize;
-            let end = start + blocks_per_batch as usize;
-            let found_root = h_flags[start..end].iter().any(|&f| f != 0);
-            let mut max_val = T::zero();
-            let mut max_idx = -1;
-            for i in start..end {
-                if h_max_vals[i] > max_val {
-                    max_val = h_max_vals[i];
-                    max_idx = h_max_idxs[i];
-                }
-            }
-            let result = (found_root, max_val, max_idx);
-            if let Some(ref first) = first_result {
-                if first.0 != result.0 || first.2 != result.2 {
-                    panic!(
-                        "Root finding results differ across batches: batch 0 = {:?}, batch {} = {:?}",
-                        first, b, result
-                    );
-                }
-            } else {
-                first_result = Some(result);
-            }
+        let nb = nbatch as u32;
+        let g0 = self.operand();
+        let g1 = g1.operand();
+        // most steps have no root
+        let total = flat_count(nstates, nbatch);
+        let has_root = reduce_to_cell(&ctx, |_, out| {
+            launch!(ctx, &ctx.k::<T>().vec_has_root, CudaContext::grid_1d(total);
+                out, g0.ptr, g1.ptr, total, n, nb, g0.stride, g1.stride, g1.nbatch);
+        });
+        if has_root == 0 {
+            return Ok((false, T::zero(), -1));
         }
-        first_result.unwrap()
+
+        // one buffer, so that one copy reads it: the values, the indices and the flags of the
+        // blocks. The values are first, because they have the largest alignment.
+        let blocks_per_batch = nstates.div_ceil(CUDA_BLOCK_SIZE as usize);
+        let nblocks = blocks_per_batch * nbatch;
+        let (idxs, flags) = (
+            nblocks * size_of::<T>(),
+            nblocks * (size_of::<T>() + size_of::<i32>()),
+        );
+        // SAFETY: the kernel writes every byte, because each block writes its slot
+        let results = unsafe { ctx.stream.alloc::<u8>(flags + nblocks * size_of::<i32>()) }
+            .expect("Failed to allocate device memory");
+        let ptr = device_ptr(&results);
+        launch!(ctx, &ctx.k::<T>().vec_root_finding, CudaContext::grid_2d(n, nb);
+            ptr, ptr + idxs as u64, ptr + flags as u64, g0.ptr, g1.ptr, n, nb, g0.stride,
+            g1.stride, g1.nbatch);
+        let results = ctx.stream.clone_dtoh(&results).expect("copy root results");
+        let int = |start: usize, i: usize| {
+            let start = start + i * size_of::<i32>();
+            i32::from_ne_bytes(results[start..start + size_of::<i32>()].try_into().unwrap())
+        };
+        let value = |i: usize| {
+            let ptr = results[i * size_of::<T>()..idxs].as_ptr().cast::<T>();
+            // SAFETY: `ptr` is at one of the `nblocks` values of type `T` before `idxs`
+            unsafe { ptr.read_unaligned() }
+        };
+
+        common_root((0..nbatch).map(|b| {
+            let mut root = (false, T::zero(), -1);
+            for i in b * blocks_per_batch..(b + 1) * blocks_per_batch {
+                root.0 |= int(flags, i) != 0;
+                if value(i) > root.1 {
+                    (root.1, root.2) = (value(i), int(idxs, i));
+                }
+            }
+            root
+        }))
     }
     fn assign_at_indices(&mut self, indices: &Self::Index, value: Self::T) {
         let ctx = self.context.clone();

@@ -18,7 +18,8 @@ use std::sync::Arc;
 use common::{
     all_ode_solvers, assert_close, assert_solution_tail, err_string, hybrid_logistic_state,
     hybrid_logistic_state_dr, lane_f64, logistic_integral, logistic_integral_dr, logistic_state,
-    logistic_state_dr, matrix_tensor, test_items, vector_tensor, ASSERT_TOL, LOGISTIC_X0,
+    logistic_state_dr, matrix_tensor, test_items, vector_tensor, ALL_MATRIX_TYPES, ASSERT_TOL,
+    LOGISTIC_X0,
 };
 use diffsol_c::ode_c::diffsol_ode_free;
 use diffsol_c::ode_callbacks::for_each_batch;
@@ -30,21 +31,8 @@ use diffsol_c::{
     LinearSolverType, MatrixType, OdeCallbacksDesc, OdeSolverType, OdeWrapper, ScalarType,
 };
 
-#[cfg(not(miri))]
-const ALL_MATRIX_TYPES: [MatrixType; 3] = [
-    MatrixType::NalgebraDense,
-    MatrixType::FaerDense,
-    MatrixType::FaerSparse,
-];
-
-// TODO: add `MatrixType::FaerSparse` again when dyn-stack has a fix. The sparse LU of faer uses
-// `dyn_stack::MemStack::collect` (dyn-stack 0.13.2), which is UB under Tree Borrows:
-// https://codeberg.org/sarah-quinones/dyn-stack
-#[cfg(miri)]
-const ALL_MATRIX_TYPES: [MatrixType; 2] = [MatrixType::NalgebraDense, MatrixType::FaerDense];
-
 /// The C enum value of the sparse matrix type of [`ALL_MATRIX_TYPES`]: `MatrixType::FaerSparse`,
-/// or `MatrixType::FaerDense` under Miri (see the TODO above).
+/// or `MatrixType::FaerDense` under Miri (see the TODO there).
 const C_SPARSE_MATRIX_TYPE: i32 = if cfg!(miri) { 1 } else { 2 };
 
 /// What the callbacks see through `user_data`.

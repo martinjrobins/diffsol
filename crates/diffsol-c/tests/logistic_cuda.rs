@@ -306,12 +306,16 @@ impl HostCopy {
     }
 }
 
-fn check_dense<T: Model>(nbatch: usize, tol: f64) {
+fn check_dense<T: Model>(
+    make_ode: impl Fn(OdeSolverType, usize) -> OdeWrapper,
+    nbatch: usize,
+    tol: f64,
+) {
     let t_eval = [0.25, 0.5, 1.0];
     let rates = &RATES[..nbatch];
     for ode_solver in all_ode_solvers() {
         let label = format!("{ode_solver:?} nbatch {nbatch}");
-        let ode = make_ode::<T>(ode_solver, nbatch);
+        let ode = make_ode(ode_solver, nbatch);
         assert_eq!(
             ode.get_matrix_type().unwrap(),
             MatrixType::CudaDense { device: 0 }
@@ -342,13 +346,13 @@ fn check_dense<T: Model>(nbatch: usize, tol: f64) {
 
 #[test]
 fn dense_solution_matches_logistic_solution() {
-    check_dense::<f64>(1, 5e-4);
-    check_dense::<f64>(RATES.len(), 5e-4);
+    check_dense::<f64>(make_ode::<f64>, 1, 5e-4);
+    check_dense::<f64>(make_ode::<f64>, RATES.len(), 5e-4);
 }
 
 #[test]
 fn single_precision_dense_solution_matches_logistic_solution() {
-    check_dense::<f32>(RATES.len(), 1e-3);
+    check_dense::<f32>(make_ode::<f32>, RATES.len(), 1e-3);
 }
 
 #[test]
@@ -589,4 +593,111 @@ fn check_c_views(ode: *mut OdeWrapper) {
     unsafe { diffsol_tensor_free(rhs) };
     // SAFETY: `y0` is a valid tensor, freed once, after its view `y` is last used
     unsafe { diffsol_tensor_free(y0) };
+}
+
+/// The same model as DiffSL code, which the library compiles for the GPU.
+#[cfg(feature = "diffsl-llvm")]
+mod diffsl {
+    use super::*;
+    use common::{set_tolerances, LOGISTIC_CODE};
+    use diffsol_c::JitBackendType;
+
+    fn new_ode<T: Model>(code: &str, ode_solver: OdeSolverType, nbatch: usize) -> OdeWrapper {
+        OdeWrapper::new_jit(
+            code,
+            JitBackendType::Llvm,
+            T::scalar_type(),
+            MatrixType::CudaDense { device: 0 },
+            LinearSolverType::Default,
+            ode_solver,
+            false,
+            nbatch,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn solutions_match_logistic_solution() {
+        check_dense::<f64>(
+            |s, n| new_ode::<f64>(LOGISTIC_CODE, s, n),
+            RATES.len(),
+            5e-4,
+        );
+        check_dense::<f32>(
+            |s, n| new_ode::<f32>(LOGISTIC_CODE, s, n),
+            RATES.len(),
+            1e-3,
+        );
+    }
+
+    #[test]
+    fn continuous_adjoint_matches_analytic_gradient() {
+        let ode = new_ode::<f64>(LOGISTIC_CODE, OdeSolverType::Bdf, RATES.len());
+        set_tolerances(&ode, 1e-6, 1e-6, 1e-6);
+        let params = DeviceValues::<f64>::new(&RATES);
+        let (_, gradient) = ode.solve_continuous_adjoint(params.view(), 1.0).unwrap();
+        let gradient = HostCopy::new(&gradient);
+        for (b, &r) in RATES.iter().enumerate() {
+            let expected = logistic_integral_dr(LOGISTIC_X0, r, 1.0);
+            assert_close(gradient.at(&[0, 0, b]), expected, 5e-4, "gradient");
+        }
+    }
+
+    #[test]
+    fn lanes_reset_together() {
+        let code = LOGISTIC_CODE.replace("in_i { r = 1 }", "in_i { r = 1, treset = 1 }")
+            + "stop_i { t - treset } reset_i { 0.1 * r }";
+        let nbatch = RATES.len();
+        let ode = new_ode::<f64>(&code, OdeSolverType::Bdf, nbatch);
+        set_tolerances(&ode, 1e-8, 1e-8, 1e-8);
+        let solve = |t_reset: &dyn Fn(usize) -> f64| {
+            let lanes = RATES.iter().enumerate();
+            let params: Vec<f64> = lanes.flat_map(|(b, &r)| [r, t_reset(b)]).collect();
+            let params = DeviceValues::<f64>::new(&params);
+            ode.solve_dense(
+                params.view_with(&[2, nbatch]),
+                vector_tensor(&[0.25, 1.0]).view(),
+            )
+        };
+        let ys = HostCopy::new(&solve(&|_| 0.5).unwrap().get_ys().unwrap());
+        for (b, &r) in RATES.iter().enumerate() {
+            let expected = [
+                logistic_state(LOGISTIC_X0, r, 0.25),
+                logistic_state(0.1 * r, r, 0.5),
+            ];
+            for (i, expected) in expected.into_iter().enumerate() {
+                assert_close(ys.at(&[0, i, b]), expected, 1e-5, "reset");
+            }
+        }
+        let err = common::err_string(solve(&|b| 0.5 + b as f64 * 0.1));
+        assert!(err.contains("parameter 1"), "{err}");
+    }
+
+    #[test]
+    fn serialized_model_runs_on_the_device() {
+        let ode = new_ode::<f64>(LOGISTIC_CODE, OdeSolverType::Bdf, RATES.len());
+        let encoded = serde_json::to_string(&ode).unwrap();
+        let decoded: OdeWrapper = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.get_matrix_type().unwrap(),
+            MatrixType::CudaDense { device: 0 }
+        );
+        assert_eq!(decoded.get_nbatch().unwrap(), RATES.len());
+        // a loaded model can be saved again
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
+
+        let params = DeviceValues::<f64>::new(&RATES);
+        let solve = |ode: &OdeWrapper| {
+            let solution = ode
+                .solve_dense(params.view(), vector_tensor(&[0.5, 1.0]).view())
+                .unwrap();
+            HostCopy::new(&solution.get_ys().unwrap())
+        };
+        let (expected, ys) = (solve(&ode), solve(&decoded));
+        for b in 0..RATES.len() {
+            for i in 0..2 {
+                assert_eq!(ys.at(&[0, i, b]), expected.at(&[0, i, b]));
+            }
+        }
+    }
 }

@@ -3,9 +3,12 @@ use std::ops::{Add, AddAssign, Div, Index, IndexMut, Mul, MulAssign, Sub, SubAss
 use nalgebra::{Const, DMatrix, DVector, Dyn, LpNorm, MatrixView, MatrixViewMut};
 
 use crate::context::broadcast_batch;
+use crate::error::LaError;
 use crate::{Context, IndexType, NalgebraContext, NalgebraMat, NalgebraScalar, Scale};
 
-use super::{DefaultDenseMatrix, Vector, VectorCommon, VectorIndex, VectorView, VectorViewMut};
+use super::{
+    common_root, DefaultDenseMatrix, Vector, VectorCommon, VectorIndex, VectorView, VectorViewMut,
+};
 
 /// A batched vector, stored as one column per batch.
 ///
@@ -596,6 +599,12 @@ impl<T: NalgebraScalar> Vector for NalgebraVec<T> {
             context: NalgebraContext::default(),
         }
     }
+    fn host_lanes(&self) -> Option<(*const T, IndexType)> {
+        Some((self.data.as_ptr(), self.data.nrows()))
+    }
+    fn host_lanes_mut(&mut self) -> Option<(*mut T, IndexType)> {
+        Some((self.data.as_mut_ptr(), self.data.nrows()))
+    }
     fn for_each_batch_mut_host<const M: usize, const N: usize>(
         mut mut_args: [&mut Self; M],
         args: [&Self; N],
@@ -744,14 +753,13 @@ impl<T: NalgebraScalar> Vector for NalgebraVec<T> {
                 .component_mul_assign(&o.data.column(o.batch(c, nb)));
         }
     }
-    fn root_finding(&self, g1: &Self) -> (bool, T, i32) {
+    fn root_finding(&self, g1: &Self) -> Result<(bool, T, i32), LaError> {
         self.context
             .assert_broadcastable_into(g1.context.nbatch(), "root_finding");
         assert_eq!(self.len(), g1.len(), "Vector lengths do not match");
-        let mut out = None;
         // the scan runs over `self`'s batches and broadcasts `g1` over them
         let nb = self.data.ncols();
-        for b in 0..nb {
+        common_root((0..nb).map(|b| {
             let mut found = false;
             let mut frac = T::zero();
             let mut idx = -1;
@@ -774,16 +782,8 @@ impl<T: NalgebraScalar> Vector for NalgebraVec<T> {
                     }
                 }
             }
-            if let Some(x) = out {
-                assert_eq!(
-                    x,
-                    (found, frac, idx),
-                    "root finding results differ across batches"
-                )
-            }
-            out = Some((found, frac, idx));
-        }
-        out.unwrap_or((false, T::zero(), -1))
+            (found, frac, idx)
+        }))
     }
     fn assign_at_indices(&mut self, idx: &Self::Index, v: T) {
         for b in 0..self.data.ncols() {

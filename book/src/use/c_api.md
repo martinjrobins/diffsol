@@ -264,7 +264,10 @@ read them on that stream or synchronize it first.
 {{#include ../../../examples/diffsol-c-logistic/c/logistic_callbacks_cuda.cu:solve}}
 ```
 
-DiffSL models are not supported with the CUDA matrix type.
+You can also give the equations as DiffSL code with the CUDA matrix type (see the next example). The
+library must also have an LLVM backend (`diffsl-llvm*`), and it compiles the model for the GPU.
+A solver from this code can be serialized. A library with the `cuda` feature but no LLVM backend can load it
+again, on any device with compute capability 7.0 or later.
 
 ## Example: DiffSL code with the JIT
 
@@ -285,6 +288,11 @@ Select a JIT backend that the library has, and create the solver:
 
 The DiffSL constructors (`diffsol_ode_new_jit`, `diffsol_ode_new_external` and `diffsol_ode_new_external_dynamic`) do not have a scalar type argument. They always use `f64`.
 
+The last argument of `diffsol_ode_new_jit` (`nbatch`) is the number of lanes: independent copies of the
+system, each with its own parameters, that the solver integrates together. With more than one lane, all
+lanes must stop at the same times: the `stop` tensor cannot depend on the state, and the parameters that it
+depends on must be the same in every lane. The `reset` tensor can be different in each lane.
+
 The solve is the same as in the callbacks example.
 
 ## Example: second derivatives
@@ -293,7 +301,7 @@ The example
 [logistic_second_order.c](https://github.com/martinjrobins/diffsol/blob/main/examples/diffsol-c-logistic/c/logistic_second_order.c)
 calculates the gradient and the Hessian of a loss with respect to the parameters. The library
 must have an LLVM backend (`diffsl-llvm*`), because the other backends do not compile second
-derivatives. Set the last argument of `diffsol_ode_new_jit` (`second_order`) to 1:
+derivatives. Set the `second_order` argument of `diffsol_ode_new_jit` to 1:
 
 ```c
 {{#include ../../../examples/diffsol-c-logistic/c/logistic_second_order.c:create}}

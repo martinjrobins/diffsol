@@ -63,7 +63,7 @@ int main(void) {
 
     OdeWrapper *ode = diffsol_ode_new_jit(CODE, backend, DIFFSOL_MATRIX_TYPE_NALGEBRA_DENSE,
                                           DIFFSOL_LINEAR_SOLVER_TYPE_DEFAULT,
-                                          DIFFSOL_ODE_SOLVER_TYPE_BDF, 0);
+                                          DIFFSOL_ODE_SOLVER_TYPE_BDF, 0, 1);
     if (ode == NULL) {
         return fail("diffsol_ode_new_jit");
     }

@@ -36,7 +36,8 @@ The crate is built as a C dynamic library and a Rust library
   `MatrixType::CudaDense { device }`. The params must be a device
   tensor (`diffsol_tensor_view_col_major` with the same matrix type and device), and the
   outputs are device tensors.
-  DiffSL models are not supported with `cuda_dense`.
+  With an LLVM backend, DiffSL code (`new_jit`) also runs on the GPU with `cuda_dense`. The other
+  DiffSL backends do not support it.
 - `wasm`: WebAssembly support.
 
 ## Use from C

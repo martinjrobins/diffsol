@@ -90,6 +90,7 @@ fn make_time_reset_ode(
         linear_solver,
         ode_solver,
         false,
+        1,
     )
     .unwrap();
     let tol = match scalar_type {

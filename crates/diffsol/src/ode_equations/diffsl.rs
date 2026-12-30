@@ -1,7 +1,6 @@
-use core::panic;
 #[cfg(feature = "diffsl-external-dynamic")]
 use diffsl::ExternalDynModule;
-use num_traits::Zero;
+use num_traits::{One, Zero};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::TypeId;
 use std::cell::{RefCell, RefMut};
@@ -11,51 +10,35 @@ use std::path::PathBuf;
 #[cfg(feature = "diffsl-external")]
 use diffsl::execution::external::{ExternSymbols, ExternalModule};
 use diffsl::{
-    discretise::DiscreteModel,
-    execution::{
-        module::{
-            CodegenModule, CodegenModuleCompile, CodegenModuleEmit, CodegenModuleJit,
-            CodegenModuleLink,
-        },
-        scalar::Scalar as DiffSlScalar,
-    },
-    parser::parse_ds_string,
-    Compiler, ObjectModule,
+    discretise::DiscreteModel, execution::scalar::Scalar as DiffSlScalar, parser::parse_ds_string,
+    ObjectModule,
 };
 
+#[cfg(any(feature = "diffsl-external", feature = "diffsl-external-dynamic"))]
+use super::diffsl_backend::{compiler_error, compiler_mode, DiffSlHostBackend};
+use super::diffsl_backend::{
+    DiffSlBackend, DiffSlCompile, DiffSlEmit, DiffSlFunctions, DiffSlLoad, DiffSlObject,
+};
 use crate::{
     error::DiffsolError, jacobian::JacobianColoring, matrix::sparsity::MatrixSparsity,
-    op::nonlinear_op::NonLinearOpJacobian, ConstantOp, ConstantOpHessian, ConstantOpSens,
+    op::nonlinear_op::NonLinearOpJacobian, scale, ConstantOp, ConstantOpHessian, ConstantOpSens,
     ConstantOpSensAdjoint, ConstantOpSensHessianAdjoint, Context, LinearOp, LinearOpTranspose,
     Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint,
     NonLinearOpSens, NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint, OdeEquations,
     OdeEquationsRef, Op, Vector,
 };
+#[cfg(any(feature = "diffsl-external", feature = "diffsl-external-dynamic"))]
+use diffsl::Compiler;
 
 /// Context for the ODE equations specified using the [DiffSL language](https://martinjrobins.github.io/diffsl/).
 ///
 /// This contains the compiled code and the data structures needed to evaluate the ODE equations.
-pub struct DiffSlContext<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> {
-    compiler: Compiler<CG, M::T>,
-    data: RefCell<Vec<M::T>>,
-    ddata: RefCell<Vec<M::T>>,
-    sens_data: RefCell<Vec<M::T>>,
-    tmp: RefCell<M::V>,
-    tmp2: RefCell<M::V>,
-    tmp_root: RefCell<M::V>,
-    tmp2_root: RefCell<M::V>,
-    tmp_out: RefCell<M::V>,
-    tmp2_out: RefCell<M::V>,
-    // extra scratch for the second-order functions: full size only if the module has them,
-    // else size 0
-    ddata_t: RefCell<Vec<M::T>>,
-    tmp3: RefCell<M::V>,
-    tmp4: RefCell<M::V>,
-    tmp5: RefCell<M::V>,
-    tmp3_out: RefCell<M::V>,
-    tmp4_out: RefCell<M::V>,
-    tmp3_root: RefCell<M::V>,
-    tmp4_root: RefCell<M::V>,
+pub struct DiffSlContext<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> {
+    compiler: CG::Functions,
+    // the inputs and the computed tensors of the model, with the lanes of `ctx`
+    data: RefCell<M::V>,
+    // one entry for each lane count of the calls so far
+    work: RefCell<Vec<Work<M::V>>>,
     nstates: usize,
     nroots: usize,
     nparams: usize,
@@ -67,6 +50,20 @@ pub struct DiffSlContext<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> {
     nout: usize,
     ctx: M::C,
     deps: DiffSlDeps,
+}
+
+/// Scratch buffers for the calls that write a given number of lanes. The buffers that only the
+/// second-order functions use have size 0 if the module does not have these functions.
+struct Work<V> {
+    ddata: V,
+    data_t: V,
+    ddata_t: V,
+    dyy: V,
+    // `[res, res_t, dres, dres_t]` for the results with the size of the states, outputs and roots.
+    // `dres` of a first-order function is the second one.
+    state: [V; 4],
+    out: [V; 4],
+    root: [V; 4],
 }
 
 /// The dependency lists the DiffSL compiler reports for a model, one per Jacobian block.
@@ -90,14 +87,18 @@ pub struct DiffSlDeps {
     pub out_input: Vec<(usize, usize)>,
     /// `dreset/dp`, the reset operator's parameter Jacobian
     pub reset_input: Vec<(usize, usize)>,
+    /// `dstop/dy`, the root operator's Jacobian, or `None` if it is not known. It is not a
+    /// sparsity pattern of the solver: only [DiffSl::check_stop_lanes] uses it.
+    #[serde(default)]
+    pub stop_state: Option<Vec<(usize, usize)>>,
     /// `dstop/dp`, the root operator's parameter Jacobian
     pub stop_input: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct DiffSlExternalObject {
+struct DiffSlExternalObject<O> {
     scalar_type: DiffSlExternalScalarType,
-    object: Vec<u8>,
+    object: O,
     deps: DiffSlDeps,
     include_sensitivities: bool,
 }
@@ -142,96 +143,55 @@ impl Default for DiffSlCompileOptions {
     }
 }
 
-fn compiler_mode(nthreads: usize) -> diffsl::execution::compiler::CompilerMode {
-    match nthreads {
-        0 => diffsl::execution::compiler::CompilerMode::MultiThreaded(None),
-        1 => diffsl::execution::compiler::CompilerMode::SingleThreaded,
-        _ => diffsl::execution::compiler::CompilerMode::MultiThreaded(Some(nthreads)),
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> DiffSlContext<M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> DiffSlContext<M, CG> {
     /// Copy the parameters `p` into `data` and compute the input-dependent tensors again.
-    fn apply_inputs(&self, p: &[M::T]) {
+    fn apply_inputs(&self, p: &M::V) {
+        self.ctx
+            .assert_broadcastable_into(p.context().nbatch(), "DiffSl::set_params");
         let mut data = self.data.borrow_mut();
-        self.compiler
-            .set_inputs(p, data.as_mut_slice(), self.model_index);
-        let mut dummy = vec![M::T::zero(); self.nstates];
-        self.compiler
-            .set_u0(dummy.as_mut_slice(), data.as_mut_slice());
+        self.compiler.set_inputs(self.model_index, &mut data, p);
+        let mut u0 = M::V::zeros(self.nstates, self.ctx.clone());
+        self.compiler.set_u0(&mut u0, &mut data);
     }
 
     fn new_common(
-        compiler: Compiler<CG, M::T>,
+        compiler: CG::Functions,
         deps: DiffSlDeps,
         ctx: M::C,
     ) -> Result<Self, DiffsolError> {
-        let (nstates, nparams, nout, _ndata, nroots, has_mass, has_reset) = compiler.get_dims();
-        let has_root = nroots > 0;
-        let has_out = nout > 0;
-        let data = RefCell::new(compiler.get_new_data());
-        let ddata = RefCell::new(compiler.get_new_data());
-        let sens_data = RefCell::new(compiler.get_new_data());
-        // scratch buffers are unbatched, so they broadcast into whatever lane count an op is
-        // called at (a single buffer shared by every lane, written and read within one lane)
-        let ctx1 = ctx.clone_with_nbatch(1)?;
-        let tmp = RefCell::new(M::V::zeros(nstates, ctx1.clone()));
-        let tmp2 = RefCell::new(M::V::zeros(nstates, ctx1.clone()));
-        let tmp_root = RefCell::new(M::V::zeros(nroots, ctx1.clone()));
-        let tmp2_root = RefCell::new(M::V::zeros(nroots, ctx1.clone()));
-        let tmp_out = RefCell::new(M::V::zeros(nout, ctx1.clone()));
-        let tmp2_out = RefCell::new(M::V::zeros(nout, ctx1.clone()));
-        let (n2, nout2, nroots2, ndata2) = if compiler.supports_second_order_autodiff() {
-            (nstates, nout, nroots, compiler.data_len())
-        } else {
-            (0, 0, 0, 0)
-        };
-        let ddata_t = RefCell::new(vec![M::T::zero(); ndata2]);
-        let tmp3 = RefCell::new(M::V::zeros(n2, ctx1.clone()));
-        let tmp4 = RefCell::new(M::V::zeros(n2, ctx1.clone()));
-        let tmp5 = RefCell::new(M::V::zeros(n2, ctx1.clone()));
-        let tmp3_out = RefCell::new(M::V::zeros(nout2, ctx1.clone()));
-        let tmp4_out = RefCell::new(M::V::zeros(nout2, ctx1.clone()));
-        let tmp3_root = RefCell::new(M::V::zeros(nroots2, ctx1.clone()));
-        let tmp4_root = RefCell::new(M::V::zeros(nroots2, ctx1));
-        let model_index = 0;
-
+        let (nstates, nparams, nout, ndata, nroots, has_mass, has_reset) = compiler.dims();
+        let nbatch = ctx.nbatch();
+        ndata
+            .checked_mul(nbatch)
+            .and_then(|n| n.checked_mul(size_of::<M::T>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| {
+                DiffsolError::Other(format!("nbatch {nbatch} is too large for this model"))
+            })?;
         Ok(Self {
             compiler,
-            data,
-            ddata,
-            sens_data,
-            nparams,
+            data: RefCell::new(M::V::zeros(ndata, ctx.clone())),
+            work: RefCell::new(Vec::new()),
             nstates,
-            tmp,
-            tmp2,
-            tmp_root,
-            tmp2_root,
-            tmp_out,
-            tmp2_out,
-            ddata_t,
-            tmp3,
-            tmp4,
-            tmp5,
-            tmp3_out,
-            tmp4_out,
-            tmp3_root,
-            tmp4_root,
             nroots,
-            nout,
+            nparams,
+            model_index: 0,
             has_mass,
-            has_root,
+            has_root: nroots > 0,
             has_reset,
-            has_out,
+            has_out: nout > 0,
+            nout,
             ctx,
             deps,
-            model_index,
         })
     }
 }
 
 #[cfg(feature = "diffsl-external-dynamic")]
-impl<M: Matrix<T: DiffSlScalar>> DiffSlContext<M, ExternalDynModule<M::T>> {
+impl<M: Matrix<T: DiffSlScalar>> DiffSlContext<M, ExternalDynModule<M::T>>
+where
+    ExternalDynModule<M::T>: DiffSlHostBackend<M::V>,
+{
     pub fn new_external_dynamic(
         path: impl Into<PathBuf>,
         nthreads: usize,
@@ -239,17 +199,18 @@ impl<M: Matrix<T: DiffSlScalar>> DiffSlContext<M, ExternalDynModule<M::T>> {
         ctx: M::C,
     ) -> Result<Self, DiffsolError> {
         let mode = compiler_mode(nthreads);
-        let module = ExternalDynModule::new(path)
-            .map_err(|e| DiffsolError::DiffslCompilerError(e.to_string()))?;
-        let compiler = Compiler::from_codegen_module(module, mode)
-            .map_err(|e| DiffsolError::DiffslCompilerError(e.to_string()))?;
+        let module = ExternalDynModule::new(path).map_err(compiler_error)?;
+        let compiler = Compiler::from_codegen_module(module, mode).map_err(compiler_error)?;
 
         Self::new_common(compiler, deps, ctx)
     }
 }
 
 #[cfg(feature = "diffsl-external")]
-impl<M: Matrix<T: DiffSlScalar + ExternSymbols>> DiffSlContext<M, ExternalModule<M::T>> {
+impl<M: Matrix<T: DiffSlScalar + ExternSymbols>> DiffSlContext<M, ExternalModule<M::T>>
+where
+    ExternalModule<M::T>: DiffSlHostBackend<M::V>,
+{
     pub fn new_external(
         nthreads: usize,
         deps: DiffSlDeps,
@@ -257,29 +218,13 @@ impl<M: Matrix<T: DiffSlScalar + ExternSymbols>> DiffSlContext<M, ExternalModule
     ) -> Result<Self, DiffsolError> {
         let mode = compiler_mode(nthreads);
         let module = ExternalModule::default();
-        let compiler = Compiler::from_codegen_module(module, mode)
-            .map_err(|e| DiffsolError::DiffslCompilerError(e.to_string()))?;
+        let compiler = Compiler::from_codegen_module(module, mode).map_err(compiler_error)?;
 
         Self::new_common(compiler, deps, ctx)
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleLink + CodegenModuleJit> DiffSlContext<M, CG> {
-    fn new_from_object(
-        object: Vec<u8>,
-        nthreads: usize,
-        deps: DiffSlDeps,
-        ctx: M::C,
-    ) -> Result<Self, DiffsolError> {
-        let mode = compiler_mode(nthreads);
-        let compiler = Compiler::from_object_file(object.clone(), mode)
-            .map_err(|e| DiffsolError::DiffslCompilerError(e.to_string()))?;
-
-        Self::new_common(compiler, deps, ctx)
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleCompile + CodegenModuleJit> DiffSlContext<M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlCompile<M::V>> DiffSlContext<M, CG> {
     /// Create a new context for the ODE equations specified using the [DiffSL language](https://martinjrobins.github.io/diffsl/).
     /// The input parameters are not initialized and must be set using the [OdeEquations::set_params] function before solving the ODE.
     ///
@@ -291,17 +236,11 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleCompile + CodegenModuleJit> Di
     /// * `ctx` - The context for vectors and matrices.
     ///
     pub fn new(text: &str, options: DiffSlCompileOptions, ctx: M::C) -> Result<Self, DiffsolError> {
-        let options = diffsl::execution::compiler::CompilerOptions {
-            mode: compiler_mode(options.nthreads),
-            second_order: options.second_order,
-            ..Default::default()
-        };
         let model =
             parse_ds_string(text).map_err(|e| DiffsolError::DiffslParserError(e.to_string()))?;
         let mut model = DiscreteModel::build("diffsol", &model)
             .map_err(|e| DiffsolError::DiffslCompilerError(e.as_error_message(text)))?;
-        let compiler = Compiler::from_discrete_model(&model, options, Some(text))
-            .map_err(|e| DiffsolError::DiffslCompilerError(e.to_string()))?;
+        let compiler = CG::compile(&model, options, &ctx, text)?;
         let deps = DiffSlDeps {
             rhs_state: model.take_rhs_state_deps(),
             rhs_input: model.take_rhs_input_deps(),
@@ -310,6 +249,7 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleCompile + CodegenModuleJit> Di
             out_state: model.take_out_state_deps(),
             out_input: model.take_out_input_deps(),
             reset_input: model.take_reset_input_deps(),
+            stop_state: Some(model.take_stop_state_deps()),
             stop_input: model.take_stop_input_deps(),
         };
 
@@ -317,9 +257,7 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleCompile + CodegenModuleJit> Di
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleJit + CodegenModuleCompile> Default
-    for DiffSlContext<M, CG>
-{
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlCompile<M::V>> Default for DiffSlContext<M, CG> {
     fn default() -> Self {
         Self::new(
             "
@@ -338,7 +276,7 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleJit + CodegenModuleCompile> De
 ///
 /// The DiffSL code is compiled into the [DiffSlContext] which is used to evaluate the ODE equations. After compilation,
 /// if the matrix type is sparse, the sparsity patterns of the Jacobians are extracted from the compiled code for use in the ODE solver.
-pub struct DiffSl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> {
+pub struct DiffSl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> {
     context: DiffSlContext<M, CG>,
     include_sensitivities: bool,
     mass_sparsity: Option<M::Sparsity>,
@@ -367,11 +305,54 @@ pub struct DiffSl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> {
     root_sens_sparsity: Option<M::Sparsity>,
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> DiffSl<M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> DiffSl<M, CG> {
     /// Whether the compiled module has the second-order derivative functions, which the
     /// second-order sensitivities and adjoints need (see [DiffSlCompileOptions::second_order]).
     pub fn supports_second_order(&self) -> bool {
-        self.context.compiler.supports_second_order_autodiff()
+        self.context.compiler.has_second_order()
+    }
+
+    /// Check that all the batch lanes reach the roots of the `stop` tensor at the same times,
+    /// which the solvers need. The `reset` tensor can be different in each lane.
+    ///
+    /// # Errors
+    /// With more than one lane, returns an error if `stop` depends on the state, or on a parameter
+    /// that is not the same in every lane, or if [DiffSlDeps::stop_state] is not known.
+    pub fn check_stop_lanes(&self) -> Result<(), DiffsolError> {
+        let nbatch = self.context.ctx.nbatch();
+        if nbatch == 1 || !self.context.has_root {
+            return Ok(());
+        }
+        let err = match &self.context.deps.stop_state {
+            Some(deps) if deps.is_empty() => None,
+            Some(_) => Some(
+                "With more than one lane, the 'stop' tensor of a DiffSL model cannot depend on \
+                 the state, because all lanes must stop at the same times",
+            ),
+            None => Some(
+                "With more than one lane, the dependencies of the 'stop' tensor must be known: \
+                 set `DiffSlDeps::stop_state`",
+            ),
+        };
+        if let Some(err) = err {
+            return Err(DiffsolError::Other(err.to_string()));
+        }
+        if self.context.deps.stop_input.is_empty() {
+            return Ok(());
+        }
+        let nparams = self.context.nparams;
+        let mut params = M::V::zeros(nparams, self.context.ctx.clone());
+        self.get_params(&mut params);
+        let params = params.clone_as_vec();
+        for &(_, i) in &self.context.deps.stop_input {
+            if (1..nbatch).any(|b| params[b * nparams + i] != params[i]) {
+                return Err(DiffsolError::Other(format!(
+                    "The 'stop' tensor of the DiffSL model depends on parameter {i}, so this \
+                     parameter must be the same in every lane"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Create a `DiffSl` instance from a pre-compiled `DiffSlContext`.
@@ -545,12 +526,15 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> DiffSl<M, CG> {
     /// This updates the compiler input block and then recomputes constants via `set_u0`.
     pub fn set_params_and_model(&mut self, p: &M::V, model_index: u32) {
         self.context.model_index = model_index;
-        self.context.apply_inputs(&p.clone_as_vec());
+        self.context.apply_inputs(p);
     }
 }
 
 #[cfg(feature = "diffsl-external-dynamic")]
-impl<M: Matrix<T: DiffSlScalar>> DiffSl<M, ExternalDynModule<M::T>> {
+impl<M: Matrix<T: DiffSlScalar>> DiffSl<M, ExternalDynModule<M::T>>
+where
+    ExternalDynModule<M::T>: DiffSlHostBackend<M::V>,
+{
     /// Create a `DiffSl` instance using externally-provided functions & sparsity patterns.
     ///
     /// # Arguments
@@ -580,7 +564,10 @@ impl<M: Matrix<T: DiffSlScalar>> DiffSl<M, ExternalDynModule<M::T>> {
 }
 
 #[cfg(feature = "diffsl-external")]
-impl<M: Matrix<T: DiffSlScalar + ExternSymbols>> DiffSl<M, ExternalModule<M::T>> {
+impl<M: Matrix<T: DiffSlScalar + ExternSymbols>> DiffSl<M, ExternalModule<M::T>>
+where
+    ExternalModule<M::T>: DiffSlHostBackend<M::V>,
+{
     /// Create a `DiffSl` instance using externally-provided functions & sparsity patterns.
     ///
     /// # Arguments
@@ -606,7 +593,7 @@ impl<M: Matrix<T: DiffSlScalar + ExternSymbols>> DiffSl<M, ExternalModule<M::T>>
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleJit + CodegenModuleCompile> DiffSl<M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlCompile<M::V>> DiffSl<M, CG> {
     /// Compile DiffSL code into ODE equations.
     ///
     /// This is a convenience function that creates a new `DiffSlContext` from the provided code
@@ -638,14 +625,11 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModuleJit + CodegenModuleCompile> Di
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule + CodegenModuleEmit> DiffSl<M, CG> {
-    fn to_external_object(&self) -> Result<DiffSlExternalObject, DiffsolError> {
-        let object = self
-            .context
-            .compiler
-            .module()
-            .to_object()
-            .map_err(|e| DiffsolError::DiffslCompilerError(e.to_string()))?;
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlEmit<M::V>> DiffSl<M, CG> {
+    fn to_external_object(
+        &self,
+    ) -> Result<DiffSlExternalObject<DiffSlObject<M::V, CG>>, DiffsolError> {
+        let object = CG::to_object(&self.context.compiler)?;
         Ok(DiffSlExternalObject {
             scalar_type: diffsl_external_scalar_type::<M::T>()?,
             object,
@@ -655,12 +639,9 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule + CodegenModuleEmit> DiffSl<M
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> DiffSl<M, CG>
-where
-    CG: CodegenModuleLink + CodegenModuleJit,
-{
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlLoad<M::V>> DiffSl<M, CG> {
     fn from_external_object(
-        external_object: DiffSlExternalObject,
+        external_object: DiffSlExternalObject<DiffSlObject<M::V, CG>>,
         ctx: M::C,
     ) -> Result<Self, DiffsolError> {
         let expected_scalar_type = diffsl_external_scalar_type::<M::T>()?;
@@ -670,12 +651,8 @@ where
                 external_object.scalar_type, expected_scalar_type
             )));
         }
-        let context = DiffSlContext::<M, CG>::new_from_object(
-            external_object.object,
-            1,
-            external_object.deps,
-            ctx,
-        )?;
+        let compiler = CG::load(external_object.object, &ctx)?;
+        let context = DiffSlContext::new_common(compiler, external_object.deps, ctx)?;
         Ok(Self::from_context(
             context,
             external_object.include_sensitivities,
@@ -683,8 +660,7 @@ where
     }
 }
 
-#[cfg(feature = "diffsl-llvm")]
-impl<M: Matrix<T: DiffSlScalar>> Serialize for DiffSl<M, crate::LlvmModule> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlEmit<M::V>> Serialize for DiffSl<M, CG> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -695,37 +671,45 @@ impl<M: Matrix<T: DiffSlScalar>> Serialize for DiffSl<M, crate::LlvmModule> {
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>> Serialize for DiffSl<M, ObjectModule> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.to_external_object()
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-impl<'de, M: Matrix<T: DiffSlScalar>> Deserialize<'de> for DiffSl<M, ObjectModule> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+impl<M: Matrix<T: DiffSlScalar>> DiffSl<M, ObjectModule>
+where
+    ObjectModule: DiffSlLoad<M::V>,
+{
+    /// Deserialize the equations, with the vectors and the batch lanes of `ctx`.
+    ///
+    /// Equations that were compiled for a CUDA device can be loaded on any device with compute
+    /// capability 7.0 or later. They do not need LLVM.
+    pub fn deserialize_with_context<'de, D>(deserializer: D, ctx: M::C) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         let payload = DiffSlExternalObject::deserialize(deserializer)?;
-        Self::from_external_object(payload, M::C::default()).map_err(serde::de::Error::custom)
+        Self::from_external_object(payload, ctx).map_err(serde::de::Error::custom)
     }
 }
 
-pub struct DiffSlRoot<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule>(&'a DiffSl<M, CG>);
-pub struct DiffSlReset<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule>(&'a DiffSl<M, CG>);
-pub struct DiffSlOut<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule>(&'a DiffSl<M, CG>);
-pub struct DiffSlRhs<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule>(&'a DiffSl<M, CG>);
-pub struct DiffSlMass<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule>(&'a DiffSl<M, CG>);
-pub struct DiffSlInit<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule>(&'a DiffSl<M, CG>);
+impl<'de, M: Matrix<T: DiffSlScalar>> Deserialize<'de> for DiffSl<M, ObjectModule>
+where
+    ObjectModule: DiffSlLoad<M::V>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::deserialize_with_context(deserializer, M::C::default())
+    }
+}
+
+pub struct DiffSlRoot<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>>(&'a DiffSl<M, CG>);
+pub struct DiffSlReset<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>>(&'a DiffSl<M, CG>);
+pub struct DiffSlOut<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>>(&'a DiffSl<M, CG>);
+pub struct DiffSlRhs<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>>(&'a DiffSl<M, CG>);
+pub struct DiffSlMass<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>>(&'a DiffSl<M, CG>);
+pub struct DiffSlInit<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>>(&'a DiffSl<M, CG>);
 
 macro_rules! impl_op_for_diffsl {
-    ($name:ident) => {
-        impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for $name<'_, M, CG> {
+    ($name:ident, $nout:ident) => {
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> Op for $name<'_, M, CG> {
             type M = M;
             type T = M::T;
             type V = M::V;
@@ -736,7 +720,7 @@ macro_rules! impl_op_for_diffsl {
             }
             #[allow(clippy::misnamed_getters)]
             fn nout(&self) -> usize {
-                self.0.context.nstates
+                self.0.context.$nout
             }
             fn nparams(&self) -> usize {
                 self.0.context.nparams
@@ -748,104 +732,91 @@ macro_rules! impl_op_for_diffsl {
     };
 }
 
-impl_op_for_diffsl!(DiffSlRhs);
-impl_op_for_diffsl!(DiffSlMass);
+impl_op_for_diffsl!(DiffSlRhs, nstates);
+impl_op_for_diffsl!(DiffSlMass, nstates);
+impl_op_for_diffsl!(DiffSlInit, nstates);
+impl_op_for_diffsl!(DiffSlReset, nstates);
+impl_op_for_diffsl!(DiffSlRoot, nroots);
+impl_op_for_diffsl!(DiffSlOut, nout);
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for DiffSlInit<'_, M, CG> {
-    type M = M;
-    type T = M::T;
-    type V = M::V;
-    type C = M::C;
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> DiffSlContext<M, CG> {
+    /// The model data, for a call that writes the lanes of `y`.
+    fn data(&self, y: &M::V) -> RefMut<'_, M::V> {
+        y.context()
+            .assert_broadcastable_into(self.ctx.nbatch(), "DiffSl");
+        self.data.borrow_mut()
+    }
 
-    fn nstates(&self) -> usize {
-        self.0.context.nstates
+    /// The scratch buffers with the lanes of `y`.
+    fn work(&self, y: &M::V) -> RefMut<'_, Work<M::V>> {
+        let ctx = y.context();
+        RefMut::map(self.work.borrow_mut(), |work| {
+            let i = work
+                .iter()
+                .position(|w| w.ddata.context().nbatch() == ctx.nbatch())
+                .unwrap_or_else(|| {
+                    work.push(self.new_work(ctx));
+                    work.len() - 1
+                });
+            &mut work[i]
+        })
     }
-    #[allow(clippy::misnamed_getters)]
-    fn nout(&self) -> usize {
-        self.0.context.nstates
+
+    fn new_work(&self, ctx: &M::C) -> Work<M::V> {
+        let zeros = |n| M::V::zeros(n, ctx.clone());
+        let (_, _, _, ndata, ..) = self.compiler.dims();
+        let second_order = self.compiler.has_second_order();
+        let if_second_order = |n| zeros(if second_order { n } else { 0 });
+        let results = |n| [zeros(n), zeros(n), if_second_order(n), if_second_order(n)];
+        Work {
+            ddata: zeros(ndata),
+            data_t: if_second_order(ndata),
+            ddata_t: if_second_order(ndata),
+            dyy: if_second_order(self.nstates),
+            state: results(self.nstates),
+            out: results(self.nout),
+            root: results(self.nroots),
+        }
     }
-    fn nparams(&self) -> usize {
-        self.0.context.nparams
+
+    /// As [Self::work], and check that the module has the second-order functions.
+    fn second_order_work(&self, y: &M::V) -> RefMut<'_, Work<M::V>> {
+        assert!(
+            self.compiler.has_second_order(),
+            "module does not support second-order autograd: create the DiffSlContext with \
+             DiffSlCompileOptions {{ second_order: true, .. }} and the LLVM backend"
+        );
+        self.work(y)
     }
-    fn context(&self) -> &Self::C {
-        &self.0.context.ctx
+
+    /// Set `buf` to the data-sized seed of the parameter direction `v`. `set_inputs` is a
+    /// linear copy, so this is also its derivative.
+    fn seed_inputs(&self, v: &M::V, buf: &mut M::V) {
+        buf.fill(M::T::zero());
+        self.compiler.set_inputs(self.model_index, buf, v);
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for DiffSlRoot<'_, M, CG> {
-    type M = M;
-    type T = M::T;
-    type V = M::V;
-    type C = M::C;
-
-    fn nstates(&self) -> usize {
-        self.0.context.nstates
-    }
-    #[allow(clippy::misnamed_getters)]
-    fn nout(&self) -> usize {
-        self.0.context.nroots
-    }
-    fn nparams(&self) -> usize {
-        self.0.context.nparams
-    }
-    fn context(&self) -> &Self::C {
-        &self.0.context.ctx
-    }
+fn negate<V: Vector>(y: &mut V) {
+    *y *= scale(-V::T::one());
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for DiffSlReset<'_, M, CG> {
-    type M = M;
-    type T = M::T;
-    type V = M::V;
-    type C = M::C;
-
-    fn nstates(&self) -> usize {
-        self.0.context.nstates
-    }
-    #[allow(clippy::misnamed_getters)]
-    fn nout(&self) -> usize {
-        self.0.context.nstates
-    }
-    fn nparams(&self) -> usize {
-        self.0.context.nparams
-    }
-    fn context(&self) -> &Self::C {
-        &self.0.context.ctx
-    }
+/// Set `dst = -src`. The second-order adjoint results are linear in the adjoint seed, so a
+/// negated seed gives the sign of [NonLinearOpAdjoint::jac_transpose_mul_inplace].
+fn copy_negated<V: Vector>(dst: &mut V, src: &V) {
+    dst.copy_from(src);
+    negate(dst);
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for DiffSlOut<'_, M, CG> {
-    type M = M;
-    type T = M::T;
-    type V = M::V;
-    type C = M::C;
-
-    fn nstates(&self) -> usize {
-        self.0.context.nstates
-    }
-    fn nout(&self) -> usize {
-        self.0.context.nout
-    }
-    fn nparams(&self) -> usize {
-        self.0.context.nparams
-    }
-    fn context(&self) -> &Self::C {
-        &self.0.context.ctx
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOp for DiffSlInit<'_, M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> ConstantOp for DiffSlInit<'_, M, CG> {
     fn call_inplace(&self, _t: Self::T, y: &mut Self::V) {
-        y.for_each_batch_host([], |y, _, _| {
-            self.0
-                .context
-                .compiler
-                .set_u0(y, self.0.context.data.borrow_mut().as_mut_slice());
-        });
+        let c = &self.0.context;
+        let mut data = c.data(y);
+        c.compiler.set_u0(y, &mut data);
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOpSens for DiffSlInit<'_, M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> ConstantOpSens for DiffSlInit<'_, M, CG> {
     fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
         self.0.init_sens_sparsity.clone()
     }
@@ -859,1289 +830,395 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOpSens for DiffSlIni
     }
 
     fn sens_mul_inplace(&self, _t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        y.for_each_batch_host([v, &tmp], |y, [v, tmp], _| {
-            self.0.context.compiler.set_inputs(
-                v,
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                self.0.context.model_index,
-            );
-            self.0.context.compiler.set_u0_sgrad(
-                tmp,
-                y,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-            );
-        });
+        let c = &self.0.context;
+        let (mut data, mut work) = (c.data(y), c.work(y));
+        let Work { ddata, state, .. } = &mut *work;
+        // `*_sgrad` computes all the other tangents
+        c.compiler.set_inputs(c.model_index, ddata, v);
+        c.compiler.set_u0_sgrad(y, &mut data, ddata, &state[0]);
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOpSensAdjoint
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> ConstantOpSensAdjoint
     for DiffSlInit<'_, M, CG>
 {
     fn sens_transpose_mul_inplace(&self, _t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        let mut tmp2 = self.0.context.tmp2.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2],
-            [v, &tmp],
-            |[y, tmp2], [v, tmp], _| {
-                // copy v to tmp2
-                tmp2.copy_from_slice(v);
-                // zero out sens_data
-                self.0.context.sens_data.borrow_mut().fill(M::T::zero());
-                self.0.context.compiler.set_u0_rgrad(
-                    tmp,
-                    tmp2,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                );
-                self.0
-                    .context
-                    .compiler
-                    .get_inputs(y, self.0.context.sens_data.borrow().as_slice());
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
+        let c = &self.0.context;
+        let (mut data, mut work) = (c.data(y), c.work(y));
+        let Work { ddata, state, .. } = &mut *work;
+        let [yy, dyy, ..] = state;
+        ddata.fill(M::T::zero());
+        dyy.copy_from(v);
+        c.compiler.set_u0_rgrad(dyy, &mut data, ddata, yy);
+        c.compiler.get_inputs(y, ddata);
+        negate(y);
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOp for DiffSlRoot<'_, M, CG> {
-    fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        y.for_each_batch_host([x], |y, [x], _| {
-            self.0.context.compiler.calc_stop(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                y,
-            );
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpJacobian for DiffSlRoot<'_, M, CG> {
-    fn jac_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let stop = self.0.context.tmp_root.borrow();
-        y.for_each_batch_host([x, v, &stop], |y, [x, v, stop], _| {
-            // the parameter tangents must be zero: a second-order call leaves a seed in ddata
-            self.0.context.ddata.borrow_mut().fill(M::T::zero());
-            self.0.context.compiler.calc_stop_grad(
-                t,
-                x,
-                v,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.ddata.borrow_mut().as_mut_slice(),
-                stop,
-                y,
-            );
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpAdjoint for DiffSlRoot<'_, M, CG> {
-    fn jac_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let stop = self.0.context.tmp_root.borrow();
-        let mut tmp2_root = self.0.context.tmp2_root.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2_root],
-            [x, v, &stop],
-            |[y, tmp2_root], [x, v, stop], _| {
-                tmp2_root.copy_from_slice(v);
-                self.0.context.ddata.borrow_mut().fill(M::T::zero());
-                y.fill(M::T::zero());
-                self.0.context.compiler.calc_stop_rgrad(
-                    t,
-                    x,
-                    y,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.ddata.borrow_mut().as_mut_slice(),
-                    stop,
-                    tmp2_root,
-                );
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSens for DiffSlRoot<'_, M, CG> {
-    fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.root_sens_sparsity.clone()
-    }
-
-    fn sens_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let stop = self.0.context.tmp_root.borrow();
-        y.for_each_batch_host([x, v, &stop], |y, [x, v, stop], _| {
-            self.0.context.compiler.set_inputs(
-                v,
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                self.0.context.model_index,
-            );
-            self.0.context.compiler.calc_stop_sgrad(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                stop,
-                y,
-            );
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensAdjoint
-    for DiffSlRoot<'_, M, CG>
-{
-    fn sens_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let stop = self.0.context.tmp_root.borrow();
-        let mut tmp2_root = self.0.context.tmp2_root.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2_root],
-            [x, v, &stop],
-            |[y, tmp2_root], [x, v, stop], _| {
-                tmp2_root.copy_from_slice(v);
-                self.0.context.sens_data.borrow_mut().fill(M::T::zero());
-                self.0.context.compiler.calc_stop_srgrad(
-                    t,
-                    x,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                    stop,
-                    tmp2_root,
-                );
-                self.0
-                    .context
-                    .compiler
-                    .get_inputs(y, self.0.context.sens_data.borrow().as_slice());
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOp for DiffSlReset<'_, M, CG> {
-    fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        y.for_each_batch_host([x], |y, [x], _| {
-            self.0
-                .context
-                .compiler
-                .reset(t, x, self.0.context.data.borrow_mut().as_mut_slice(), y);
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpJacobian for DiffSlReset<'_, M, CG> {
-    fn jac_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        y.for_each_batch_host([x, v, &tmp], |y, [x, v, tmp], _| {
-            self.0.context.ddata.borrow_mut().fill(M::T::zero());
-            self.0.context.compiler.reset_grad(
-                t,
-                x,
-                v,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.ddata.borrow_mut().as_mut_slice(),
-                tmp,
-                y,
-            );
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpAdjoint for DiffSlReset<'_, M, CG> {
-    fn jac_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        let mut tmp2 = self.0.context.tmp2.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2],
-            [x, v, &tmp],
-            |[y, tmp2], [x, v, tmp], _| {
-                // copy v to tmp2
-                tmp2.copy_from_slice(v);
-                // zero out ddata
-                self.0.context.ddata.borrow_mut().fill(M::T::zero());
-                // zero y
-                y.fill(M::T::zero());
-                self.0.context.compiler.reset_rgrad(
-                    t,
-                    x,
-                    y,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.ddata.borrow_mut().as_mut_slice(),
-                    tmp,
-                    tmp2,
-                );
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSens for DiffSlReset<'_, M, CG> {
-    fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.reset_sens_sparsity.clone()
-    }
-
-    fn sens_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        y.for_each_batch_host([x, v, &tmp], |y, [x, v, tmp], _| {
-            self.0.context.compiler.set_inputs(
-                v,
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                self.0.context.model_index,
-            );
-            self.0.context.compiler.reset_sgrad(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                tmp,
-                y,
-            );
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensAdjoint
-    for DiffSlReset<'_, M, CG>
-{
-    fn sens_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        let mut tmp2 = self.0.context.tmp2.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2],
-            [x, v, &tmp],
-            |[y, tmp2], [x, v, tmp], _| {
-                // copy v to tmp2
-                tmp2.copy_from_slice(v);
-                // zero out sens_data
-                self.0.context.sens_data.borrow_mut().fill(M::T::zero());
-                self.0.context.compiler.reset_srgrad(
-                    t,
-                    x,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                    tmp,
-                    tmp2,
-                );
-                // get inputs
-                self.0
-                    .context
-                    .compiler
-                    .get_inputs(y, self.0.context.sens_data.borrow().as_slice());
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOp for DiffSlOut<'_, M, CG> {
-    fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        y.for_each_batch_host([x], |y, [x], _| {
-            self.0.context.compiler.calc_out(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                y,
-            );
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpJacobian for DiffSlOut<'_, M, CG> {
-    fn jacobian_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.out_sparsity.clone()
-    }
-
-    fn jacobian_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.out_coloring {
-            coloring.jacobian_inplace(self, x, t, y);
-        } else {
-            self._default_jacobian_inplace(x, t, y);
+/// Implement the operator traits of `$op` with the functions of its DiffSL tensor. `$res` is the
+/// field of [Work] with the buffers of the size of the tensor. The blocks have the methods for the
+/// matrices of each trait.
+macro_rules! impl_nonlinear_op {
+    (
+        $op:ident, $res:ident,
+        $call:ident,
+        $grad:ident { $($jacobian:tt)* },
+        $rgrad:ident { $($adjoint:tt)* },
+        $sgrad:ident { $($sens:tt)* },
+        $srgrad:ident { $($sens_adjoint:tt)* },
+        $grad_grad:ident, $rgrad_grad:ident, $srgrad_grad:ident $(,)?
+    ) => {
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOp for $op<'_, M, CG> {
+            fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
+                let c = &self.0.context;
+                let mut data = c.data(y);
+                c.compiler.$call(t, y, &mut data, x);
+            }
         }
-    }
 
-    fn jac_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp_out = self.0.context.tmp_out.borrow();
-        y.for_each_batch_host([x, v, &tmp_out], |y, [x, v, tmp_out], _| {
-            // init ddata with all zero except for out
-            let mut ddata = self.0.context.ddata.borrow_mut();
-            ddata.fill(M::T::zero());
-            self.0.context.compiler.calc_out_grad(
-                t,
-                x,
-                v,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                ddata.as_mut_slice(),
-                tmp_out,
-                y,
-            );
-        });
-    }
-}
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpJacobian
+            for $op<'_, M, CG>
+        {
+            $($jacobian)*
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpAdjoint for DiffSlOut<'_, M, CG> {
-    fn adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.out_adjoint_sparsity.clone()
-    }
-
-    fn adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.out_adjoint_coloring {
-            coloring.adjoint_inplace(self, x, t, y);
-        } else {
-            self._default_adjoint_inplace(x, t, y);
-        }
-    }
-
-    fn jac_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp_out = self.0.context.tmp_out.borrow();
-        let mut tmp2_out = self.0.context.tmp2_out.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2_out],
-            [x, v, &tmp_out],
-            |[y, tmp2_out], [x, v, tmp_out], _| {
-                // init ddata with all zero except for out
-                let mut ddata = self.0.context.ddata.borrow_mut();
+            fn jac_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.work(y));
+                let Work { ddata, $res, .. } = &mut *work;
+                // the parameter tangents must be zero
                 ddata.fill(M::T::zero());
-                tmp2_out.copy_from_slice(v);
-                // zero y
-                y.fill(M::T::zero());
-                self.0.context.compiler.calc_out_rgrad(
-                    t,
-                    x,
-                    y,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    tmp_out,
-                    tmp2_out,
-                );
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSens for DiffSlOut<'_, M, CG> {
-    fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.out_sens_sparsity.clone()
-    }
-
-    fn sens_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.out_sens_coloring {
-            coloring.sens_inplace(self, x, t, y);
-        } else {
-            self._default_sens_inplace(x, t, y);
+                c.compiler.$grad(t, y, &mut data, ddata, x, v, &$res[0]);
+            }
         }
-    }
 
-    fn sens_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp_out = self.0.context.tmp_out.borrow();
-        y.for_each_batch_host([x, v, &tmp_out], |y, [x, v, tmp_out], _| {
-            // set inputs for sens_data
-            self.0.context.compiler.set_inputs(
-                v,
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                self.0.context.model_index,
-            );
-            self.0.context.compiler.calc_out_sgrad(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                tmp_out,
-                y,
-            );
-        });
-    }
-}
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpAdjoint
+            for $op<'_, M, CG>
+        {
+            $($adjoint)*
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensAdjoint
-    for DiffSlOut<'_, M, CG>
-{
-    fn sens_adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.out_sens_adjoint_sparsity.clone()
-    }
-
-    fn sens_adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.out_sens_adjoint_coloring {
-            coloring.sens_adjoint_inplace(self, x, t, y);
-        } else {
-            self._default_sens_adjoint_inplace(x, t, y);
-        }
-    }
-
-    fn sens_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp_out = self.0.context.tmp_out.borrow();
-        let mut tmp2_out = self.0.context.tmp2_out.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2_out],
-            [x, v, &tmp_out],
-            |[y, tmp2_out], [x, v, tmp_out], _| {
-                let mut sens_data = self.0.context.sens_data.borrow_mut();
-                // set outputs for sens_data (zero everything except for out)
-                sens_data.fill(M::T::zero());
-                tmp2_out.copy_from_slice(v);
-                self.0.context.compiler.calc_out_srgrad(
-                    t,
-                    x,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    sens_data.as_mut_slice(),
-                    tmp_out,
-                    tmp2_out,
-                );
-                // set y to the result in inputs
-                self.0.context.compiler.get_inputs(y, sens_data.as_slice());
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOp for DiffSlRhs<'_, M, CG> {
-    fn call_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::V) {
-        y.for_each_batch_host([x], |y, [x], _| {
-            self.0
-                .context
-                .compiler
-                .rhs(t, x, self.0.context.data.borrow_mut().as_mut_slice(), y);
-        });
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpJacobian for DiffSlRhs<'_, M, CG> {
-    fn jac_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        y.for_each_batch_host([x, v, &tmp], |y, [x, v, tmp], _| {
-            self.0.context.ddata.borrow_mut().fill(M::T::zero());
-            self.0.context.compiler.rhs_grad(
-                t,
-                x,
-                v,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.ddata.borrow_mut().as_mut_slice(),
-                tmp,
-                y,
-            );
-        });
-    }
-
-    fn jacobian_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.rhs_coloring {
-            coloring.jacobian_inplace(self, x, t, y);
-        } else {
-            self._default_jacobian_inplace(x, t, y);
-        }
-    }
-    fn jacobian_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.rhs_sparsity.clone()
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpAdjoint for DiffSlRhs<'_, M, CG> {
-    fn jac_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        let mut tmp2 = self.0.context.tmp2.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2],
-            [x, v, &tmp],
-            |[y, tmp2], [x, v, tmp], _| {
-                // copy v to tmp2
-                tmp2.copy_from_slice(v);
-                // zero out ddata
-                self.0.context.ddata.borrow_mut().fill(M::T::zero());
-                // zero y
-                y.fill(M::T::zero());
-                self.0.context.compiler.rhs_rgrad(
-                    t,
-                    x,
-                    y,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.ddata.borrow_mut().as_mut_slice(),
-                    tmp,
-                    tmp2,
-                );
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-    fn adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        // if we have a rhs_coloring and no rhs_adjoint_coloring, user has not called prep_adjoint
-        // fail here
-        if self.0.rhs_coloring.is_some() && self.0.rhs_adjoint_coloring.is_none() {
-            panic!("Adjoint not prepared. Call prep_adjoint before calling adjoint_inplace");
-        }
-        if let Some(coloring) = &self.0.rhs_adjoint_coloring {
-            coloring.adjoint_inplace(self, x, t, y);
-        } else {
-            self._default_adjoint_inplace(x, t, y);
-        }
-    }
-    fn adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.rhs_adjoint_sparsity.clone()
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSens for DiffSlRhs<'_, M, CG> {
-    fn sens_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        let tmp = self.0.context.tmp.borrow();
-        y.for_each_batch_host([x, v, &tmp], |y, [x, v, tmp], _| {
-            self.0.context.compiler.set_inputs(
-                v,
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                self.0.context.model_index,
-            );
-            self.0.context.compiler.rhs_sgrad(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                tmp,
-                y,
-            );
-        });
-    }
-    fn sens_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.rhs_sens_coloring {
-            coloring.sens_inplace(self, x, t, y);
-        } else {
-            self._default_sens_inplace(x, t, y);
-        }
-    }
-    fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.rhs_sens_sparsity.clone()
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensAdjoint
-    for DiffSlRhs<'_, M, CG>
-{
-    fn sens_transpose_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
-        // todo: would rhs_srgrad ever use rr? I don't think so, but need to check
-        let tmp = self.0.context.tmp.borrow();
-        let mut tmp2 = self.0.context.tmp2.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host(
-            [y, &mut tmp2],
-            [x, v, &tmp],
-            |[y, tmp2], [x, v, tmp], _| {
-                // copy v to tmp2
-                tmp2.copy_from_slice(v);
-                // zero out sens_data
-                self.0.context.sens_data.borrow_mut().fill(M::T::zero());
-                self.0.context.compiler.rhs_srgrad(
-                    t,
-                    x,
-                    self.0.context.data.borrow_mut().as_mut_slice(),
-                    self.0.context.sens_data.borrow_mut().as_mut_slice(),
-                    tmp,
-                    tmp2,
-                );
-                // get inputs
-                self.0
-                    .context
-                    .compiler
-                    .get_inputs(y, self.0.context.sens_data.borrow().as_slice());
-                // negate y
-                for yi in y.iter_mut() {
-                    *yi = -*yi;
-                }
-            },
-        );
-    }
-    fn sens_adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
-        if let Some(coloring) = &self.0.rhs_sens_adjoint_coloring {
-            coloring.sens_adjoint_inplace(self, x, t, y);
-        } else {
-            self._default_sens_adjoint_inplace(x, t, y);
-        }
-    }
-    fn sens_adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
-        self.0.rhs_sens_adjoint_sparsity.clone()
-    }
-}
-
-/// Set `dst = -src`. The second-order adjoint results are linear in the adjoint seed, so a
-/// negated seed gives the sign of [NonLinearOpAdjoint::jac_transpose_mul_inplace].
-fn copy_negated<T: DiffSlScalar>(dst: &mut [T], src: &[T]) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        *d = -*s;
-    }
-}
-
-/// Helpers for the second-order derivatives, with the functions that diffsl compiles when
-/// [DiffSlCompileOptions::second_order] is `true`. The trait impls call the functions one lane
-/// at a time, and the lanes of `x` broadcast over the lanes of the other arguments (see the
-/// [lane rule for directions](crate#lanes-of-directions)).
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> DiffSlContext<M, CG> {
-    /// Check that the module has the second-order functions, and borrow the data-sized
-    /// buffers `[data, ddata, data_t, ddata_t]`.
-    fn second_order_data(&self) -> [RefMut<'_, Vec<M::T>>; 4] {
-        assert!(
-            self.compiler.supports_second_order_autodiff(),
-            "module does not support second-order autograd: create the DiffSlContext with \
-             DiffSlCompileOptions {{ second_order: true, .. }} and the LLVM backend"
-        );
-        [
-            self.data.borrow_mut(),
-            self.ddata.borrow_mut(),
-            self.sens_data.borrow_mut(),
-            self.ddata_t.borrow_mut(),
-        ]
-    }
-
-    /// Set `buf` to the data-sized seed of the parameter direction `v`. `set_inputs` is a
-    /// linear copy, so this is also its derivative.
-    fn seed_inputs(&self, v: &[M::T], buf: &mut [M::T]) {
-        buf.fill(M::T::zero());
-        self.compiler.set_inputs(v, buf, self.model_index);
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessian for DiffSlRhs<'_, M, CG> {
-    /// `y = F_xx[u1,u2] + F_xp[u1,v2] + F_xp[u2,v1] + F_pp[v1,v2]`
-    fn hess_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        u1: &Self::V,
-        v1: &Self::V,
-        u2: &Self::V,
-        v2: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut rr, mut rr_t, mut drr) =
-            (c.tmp.borrow_mut(), c.tmp2.borrow_mut(), c.tmp3.borrow_mut());
-        // a read-only input of the function, the same for every lane
-        let mut dyy_t = c.tmp4.borrow_mut();
-        dyy_t.fill(M::T::zero());
-        M::V::for_each_batch_mut_host(
-            [y, &mut rr, &mut rr_t, &mut drr],
-            [x, u1, v1, u2, v2, &dyy_t],
-            |[y, rr, rr_t, drr], [x, u1, v1, u2, v2, dyy_t], _| {
-                c.seed_inputs(v1, &mut ddata);
-                c.seed_inputs(v2, &mut data_t);
-                ddata_t.fill(M::T::zero());
-                c.compiler.rhs_grad_grad(
-                    t,
-                    x,
-                    u2,
-                    u1,
-                    dyy_t,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    rr,
-                    rr_t,
-                    drr,
-                    y,
-                );
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessianAdjoint
-    for DiffSlRhs<'_, M, CG>
-{
-    /// `y = -(F_xx[u] + F_xp[v])^T λ`
-    fn hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut rr, mut rr_t) = (c.tmp.borrow_mut(), c.tmp2.borrow_mut());
-        let (mut drr, mut drr_t) = (c.tmp3.borrow_mut(), c.tmp4.borrow_mut());
-        let mut dyy = c.tmp5.borrow_mut();
-        M::V::for_each_batch_mut_host(
-            [y, &mut rr, &mut rr_t, &mut drr, &mut drr_t, &mut dyy],
-            [x, lambda, u, v],
-            |[y, rr, rr_t, drr, drr_t, dyy], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
+            fn jac_transpose_mul_inplace(
+                &self,
+                x: &Self::V,
+                t: Self::T,
+                v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.work(y));
+                let Work { ddata, $res, .. } = &mut *work;
+                let [res, dres, ..] = $res;
+                dres.copy_from(v);
                 // the reverse-mode outputs are accumulators
-                dyy.fill(M::T::zero());
+                ddata.fill(M::T::zero());
                 y.fill(M::T::zero());
+                c.compiler.$rgrad(t, y, &mut data, ddata, dres, x, res);
+                negate(y);
+            }
+        }
+
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpSens
+            for $op<'_, M, CG>
+        {
+            $($sens)*
+
+            fn sens_mul_inplace(&self, x: &Self::V, t: Self::T, v: &Self::V, y: &mut Self::V) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.work(y));
+                let Work { ddata, $res, .. } = &mut *work;
+                // `*_sgrad` computes all the other tangents
+                c.compiler.set_inputs(c.model_index, ddata, v);
+                c.compiler.$sgrad(t, y, &mut data, ddata, x, &$res[0]);
+            }
+        }
+
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpSensAdjoint
+            for $op<'_, M, CG>
+        {
+            $($sens_adjoint)*
+
+            fn sens_transpose_mul_inplace(
+                &self,
+                x: &Self::V,
+                t: Self::T,
+                v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.work(y));
+                let Work { ddata, $res, .. } = &mut *work;
+                let [res, dres, ..] = $res;
+                dres.copy_from(v);
                 ddata.fill(M::T::zero());
+                c.compiler.$srgrad(t, dres, &mut data, ddata, x, res);
+                c.compiler.get_inputs(y, ddata);
+                negate(y);
+            }
+        }
+
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpHessian
+            for $op<'_, M, CG>
+        {
+            /// `y = F_xx[u1,u2] + F_xp[u1,v2] + F_xp[u2,v1] + F_pp[v1,v2]`
+            fn hess_mul_inplace(
+                &self,
+                x: &Self::V,
+                t: Self::T,
+                u1: &Self::V,
+                v1: &Self::V,
+                u2: &Self::V,
+                v2: &Self::V,
+                y: &mut Self::V,
+            ) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.second_order_work(y));
+                let Work { ddata, data_t, ddata_t, dyy: dyy_t, $res, .. } = &mut *work;
+                let [res, res_t, dres, _] = $res;
+                c.seed_inputs(v1, ddata);
+                c.seed_inputs(v2, data_t);
                 ddata_t.fill(M::T::zero());
-                copy_negated(drr, lambda);
-                drr_t.fill(M::T::zero());
-                c.compiler.rhs_rgrad_grad(
-                    t,
-                    x,
-                    u,
-                    dyy,
-                    y,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    rr,
-                    rr_t,
-                    drr,
-                    drr_t,
+                dyy_t.fill(M::T::zero());
+                c.compiler.$grad_grad(
+                    t, y, &mut data, data_t, ddata, ddata_t, res_t, dres, x, u2, u1, dyy_t, res,
                 );
-            },
-        );
-    }
-}
+            }
+        }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensHessianAdjoint
-    for DiffSlRhs<'_, M, CG>
-{
-    /// `y = -(F_px[u] + F_pp[v])^T λ`
-    fn sens_hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut rr, mut rr_t) = (c.tmp.borrow_mut(), c.tmp2.borrow_mut());
-        let (mut drr, mut drr_t) = (c.tmp3.borrow_mut(), c.tmp4.borrow_mut());
-        M::V::for_each_batch_mut_host(
-            [y, &mut rr, &mut rr_t, &mut drr, &mut drr_t],
-            [x, lambda, u, v],
-            |[y, rr, rr_t, drr, drr_t], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(drr, lambda);
-                drr_t.fill(M::T::zero());
-                c.compiler.rhs_srgrad_grad(
-                    t,
-                    x,
-                    u,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    rr,
-                    rr_t,
-                    drr,
-                    drr_t,
-                );
-                c.compiler.get_inputs(y, ddata_t.as_slice());
-            },
-        );
-    }
-}
-
-// `OdeEquations::out` gives a `DiffSlOut` only if the model has an `out` tensor, so the
-// `calc_out_*` functions are never called for a model with no outputs
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessian for DiffSlOut<'_, M, CG> {
-    /// `y = G_xx[u1,u2] + G_xp[u1,v2] + G_xp[u2,v1] + G_pp[v1,v2]`
-    fn hess_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        u1: &Self::V,
-        v1: &Self::V,
-        u2: &Self::V,
-        v2: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut out, mut out_t, mut dout) = (
-            c.tmp_out.borrow_mut(),
-            c.tmp2_out.borrow_mut(),
-            c.tmp3_out.borrow_mut(),
-        );
-        // a read-only input of the function, the same for every lane
-        let mut dyy_t = c.tmp.borrow_mut();
-        dyy_t.fill(M::T::zero());
-        M::V::for_each_batch_mut_host(
-            [y, &mut out, &mut out_t, &mut dout],
-            [x, u1, v1, u2, v2, &dyy_t],
-            |[y, out, out_t, dout], [x, u1, v1, u2, v2, dyy_t], _| {
-                c.seed_inputs(v1, &mut ddata);
-                c.seed_inputs(v2, &mut data_t);
-                ddata_t.fill(M::T::zero());
-                c.compiler.calc_out_grad_grad(
-                    t,
-                    x,
-                    u2,
-                    u1,
-                    dyy_t,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    out,
-                    out_t,
-                    dout,
-                    y,
-                );
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessianAdjoint
-    for DiffSlOut<'_, M, CG>
-{
-    /// `y = -(G_xx[u] + G_xp[v])^T λ`
-    fn hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut out, mut out_t) = (c.tmp_out.borrow_mut(), c.tmp2_out.borrow_mut());
-        let (mut dout, mut dout_t) = (c.tmp3_out.borrow_mut(), c.tmp4_out.borrow_mut());
-        let mut dyy = c.tmp.borrow_mut();
-        M::V::for_each_batch_mut_host(
-            [y, &mut out, &mut out_t, &mut dout, &mut dout_t, &mut dyy],
-            [x, lambda, u, v],
-            |[y, out, out_t, dout, dout_t, dyy], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpHessianAdjoint
+            for $op<'_, M, CG>
+        {
+            /// `y = -(F_xx[u] + F_xp[v])^T λ`
+            fn hess_transpose_mul_inplace(
+                &self,
+                x: &Self::V,
+                t: Self::T,
+                lambda: &Self::V,
+                u: &Self::V,
+                v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.second_order_work(y));
+                let Work { ddata, data_t, ddata_t, dyy, $res, .. } = &mut *work;
+                let [res, res_t, dres, dres_t] = $res;
+                c.seed_inputs(v, data_t);
                 // the reverse-mode outputs are accumulators
-                dyy.fill(M::T::zero());
-                y.fill(M::T::zero());
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dout, lambda);
-                dout_t.fill(M::T::zero());
-                c.compiler.calc_out_rgrad_grad(
-                    t,
-                    x,
-                    u,
-                    dyy,
-                    y,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    out,
-                    out_t,
-                    dout,
-                    dout_t,
+                for buf in [&mut *dyy, &mut *y, &mut *ddata, &mut *ddata_t, &mut *dres_t] {
+                    buf.fill(M::T::zero());
+                }
+                copy_negated(dres, lambda);
+                c.compiler.$rgrad_grad(
+                    t, y, dyy, &mut data, data_t, ddata, ddata_t, res_t, dres, dres_t, x, u, res,
                 );
-            },
-        );
-    }
+            }
+        }
+
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> NonLinearOpSensHessianAdjoint
+            for $op<'_, M, CG>
+        {
+            /// `y = -(F_px[u] + F_pp[v])^T λ`
+            fn sens_hess_transpose_mul_inplace(
+                &self,
+                x: &Self::V,
+                t: Self::T,
+                lambda: &Self::V,
+                u: &Self::V,
+                v: &Self::V,
+                y: &mut Self::V,
+            ) {
+                let c = &self.0.context;
+                let (mut data, mut work) = (c.data(y), c.second_order_work(y));
+                let Work { ddata, data_t, ddata_t, $res, .. } = &mut *work;
+                let [res, res_t, dres, dres_t] = $res;
+                c.seed_inputs(v, data_t);
+                for buf in [&mut *ddata, &mut *ddata_t, &mut *dres_t] {
+                    buf.fill(M::T::zero());
+                }
+                copy_negated(dres, lambda);
+                c.compiler.$srgrad_grad(
+                    t, dres_t, &mut data, data_t, ddata, ddata_t, res_t, dres, x, u, res,
+                );
+                c.compiler.get_inputs(y, ddata_t);
+            }
+        }
+    };
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensHessianAdjoint
-    for DiffSlOut<'_, M, CG>
+// `OdeEquations` gives a `DiffSlOut`, `DiffSlReset` or `DiffSlRoot` only if the model has the
+// matching tensor, so these functions are never called for a model without it
+
+impl_nonlinear_op! {
+    DiffSlRhs, state,
+    rhs,
+    rhs_grad {
+        fn jacobian_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.rhs_sparsity.clone()
+        }
+
+        fn jacobian_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.rhs_coloring {
+                coloring.jacobian_inplace(self, x, t, y);
+            } else {
+                self._default_jacobian_inplace(x, t, y);
+            }
+        }
+    },
+    rhs_rgrad {
+        fn adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.rhs_adjoint_sparsity.clone()
+        }
+
+        fn adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            // if we have a rhs_coloring and no rhs_adjoint_coloring, user has not called prep_adjoint
+            // fail here
+            if self.0.rhs_coloring.is_some() && self.0.rhs_adjoint_coloring.is_none() {
+                panic!("Adjoint not prepared. Call prep_adjoint before calling adjoint_inplace");
+            }
+            if let Some(coloring) = &self.0.rhs_adjoint_coloring {
+                coloring.adjoint_inplace(self, x, t, y);
+            } else {
+                self._default_adjoint_inplace(x, t, y);
+            }
+        }
+    },
+    rhs_sgrad {
+        fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.rhs_sens_sparsity.clone()
+        }
+
+        fn sens_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.rhs_sens_coloring {
+                coloring.sens_inplace(self, x, t, y);
+            } else {
+                self._default_sens_inplace(x, t, y);
+            }
+        }
+    },
+    rhs_srgrad {
+        fn sens_adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.rhs_sens_adjoint_sparsity.clone()
+        }
+
+        fn sens_adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.rhs_sens_adjoint_coloring {
+                coloring.sens_adjoint_inplace(self, x, t, y);
+            } else {
+                self._default_sens_adjoint_inplace(x, t, y);
+            }
+        }
+    },
+    rhs_grad_grad, rhs_rgrad_grad, rhs_srgrad_grad,
+}
+
+impl_nonlinear_op! {
+    DiffSlOut, out,
+    calc_out,
+    calc_out_grad {
+        fn jacobian_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.out_sparsity.clone()
+        }
+
+        fn jacobian_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.out_coloring {
+                coloring.jacobian_inplace(self, x, t, y);
+            } else {
+                self._default_jacobian_inplace(x, t, y);
+            }
+        }
+    },
+    calc_out_rgrad {
+        fn adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.out_adjoint_sparsity.clone()
+        }
+
+        fn adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.out_adjoint_coloring {
+                coloring.adjoint_inplace(self, x, t, y);
+            } else {
+                self._default_adjoint_inplace(x, t, y);
+            }
+        }
+    },
+    calc_out_sgrad {
+        fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.out_sens_sparsity.clone()
+        }
+
+        fn sens_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.out_sens_coloring {
+                coloring.sens_inplace(self, x, t, y);
+            } else {
+                self._default_sens_inplace(x, t, y);
+            }
+        }
+    },
+    calc_out_srgrad {
+        fn sens_adjoint_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.out_sens_adjoint_sparsity.clone()
+        }
+
+        fn sens_adjoint_inplace(&self, x: &Self::V, t: Self::T, y: &mut Self::M) {
+            if let Some(coloring) = &self.0.out_sens_adjoint_coloring {
+                coloring.sens_adjoint_inplace(self, x, t, y);
+            } else {
+                self._default_sens_adjoint_inplace(x, t, y);
+            }
+        }
+    },
+    calc_out_grad_grad, calc_out_rgrad_grad, calc_out_srgrad_grad,
+}
+
+impl_nonlinear_op! {
+    DiffSlReset, state,
+    reset,
+    reset_grad {},
+    reset_rgrad {},
+    reset_sgrad {
+        fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.reset_sens_sparsity.clone()
+        }
+    },
+    reset_srgrad {},
+    reset_grad_grad, reset_rgrad_grad, reset_srgrad_grad,
+}
+
+impl_nonlinear_op! {
+    DiffSlRoot, root,
+    calc_stop,
+    calc_stop_grad {},
+    calc_stop_rgrad {},
+    calc_stop_sgrad {
+        fn sens_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
+            self.0.root_sens_sparsity.clone()
+        }
+    },
+    calc_stop_srgrad {},
+    calc_stop_grad_grad, calc_stop_rgrad_grad, calc_stop_srgrad_grad,
+}
+
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> ConstantOpHessian
+    for DiffSlInit<'_, M, CG>
 {
-    /// `y = -(G_px[u] + G_pp[v])^T λ`
-    fn sens_hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut out, mut out_t) = (c.tmp_out.borrow_mut(), c.tmp2_out.borrow_mut());
-        let (mut dout, mut dout_t) = (c.tmp3_out.borrow_mut(), c.tmp4_out.borrow_mut());
-        M::V::for_each_batch_mut_host(
-            [y, &mut out, &mut out_t, &mut dout, &mut dout_t],
-            [x, lambda, u, v],
-            |[y, out, out_t, dout, dout_t], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dout, lambda);
-                dout_t.fill(M::T::zero());
-                c.compiler.calc_out_srgrad_grad(
-                    t,
-                    x,
-                    u,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    out,
-                    out_t,
-                    dout,
-                    dout_t,
-                );
-                c.compiler.get_inputs(y, ddata_t.as_slice());
-            },
-        );
-    }
-}
-
-// `OdeEquations::reset` gives a `DiffSlReset` only if the model has a reset tensor, and the
-// `reset_*` functions return at once if the reset output is empty
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessian for DiffSlReset<'_, M, CG> {
-    /// `y = G_xx[u1,u2] + G_xp[u1,v2] + G_xp[u2,v1] + G_pp[v1,v2]`
-    fn hess_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        u1: &Self::V,
-        v1: &Self::V,
-        u2: &Self::V,
-        v2: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut reset, mut reset_t, mut dreset) =
-            (c.tmp.borrow_mut(), c.tmp2.borrow_mut(), c.tmp3.borrow_mut());
-        // a read-only input of the function, the same for every lane
-        let mut dyy_t = c.tmp4.borrow_mut();
-        dyy_t.fill(M::T::zero());
-        M::V::for_each_batch_mut_host(
-            [y, &mut reset, &mut reset_t, &mut dreset],
-            [x, u1, v1, u2, v2, &dyy_t],
-            |[y, reset, reset_t, dreset], [x, u1, v1, u2, v2, dyy_t], _| {
-                c.seed_inputs(v1, &mut ddata);
-                c.seed_inputs(v2, &mut data_t);
-                ddata_t.fill(M::T::zero());
-                c.compiler.reset_grad_grad(
-                    t,
-                    x,
-                    u2,
-                    u1,
-                    dyy_t,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    reset,
-                    reset_t,
-                    dreset,
-                    y,
-                );
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessianAdjoint
-    for DiffSlReset<'_, M, CG>
-{
-    /// `y = -(G_xx[u] + G_xp[v])^T λ`
-    fn hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut reset, mut reset_t) = (c.tmp.borrow_mut(), c.tmp2.borrow_mut());
-        let (mut dreset, mut dreset_t) = (c.tmp3.borrow_mut(), c.tmp4.borrow_mut());
-        let mut dyy = c.tmp5.borrow_mut();
-        M::V::for_each_batch_mut_host(
-            [
-                y,
-                &mut reset,
-                &mut reset_t,
-                &mut dreset,
-                &mut dreset_t,
-                &mut dyy,
-            ],
-            [x, lambda, u, v],
-            |[y, reset, reset_t, dreset, dreset_t, dyy], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                // the reverse-mode outputs are accumulators
-                dyy.fill(M::T::zero());
-                y.fill(M::T::zero());
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dreset, lambda);
-                dreset_t.fill(M::T::zero());
-                c.compiler.reset_rgrad_grad(
-                    t,
-                    x,
-                    u,
-                    dyy,
-                    y,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    reset,
-                    reset_t,
-                    dreset,
-                    dreset_t,
-                );
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensHessianAdjoint
-    for DiffSlReset<'_, M, CG>
-{
-    /// `y = -(G_px[u] + G_pp[v])^T λ`
-    fn sens_hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut reset, mut reset_t) = (c.tmp.borrow_mut(), c.tmp2.borrow_mut());
-        let (mut dreset, mut dreset_t) = (c.tmp3.borrow_mut(), c.tmp4.borrow_mut());
-        M::V::for_each_batch_mut_host(
-            [y, &mut reset, &mut reset_t, &mut dreset, &mut dreset_t],
-            [x, lambda, u, v],
-            |[y, reset, reset_t, dreset, dreset_t], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dreset, lambda);
-                dreset_t.fill(M::T::zero());
-                c.compiler.reset_srgrad_grad(
-                    t,
-                    x,
-                    u,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    reset,
-                    reset_t,
-                    dreset,
-                    dreset_t,
-                );
-                c.compiler.get_inputs(y, ddata_t.as_slice());
-            },
-        );
-    }
-}
-
-// `OdeEquations::root` gives a `DiffSlRoot` only if the model has a stop tensor, so the
-// `calc_stop_*` functions are never called for a model with no stop function. The stop output
-// has `nroots` rows, so it uses the root-sized buffers.
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessian for DiffSlRoot<'_, M, CG> {
-    /// `y = r_xx[u1,u2] + r_xp[u1,v2] + r_xp[u2,v1] + r_pp[v1,v2]`
-    fn hess_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        u1: &Self::V,
-        v1: &Self::V,
-        u2: &Self::V,
-        v2: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut stop, mut stop_t, mut dstop) = (
-            c.tmp_root.borrow_mut(),
-            c.tmp2_root.borrow_mut(),
-            c.tmp3_root.borrow_mut(),
-        );
-        // a read-only input of the function, the same for every lane
-        let mut dyy_t = c.tmp.borrow_mut();
-        dyy_t.fill(M::T::zero());
-        M::V::for_each_batch_mut_host(
-            [y, &mut stop, &mut stop_t, &mut dstop],
-            [x, u1, v1, u2, v2, &dyy_t],
-            |[y, stop, stop_t, dstop], [x, u1, v1, u2, v2, dyy_t], _| {
-                c.seed_inputs(v1, &mut ddata);
-                c.seed_inputs(v2, &mut data_t);
-                ddata_t.fill(M::T::zero());
-                c.compiler.calc_stop_grad_grad(
-                    t,
-                    x,
-                    u2,
-                    u1,
-                    dyy_t,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    stop,
-                    stop_t,
-                    dstop,
-                    y,
-                );
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpHessianAdjoint
-    for DiffSlRoot<'_, M, CG>
-{
-    /// `y = -(r_xx[u] + r_xp[v])^T λ`
-    fn hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut stop, mut stop_t) = (c.tmp_root.borrow_mut(), c.tmp2_root.borrow_mut());
-        let (mut dstop, mut dstop_t) = (c.tmp3_root.borrow_mut(), c.tmp4_root.borrow_mut());
-        let mut dyy = c.tmp.borrow_mut();
-        M::V::for_each_batch_mut_host(
-            [
-                y,
-                &mut stop,
-                &mut stop_t,
-                &mut dstop,
-                &mut dstop_t,
-                &mut dyy,
-            ],
-            [x, lambda, u, v],
-            |[y, stop, stop_t, dstop, dstop_t, dyy], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                // the reverse-mode outputs are accumulators
-                dyy.fill(M::T::zero());
-                y.fill(M::T::zero());
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dstop, lambda);
-                dstop_t.fill(M::T::zero());
-                c.compiler.calc_stop_rgrad_grad(
-                    t,
-                    x,
-                    u,
-                    dyy,
-                    y,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    stop,
-                    stop_t,
-                    dstop,
-                    dstop_t,
-                );
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> NonLinearOpSensHessianAdjoint
-    for DiffSlRoot<'_, M, CG>
-{
-    /// `y = -(r_px[u] + r_pp[v])^T λ`
-    fn sens_hess_transpose_mul_inplace(
-        &self,
-        x: &Self::V,
-        t: Self::T,
-        lambda: &Self::V,
-        u: &Self::V,
-        v: &Self::V,
-        y: &mut Self::V,
-    ) {
-        let c = &self.0.context;
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        let (mut stop, mut stop_t) = (c.tmp_root.borrow_mut(), c.tmp2_root.borrow_mut());
-        let (mut dstop, mut dstop_t) = (c.tmp3_root.borrow_mut(), c.tmp4_root.borrow_mut());
-        M::V::for_each_batch_mut_host(
-            [y, &mut stop, &mut stop_t, &mut dstop, &mut dstop_t],
-            [x, lambda, u, v],
-            |[y, stop, stop_t, dstop, dstop_t], [x, lambda, u, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dstop, lambda);
-                dstop_t.fill(M::T::zero());
-                c.compiler.calc_stop_srgrad_grad(
-                    t,
-                    x,
-                    u,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                    stop,
-                    stop_t,
-                    dstop,
-                    dstop_t,
-                );
-                c.compiler.get_inputs(y, ddata_t.as_slice());
-            },
-        );
-    }
-}
-
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOpHessian for DiffSlInit<'_, M, CG> {
     /// `y = y0_pp[v1, v2]`
     fn hess_mul_inplace(&self, _t: Self::T, v1: &Self::V, v2: &Self::V, y: &mut Self::V) {
         let c = &self.0.context;
-        let (mut yy, mut yy_t, mut dyy) =
-            (c.tmp.borrow_mut(), c.tmp2.borrow_mut(), c.tmp3.borrow_mut());
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        M::V::for_each_batch_mut_host(
-            [y, &mut yy, &mut yy_t, &mut dyy],
-            [v1, v2],
-            |[y, yy, yy_t, dyy], [v1, v2], _| {
-                c.seed_inputs(v1, &mut ddata);
-                c.seed_inputs(v2, &mut data_t);
-                ddata_t.fill(M::T::zero());
-                c.compiler.set_u0_grad_grad(
-                    yy,
-                    yy_t,
-                    dyy,
-                    y,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                );
-            },
-        );
+        let (mut data, mut work) = (c.data(y), c.second_order_work(y));
+        let Work {
+            ddata,
+            data_t,
+            ddata_t,
+            state,
+            ..
+        } = &mut *work;
+        let [yy, yy_t, dyy, _] = state;
+        c.seed_inputs(v1, ddata);
+        c.seed_inputs(v2, data_t);
+        ddata_t.fill(M::T::zero());
+        c.compiler
+            .set_u0_grad_grad(y, yy_t, dyy, &mut data, data_t, ddata, ddata_t, yy);
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOpSensHessianAdjoint
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> ConstantOpSensHessianAdjoint
     for DiffSlInit<'_, M, CG>
 {
     /// `y = -(y0_pp[v])^T λ`
@@ -2153,50 +1230,33 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> ConstantOpSensHessianAdjoint
         y: &mut Self::V,
     ) {
         let c = &self.0.context;
-        let (mut yy, mut yy_t) = (c.tmp.borrow_mut(), c.tmp2.borrow_mut());
-        let (mut dyy, mut dyy_t) = (c.tmp3.borrow_mut(), c.tmp4.borrow_mut());
-        let [mut data, mut ddata, mut data_t, mut ddata_t] = c.second_order_data();
-        M::V::for_each_batch_mut_host(
-            [y, &mut yy, &mut yy_t, &mut dyy, &mut dyy_t],
-            [lambda, v],
-            |[y, yy, yy_t, dyy, dyy_t], [lambda, v], _| {
-                c.seed_inputs(v, &mut data_t);
-                ddata.fill(M::T::zero());
-                ddata_t.fill(M::T::zero());
-                copy_negated(dyy, lambda);
-                dyy_t.fill(M::T::zero());
-                c.compiler.set_u0_rgrad_grad(
-                    yy,
-                    yy_t,
-                    dyy,
-                    dyy_t,
-                    data.as_mut_slice(),
-                    data_t.as_mut_slice(),
-                    ddata.as_mut_slice(),
-                    ddata_t.as_mut_slice(),
-                );
-                c.compiler.get_inputs(y, ddata_t.as_slice());
-            },
-        );
+        let (mut data, mut work) = (c.data(y), c.second_order_work(y));
+        let Work {
+            ddata,
+            data_t,
+            ddata_t,
+            state,
+            ..
+        } = &mut *work;
+        let [yy, yy_t, dyy, dyy_t] = state;
+        c.seed_inputs(v, data_t);
+        for buf in [&mut *ddata, &mut *ddata_t, &mut *dyy_t] {
+            buf.fill(M::T::zero());
+        }
+        copy_negated(dyy, lambda);
+        c.compiler
+            .set_u0_rgrad_grad(dyy_t, yy_t, dyy, &mut data, data_t, ddata, ddata_t, yy);
+        c.compiler.get_inputs(y, ddata_t);
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> LinearOp for DiffSlMass<'_, M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> LinearOp for DiffSlMass<'_, M, CG> {
     fn gemv_inplace(&self, x: &Self::V, t: Self::T, beta: Self::T, y: &mut Self::V) {
-        let mut tmp = self.0.context.tmp.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host([y, &mut tmp], [x], |[y, tmp], [x], _| {
-            self.0.context.compiler.mass(
-                t,
-                x,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                tmp,
-            );
-
-            // y = tmp + beta * y
-            for (y, tmp) in y.iter_mut().zip(tmp.iter()) {
-                *y = *tmp + beta * *y;
-            }
-        });
+        let c = &self.0.context;
+        let (mut data, mut work) = (c.data(y), c.work(y));
+        let mx = &mut work.state[0];
+        c.compiler.mass(t, mx, &mut data, x);
+        y.axpy(M::T::one(), mx, beta);
     }
 
     fn matrix_inplace(&self, t: Self::T, y: &mut Self::M) {
@@ -2211,30 +1271,19 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> LinearOp for DiffSlMass<'_, 
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> LinearOpTranspose for DiffSlMass<'_, M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> LinearOpTranspose
+    for DiffSlMass<'_, M, CG>
+{
     fn gemv_transpose_inplace(&self, x: &Self::V, t: Self::T, beta: Self::T, y: &mut Self::V) {
-        let mut tmp = self.0.context.tmp.borrow_mut();
-        <M::V as Vector>::for_each_batch_mut_host([y, &mut tmp], [x], |[y, tmp], [x], _| {
-            // scale y by beta
-            for y in y.iter_mut() {
-                *y *= beta;
-            }
-
-            // copy x to tmp
-            tmp.copy_from_slice(x);
-
-            // zero out ddata
-            self.0.context.ddata.borrow_mut().fill(M::T::zero());
-
-            // y += M^T x + beta * y
-            self.0.context.compiler.mass_rgrad(
-                t,
-                y,
-                self.0.context.data.borrow_mut().as_mut_slice(),
-                self.0.context.ddata.borrow_mut().as_mut_slice(),
-                tmp,
-            );
-        });
+        let c = &self.0.context;
+        let (mut data, mut work) = (c.data(y), c.work(y));
+        let Work { ddata, state, .. } = &mut *work;
+        let dmv = &mut state[0];
+        dmv.copy_from(x);
+        ddata.fill(M::T::zero());
+        // mass_rgrad adds M^T x to y
+        *y *= scale(beta);
+        c.compiler.mass_rgrad(t, y, &mut data, ddata, dmv);
     }
 
     fn transpose_inplace(&self, t: Self::T, y: &mut Self::M) {
@@ -2249,7 +1298,7 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> LinearOpTranspose for DiffSl
     }
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for DiffSl<M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> Op for DiffSl<M, CG> {
     type M = M;
     type T = M::T;
     type V = M::V;
@@ -2273,7 +1322,9 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> Op for DiffSl<M, CG> {
     }
 }
 
-impl<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule> OdeEquationsRef<'a> for DiffSl<M, CG> {
+impl<'a, M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> OdeEquationsRef<'a>
+    for DiffSl<M, CG>
+{
     type Mass = DiffSlMass<'a, M, CG>;
     type Rhs = DiffSlRhs<'a, M, CG>;
     type Root = DiffSlRoot<'a, M, CG>;
@@ -2282,7 +1333,7 @@ impl<'a, M: Matrix<T: DiffSlScalar>, CG: CodegenModule> OdeEquationsRef<'a> for 
     type Reset = DiffSlReset<'a, M, CG>;
 }
 
-impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> OdeEquations for DiffSl<M, CG> {
+impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlBackend<M::V>> OdeEquations for DiffSl<M, CG> {
     fn rhs(&self) -> DiffSlRhs<'_, M, CG> {
         DiffSlRhs(self)
     }
@@ -2320,20 +1371,14 @@ impl<M: Matrix<T: DiffSlScalar>, CG: CodegenModule> OdeEquations for DiffSl<M, C
     }
 
     fn get_params(&self, p: &mut Self::V) {
-        p.for_each_batch_host([], |p, _, _| {
-            self.context
-                .compiler
-                .get_inputs(p, self.context.data.borrow().as_slice());
-        });
+        let data = self.context.data(p);
+        self.context.compiler.get_inputs(p, &data);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use diffsl::execution::{
-        module::{CodegenModuleCompile, CodegenModuleJit},
-        scalar::Scalar as DiffSlScalar,
-    };
+    use diffsl::execution::scalar::Scalar as DiffSlScalar;
     #[cfg(feature = "diffsl-llvm")]
     use diffsl::ObjectModule;
 
@@ -2357,7 +1402,7 @@ mod tests {
     #[allow(unused_imports)]
     use num_traits::ToPrimitive;
 
-    use super::DiffSl;
+    use super::{DiffSl, DiffSlCompile};
     use num_traits::{FromPrimitive, One, Zero};
     use paste::paste;
     #[cfg(feature = "diffsl-llvm")]
@@ -2372,12 +1417,6 @@ mod tests {
     /// - {test_name}_cranelift_f32
     /// - {test_name}_llvm_f64
     /// - {test_name}_llvm_f32
-    ///
-    /// Example:
-    /// ```
-    /// fn my_test<M: CodegenModuleCompile + CodegenModuleJit, T: Scalar>() { ... }
-    /// generate_tests!(my_test);
-    /// ```
     macro_rules! generate_tests {
         ($test_fn:ident) => {
             generate_tests!(@impl $test_fn, cranelift_dense_f64, crate::CraneliftJitModule, crate::NalgebraMat<f64>, "diffsl-cranelift");
@@ -2442,7 +1481,7 @@ mod tests {
     ///   J = d(reset)/d(x) = [[2, 0], [0, 1]]
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn diffsl_reset_call_and_jac_mul<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2511,7 +1550,7 @@ mod tests {
     ///       (same convention as rhs adjoint).
     #[allow(dead_code)]
     fn diffsl_reset_sens_and_adjoint_gradients<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2579,7 +1618,7 @@ mod tests {
 
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn diffsl_logistic_growth<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2697,7 +1736,7 @@ mod tests {
 
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn diffsl_context_handles_thread_modes<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >() {
         let text = "
@@ -2729,7 +1768,7 @@ mod tests {
 
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn diffsl_context_reports_parser_and_compiler_errors<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >() {
         let parser_err = match DiffSlContext::<M, CG>::new(
@@ -2758,7 +1797,7 @@ mod tests {
 
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn diffsl_root_and_output_operators_work<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2821,7 +1860,7 @@ mod tests {
 
     #[allow(dead_code)]
     fn diffsl_root_sens_gradients<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2881,7 +1920,7 @@ mod tests {
     /// correct when the mass matrix is not symmetric.
     #[allow(dead_code)]
     fn diffsl_mass_transpose_non_symmetric<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2915,7 +1954,7 @@ mod tests {
 
     #[allow(dead_code)]
     fn diffsl_out_adjoint_nonlinear<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -2980,7 +2019,7 @@ mod tests {
     /// Requires LLVM — Cranelift does not compile reverse-mode autograd.
     #[allow(dead_code)]
     fn diffsl_out_adjoint_full_solve<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3046,7 +2085,7 @@ mod tests {
 
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     fn diffsl_logistic_growth_with_model_index<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3144,6 +2183,8 @@ mod tests {
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
         for<'b> &'b M::V: VectorRef<M::V>,
         for<'b> &'b M: MatrixRef<M>,
+        crate::LlvmModule: crate::DiffSlCompile<M::V> + crate::DiffSlEmit<M::V>,
+        ObjectModule: crate::DiffSlLoad<M::V>,
     {
         let ctx = M::C::default();
         let p = ctx.vector_from_vec(vec![
@@ -3171,9 +2212,11 @@ mod tests {
         let root_compiled = compiled.root().unwrap().call(&x_compiled, t);
         let out_compiled = compiled.out().unwrap().call(&x_compiled, t);
         let reset_compiled = compiled.reset().unwrap().call(&x_compiled, t);
-        let external_object = compiled.to_external_object().unwrap();
+        let encoded = serde_json::to_string(&compiled).unwrap();
+        let mut deserializer = serde_json::Deserializer::from_str(&encoded);
         let mut imported =
-            DiffSl::<M, ObjectModule>::from_external_object(external_object, ctx.clone()).unwrap();
+            DiffSl::<M, ObjectModule>::deserialize_with_context(&mut deserializer, ctx.clone())
+                .unwrap();
         imported.set_params(&p);
 
         let x_imported = imported.init().call(t);
@@ -3200,6 +2243,7 @@ mod tests {
         assert_eq!(imported.context.deps.out_state, deps.out_state);
         assert_eq!(imported.context.deps.out_input, deps.out_input);
         assert_eq!(imported.context.deps.reset_input, deps.reset_input);
+        assert_eq!(imported.context.deps.stop_state, deps.stop_state);
         assert_eq!(imported.context.deps.stop_input, deps.stop_input);
         assert_eq!(imported.include_sensitivities, include_sensitivities);
     }
@@ -3306,6 +2350,30 @@ mod tests {
         assert!(decoded.rhs().jacobian_sparsity().is_some());
     }
 
+    #[cfg(all(feature = "cuda", feature = "diffsl-llvm"))]
+    #[test]
+    fn diffsl_external_object_roundtrip_cuda() {
+        assert_object_roundtrip::<crate::CudaMat<f64>>(true);
+        assert_object_roundtrip::<crate::CudaMat<f32>>(true);
+    }
+
+    #[cfg(all(feature = "cuda", feature = "diffsl-llvm"))]
+    #[test]
+    fn cuda_and_host_objects_are_not_interchangeable() {
+        type Cuda = crate::CudaMat<f64>;
+        type Host = crate::NalgebraMat<f64>;
+        let code = serialization_test_model();
+        let cuda =
+            DiffSl::<Cuda, crate::LlvmModule>::compile(code, Default::default(), false).unwrap();
+        let host =
+            DiffSl::<Host, crate::LlvmModule>::compile(code, Default::default(), false).unwrap();
+        let cuda = serde_json::to_string(&cuda).unwrap();
+        let host = serde_json::to_string(&host).unwrap();
+        assert!(serde_json::from_str::<DiffSl<Cuda, ObjectModule>>(&cuda).is_ok());
+        assert!(serde_json::from_str::<DiffSl<Host, ObjectModule>>(&cuda).is_err());
+        assert!(serde_json::from_str::<DiffSl<Cuda, ObjectModule>>(&host).is_err());
+    }
+
     #[cfg(feature = "diffsl-llvm")]
     #[test]
     fn diffsl_to_external_object_preserves_deps_after_from_context_f64() {
@@ -3368,7 +2436,7 @@ mod tests {
     /// sensitivity sum is compared to sg[0] from the adjoint backward pass.
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >(
         code: &str,
@@ -3460,7 +2528,7 @@ mod tests {
     /// out + mass + algebraic (parameter in algebraic constraint)
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_out_mass_alg<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3488,7 +2556,7 @@ mod tests {
     /// out + mass, no algebraic
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_out_mass<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3515,7 +2583,7 @@ mod tests {
     /// out, no mass
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_out<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3541,7 +2609,7 @@ mod tests {
     /// no out, mass + algebraic
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_no_out_mass_alg<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3568,7 +2636,7 @@ mod tests {
     /// no out, mass, no algebraic
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_no_out_mass<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3594,7 +2662,7 @@ mod tests {
     /// no out, no mass
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_no_out<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3620,7 +2688,7 @@ mod tests {
     /// Tests `out { z }` where z is an algebraic state variable.
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_alg_output<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3644,7 +2712,7 @@ mod tests {
     /// where both terms are non-zero.
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_out_mass_alg_diff<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3673,7 +2741,7 @@ mod tests {
     /// Tests non-zero `G_p^T · dgdu` contribution.
     #[allow(dead_code)]
     fn test_adjoint_fwd_sens_consistency_out_mass_alg_param_out<
-        CG: CodegenModuleJit + CodegenModuleCompile,
+        CG: DiffSlCompile<M::V>,
         M: Matrix<V: DefaultDenseMatrix, T: DiffSlScalar> + DefaultSolver,
     >()
     where
@@ -3701,14 +2769,11 @@ mod tests {
     /// Tests of the second-order traits (`NonLinearOpHessian`, ...) of the DiffSL ops.
     #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
     mod second_order {
-        use diffsl::execution::{
-            module::{CodegenModuleCompile, CodegenModuleJit},
-            scalar::Scalar as DiffSlScalar,
-        };
+        use diffsl::execution::scalar::Scalar as DiffSlScalar;
         use num_traits::{One, Zero};
         use paste::paste;
 
-        use super::super::{DiffSl, DiffSlCompileOptions, DiffSlContext};
+        use super::super::{DiffSl, DiffSlCompile, DiffSlCompileOptions, DiffSlContext};
         #[cfg(feature = "diffsl-llvm")]
         use crate::{
             ode_equations::test_models::hessian_check::{
@@ -3761,7 +2826,7 @@ mod tests {
 
         fn compile<CG, M>(code: &str, options: DiffSlCompileOptions) -> DiffSl<M, CG>
         where
-            CG: CodegenModuleJit + CodegenModuleCompile,
+            CG: DiffSlCompile<M::V>,
             M: Matrix<T: DiffSlScalar>,
         {
             let context = DiffSlContext::<M, CG>::new(code, options, M::C::default()).unwrap();
@@ -3777,7 +2842,7 @@ mod tests {
 
         #[cfg(feature = "diffsl-llvm")]
         fn diffsl_second_order_matches_finite_differences<
-            CG: CodegenModuleJit + CodegenModuleCompile,
+            CG: DiffSlCompile<M::V>,
             M: Matrix<T: DiffSlScalar>,
         >() {
             const TOL: f64 = 1e-6;
@@ -3788,25 +2853,28 @@ mod tests {
             ];
             for (code, x, p, has_out) in models {
                 let eqn = compile::<CG, M>(code, second_order());
-                assert!(eqn.context.compiler.supports_second_order_autodiff());
+                assert!(eqn.supports_second_order());
                 assert_eq!(eqn.out().is_some(), has_out);
                 // the check helpers compute the second-order values before their finite
                 // differences change the parameters again, so `make` can share `eqn`
                 for k in [1, 2] {
                     let rhs = |p: &[M::T]| {
-                        eqn.context.apply_inputs(p);
+                        eqn.context
+                            .apply_inputs(&M::V::from_slice(p, M::C::default()));
                         eqn.rhs()
                     };
                     check_nonlinear_op_hessian::<M, _>(rhs, x, p, k, TOL);
                     if has_out {
                         let out = |p: &[M::T]| {
-                            eqn.context.apply_inputs(p);
+                            eqn.context
+                                .apply_inputs(&M::V::from_slice(p, M::C::default()));
                             eqn.out().unwrap()
                         };
                         check_nonlinear_op_hessian::<M, _>(out, x, p, k, TOL);
                     }
                     let init = |p: &[M::T]| {
-                        eqn.context.apply_inputs(p);
+                        eqn.context
+                            .apply_inputs(&M::V::from_slice(p, M::C::default()));
                         eqn.init()
                     };
                     check_constant_op_hessian::<M, _>(init, p, k, TOL);
@@ -3817,7 +2885,7 @@ mod tests {
 
         #[cfg(feature = "diffsl-llvm")]
         fn diffsl_reset_root_second_order_matches_finite_differences<
-            CG: CodegenModuleJit + CodegenModuleCompile,
+            CG: DiffSlCompile<M::V>,
             M: Matrix<T: DiffSlScalar>,
         >() {
             const TOL: f64 = 1e-6;
@@ -3826,12 +2894,14 @@ mod tests {
             assert!(eqn.root().is_some() && eqn.reset().is_some());
             for k in [1, 2] {
                 let reset = |p: &[M::T]| {
-                    eqn.context.apply_inputs(p);
+                    eqn.context
+                        .apply_inputs(&M::V::from_slice(p, M::C::default()));
                     eqn.reset().unwrap()
                 };
                 check_nonlinear_op_hessian::<M, _>(reset, x, p, k, TOL);
                 let root = |p: &[M::T]| {
-                    eqn.context.apply_inputs(p);
+                    eqn.context
+                        .apply_inputs(&M::V::from_slice(p, M::C::default()));
                     eqn.root().unwrap()
                 };
                 check_nonlinear_op_hessian::<M, _>(root, x, p, k, TOL);
@@ -3842,10 +2912,7 @@ mod tests {
         /// The finite-difference defaults of the time-mixed second derivatives of the reset and
         /// the root of [EVENTS], against the exact values.
         #[cfg(feature = "diffsl-llvm")]
-        fn diffsl_reset_root_time_mixed<
-            CG: CodegenModuleJit + CodegenModuleCompile,
-            M: Matrix<T: DiffSlScalar>,
-        >() {
+        fn diffsl_reset_root_time_mixed<CG: DiffSlCompile<M::V>, M: Matrix<T: DiffSlScalar>>() {
             use num_traits::{FromPrimitive, Signed};
             let (x, y, p1, p2, t) = (0.7_f64, 0.4_f64, 0.8_f64, 1.3_f64, 0.6_f64);
             let (u, v) = ([0.3, -0.9], [1.1, -0.5]);
@@ -3857,7 +2924,7 @@ mod tests {
                     ctx.clone(),
                 )
             };
-            eqn.context.apply_inputs(&vec(&[p1, p2]).clone_as_vec());
+            eqn.context.apply_inputs(&vec(&[p1, p2]));
             let (xv, uv, vv) = (vec(&[x, y]), vec(&u), vec(&v));
             let tt = M::T::from_f64(t).unwrap();
             let check = |actual: M::V, expected: [f64; 2], tol: f64| {
@@ -3909,33 +2976,14 @@ mod tests {
             assert_impl::<DiffSl<crate::FaerSparseMat<f64>, crate::LlvmModule>>();
         }
 
-        #[cfg(feature = "diffsl-llvm")]
-        #[test]
-        fn diffsl_second_order_threaded_is_error() {
-            let options = DiffSlCompileOptions {
-                nthreads: 2,
-                ..second_order()
-            };
-            let err = DiffSlContext::<crate::NalgebraMat<f64>, crate::LlvmModule>::new(
-                ROBERTSON,
-                options,
-                Default::default(),
-            )
-            .err()
-            .expect("a threaded second-order compile must fail");
-            assert!(err
-                .to_string()
-                .contains("second-order autodiff is not supported for multi-threaded models"));
-        }
-
         fn diffsl_second_order_not_compiled_panics<
-            CG: CodegenModuleJit + CodegenModuleCompile,
+            CG: DiffSlCompile<M::V>,
             M: Matrix<T: DiffSlScalar>,
         >(
             options: DiffSlCompileOptions,
         ) {
             let eqn = compile::<CG, M>(LOGISTIC, options);
-            assert!(!eqn.context.compiler.supports_second_order_autodiff());
+            assert!(!eqn.supports_second_order());
             let ctx = M::C::default();
             let v = |n: usize| M::V::from_element(n, M::T::one(), ctx.clone());
             let (x, u, p) = (v(1), v(1), v(2));
@@ -3962,5 +3010,278 @@ mod tests {
                 crate::NalgebraMat<f64>,
             >(second_order());
         }
+    }
+    /// Tests of batched DiffSL ops, with different parameters in each lane.
+    #[cfg(any(feature = "diffsl-cranelift", feature = "diffsl-llvm"))]
+    mod batched {
+        use diffsl::execution::scalar::Scalar as DiffSlScalar;
+        use num_traits::{FromPrimitive, One, Zero};
+        use paste::paste;
+
+        use super::super::{DiffSl, DiffSlCompile, DiffSlCompileOptions, DiffSlContext};
+        use crate::{
+            ConstantOp, Context, LinearOp, Matrix, NonLinearOp, NonLinearOpJacobian, OdeEquations,
+            Vector,
+        };
+        #[cfg(feature = "diffsl-llvm")]
+        use crate::{
+            ConstantOpHessian, ConstantOpSensAdjoint, ConstantOpSensHessianAdjoint,
+            LinearOpTranspose, NonLinearOpAdjoint, NonLinearOpHessian, NonLinearOpHessianAdjoint,
+            NonLinearOpSensAdjoint, NonLinearOpSensHessianAdjoint,
+        };
+        #[cfg(feature = "diffsl-llvm")]
+        use crate::{ConstantOpSens, NonLinearOpSens};
+
+        const NBATCH: usize = 3;
+        const T: f64 = 0.6;
+        // all the tensors depend on the state and on `a`, which depends on the parameters
+        const MODEL: &str = "
+            in_i { p1 = 0.5, p2 = 1.5 }
+            a { p1 * p1 * p2 }
+            u_i { x = a, y = sin(p2) }
+            dudt_i { dxdt = 0, dydt = 0 }
+            M_i { a * dxdt + dydt, p2 * dydt }
+            F_i { -a * x * y, p1 * x - y * y }
+            stop_i { x * y * p2 - sin(t) * p1, a * y * y - t * t * x, a * x * x }
+            reset_i { a * x * x + t * y, exp(p2 * y) / (1 + t * x) }
+            out_i { a * x * x * y }
+        ";
+
+        fn stop_lanes_are_checked<CG: DiffSlCompile<M::V>, M: Matrix<T: DiffSlScalar>>() {
+            let check = |stop: &str, known: bool, p: [f64; 2]| {
+                let code =
+                    format!("in_i {{ a = 1 }} u_i {{ y = 1 }} F_i {{ -y }} stop_i {{ {stop} }}");
+                let p = p.map(|p| M::T::from_f64(p).unwrap());
+                let p = vector::<M>(&p, 1, &M::C::default());
+                let mut context =
+                    DiffSlContext::<M, CG>::new(&code, Default::default(), p.context().clone())
+                        .unwrap();
+                if !known {
+                    context.deps.stop_state = None;
+                }
+                let mut eqn = DiffSl::from_context(context, false);
+                eqn.set_params(&p);
+                eqn.check_stop_lanes().map_err(|e| e.to_string())
+            };
+            check("t - 0.5", true, [1.0, 2.0]).unwrap();
+            check("t - a", true, [1.0, 1.0]).unwrap();
+            let err = check("t - a", true, [1.0, 2.0]).unwrap_err();
+            assert!(err.contains("parameter 0"), "{err}");
+            let err = check("y - 0.5", true, [1.0, 1.0]).unwrap_err();
+            assert!(err.contains("cannot depend on the state"), "{err}");
+            let err = check("t - 0.5", false, [1.0, 1.0]).unwrap_err();
+            assert!(err.contains("must be known"), "{err}");
+        }
+        generate_tests!(stop_lanes_are_checked);
+
+        /// `n` values for each of `nlanes` lanes, all different.
+        fn values<M: Matrix>(n: usize, nlanes: usize, seed: usize) -> Vec<M::T> {
+            (0..n * nlanes)
+                .map(|i| M::T::from_f64(0.4 + ((7 * i + 3 * seed) as f64).sin() * 0.3).unwrap())
+                .collect()
+        }
+
+        fn vector<M: Matrix>(values: &[M::T], n: usize, ctx: &M::C) -> M::V {
+            let ctx = ctx.clone_with_nbatch(values.len() / n).unwrap();
+            M::V::from_vec(values.to_vec(), ctx)
+        }
+
+        struct Check<M: Matrix<T: DiffSlScalar>, CG: DiffSlCompile<M::V>> {
+            batched: DiffSl<M, CG>,
+            single: Vec<DiffSl<M, CG>>,
+        }
+
+        impl<M: Matrix<T: DiffSlScalar>, CG: DiffSlCompile<M::V>> Check<M, CG> {
+            fn new(options: DiffSlCompileOptions) -> Self {
+                let ctx = M::C::default();
+                let p = values::<M>(2, NBATCH, 0);
+                let compile = |p: &[M::T]| {
+                    let p = vector::<M>(p, 2, &ctx);
+                    let context = DiffSlContext::new(MODEL, options, p.context().clone()).unwrap();
+                    let mut eqn = DiffSl::from_context(context, true);
+                    eqn.set_params(&p);
+                    let mut actual = M::V::zeros(2, p.context().clone());
+                    eqn.get_params(&mut actual);
+                    assert_eq!(actual.clone_as_vec(), p.clone_as_vec());
+                    eqn
+                };
+                Self {
+                    batched: compile(&p),
+                    single: p.chunks(2).map(compile).collect(),
+                }
+            }
+
+            /// Check `f(eqn, x, dirs, y)` against the same call for each lane. `dirs` are the
+            /// sizes of the directions, each with `k` lanes for each lane of the state.
+            fn run(
+                &self,
+                name: &str,
+                k: usize,
+                ny: usize,
+                dirs: &[usize],
+                f: impl Fn(&DiffSl<M, CG>, &M::V, &[M::V], &mut M::V),
+            ) {
+                let ctx = M::C::default();
+                let x = values::<M>(2, NBATCH, 1);
+                let v: Vec<_> = dirs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| values::<M>(n, NBATCH * k, 2 + i))
+                    .collect();
+                let call = |eqn: &DiffSl<M, CG>, x: &[M::T], v: &[Vec<M::T>]| {
+                    let x = vector::<M>(x, 2, &ctx);
+                    let v: Vec<_> = v
+                        .iter()
+                        .zip(dirs)
+                        .map(|(v, &n)| vector::<M>(v, n, &ctx))
+                        .collect();
+                    let nlanes = v.first().unwrap_or(&x).context().nbatch();
+                    // the result must not depend on the initial values of `y`
+                    let mut y = vector::<M>(&values::<M>(ny, nlanes, 9), ny, &ctx);
+                    if name.starts_with("mass") {
+                        y.fill(M::T::from_f64(0.5).unwrap());
+                    }
+                    f(eqn, &x, &v, &mut y);
+                    y
+                };
+                let actual = call(&self.batched, &x, &v);
+                let mut expected = Vec::new();
+                for lane in 0..NBATCH * k {
+                    let b = lane / k;
+                    let v: Vec<_> = v
+                        .iter()
+                        .zip(dirs)
+                        .map(|(v, n)| v[lane * n..(lane + 1) * n].to_vec())
+                        .collect();
+                    expected.extend(call(&self.single[b], &x[2 * b..2 * b + 2], &v).clone_as_vec());
+                }
+                println!("{name}, k = {k}");
+                let tol = <M::T as crate::Scalar>::EPSILON * M::T::from_f64(1e3).unwrap();
+                let expected = vector::<M>(&expected, ny, &ctx);
+                let atol = M::V::from_element(ny, tol, ctx.clone());
+                actual.assert_eq_norm(&expected, &atol, tol, M::T::one());
+            }
+        }
+
+        fn t<M: Matrix>() -> M::T {
+            M::T::from_f64(T).unwrap()
+        }
+
+        fn batched_forward_ops_match_single_lanes<CG, M>()
+        where
+            CG: DiffSlCompile<M::V>,
+            M: Matrix<T: DiffSlScalar>,
+        {
+            for nthreads in [1, 2] {
+                let c = Check::<M, CG>::new(DiffSlCompileOptions {
+                    nthreads,
+                    ..Default::default()
+                });
+                let t = t::<M>();
+                c.run("init", 1, 2, &[], |e, _, _, y| e.init().call_inplace(t, y));
+                c.run("mass matrix", 1, 2, &[2], |e, _, v, y| {
+                    let m = e.mass().unwrap().matrix(t);
+                    m.gemv(M::T::one(), &v[0], M::T::zero(), y)
+                });
+                macro_rules! op {
+                    ($op:expr, $n:expr) => {
+                        c.run("call", 1, $n, &[], |e, x, _, y| {
+                            $op(e).call_inplace(x, t, y)
+                        });
+                        for k in [1, 2] {
+                            c.run("jac_mul", k, $n, &[2], |e, x, v, y| {
+                                $op(e).jac_mul_inplace(x, t, &v[0], y)
+                            });
+                        }
+                    };
+                }
+                c.run("jacobian", 1, 2, &[2], |e, x, v, y| {
+                    let j = OdeEquations::rhs(e).jacobian(x, t);
+                    j.gemv(M::T::one(), &v[0], M::T::zero(), y)
+                });
+                op!(OdeEquations::rhs, 2);
+                op!(|e| OdeEquations::out(e).unwrap(), 1);
+                op!(|e| OdeEquations::root(e).unwrap(), 3);
+                op!(|e| OdeEquations::reset(e).unwrap(), 2);
+                for k in [1, 2] {
+                    c.run("mass", k, 2, &[2], |e, _, v, y| {
+                        let beta = M::T::from_f64(0.3).unwrap();
+                        e.mass().unwrap().gemv_inplace(&v[0], t, beta, y)
+                    });
+                }
+            }
+        }
+        generate_tests!(batched_forward_ops_match_single_lanes);
+
+        #[cfg(feature = "diffsl-llvm")]
+        fn batched_derivative_ops_match_single_lanes<CG, M>()
+        where
+            CG: DiffSlCompile<M::V>,
+            M: Matrix<T: DiffSlScalar>,
+        {
+            for nthreads in [1, 2] {
+                let c = Check::<M, CG>::new(DiffSlCompileOptions {
+                    nthreads,
+                    second_order: true,
+                });
+                let t = t::<M>();
+                for k in [1, 2] {
+                    c.run("init sens", k, 2, &[2], |e, _, v, y| {
+                        e.init().sens_mul_inplace(t, &v[0], y)
+                    });
+                    c.run("init sens adjoint", k, 2, &[2], |e, _, v, y| {
+                        e.init().sens_transpose_mul_inplace(t, &v[0], y)
+                    });
+                    c.run("init hess", k, 2, &[2, 2], |e, _, v, y| {
+                        e.init().hess_mul_inplace(t, &v[0], &v[1], y)
+                    });
+                    c.run("init hess adjoint", k, 2, &[2, 2], |e, _, v, y| {
+                        e.init().sens_hess_transpose_mul_inplace(t, &v[0], &v[1], y)
+                    });
+                    c.run("mass transpose", k, 2, &[2], |e, _, v, y| {
+                        let beta = M::T::from_f64(0.3).unwrap();
+                        e.mass().unwrap().gemv_transpose_inplace(&v[0], t, beta, y)
+                    });
+                    macro_rules! op {
+                        ($op:expr, $n:expr) => {
+                            c.run("sens", k, $n, &[2], |e, x, v, y| {
+                                $op(e).sens_mul_inplace(x, t, &v[0], y)
+                            });
+                            c.run("adjoint", k, 2, &[$n], |e, x, v, y| {
+                                $op(e).jac_transpose_mul_inplace(x, t, &v[0], y)
+                            });
+                            c.run("sens adjoint", k, 2, &[$n], |e, x, v, y| {
+                                $op(e).sens_transpose_mul_inplace(x, t, &v[0], y)
+                            });
+                            c.run("hess", k, $n, &[2, 2, 2, 2], |e, x, v, y| {
+                                $op(e).hess_mul_inplace(x, t, &v[0], &v[1], &v[2], &v[3], y)
+                            });
+                            c.run("hess adjoint", k, 2, &[$n, 2, 2], |e, x, v, y| {
+                                $op(e).hess_transpose_mul_inplace(x, t, &v[0], &v[1], &v[2], y)
+                            });
+                            c.run("sens hess adjoint", k, 2, &[$n, 2, 2], |e, x, v, y| {
+                                $op(e).sens_hess_transpose_mul_inplace(x, t, &v[0], &v[1], &v[2], y)
+                            });
+                        };
+                    }
+                    op!(OdeEquations::rhs, 2);
+                    op!(|e| OdeEquations::out(e).unwrap(), 1);
+                    op!(|e| OdeEquations::root(e).unwrap(), 3);
+                    op!(|e| OdeEquations::reset(e).unwrap(), 2);
+                }
+            }
+        }
+        generate_tests_llvm_only!(batched_derivative_ops_match_single_lanes);
+
+        generate_tests!(@impl batched_forward_ops_match_single_lanes, llvm_faer_f64, crate::LlvmModule, crate::FaerMat<f64>, "diffsl-llvm");
+        generate_tests!(@impl batched_derivative_ops_match_single_lanes, llvm_faer_f64, crate::LlvmModule, crate::FaerMat<f64>, "diffsl-llvm");
+        #[cfg(feature = "cuda")]
+        generate_tests!(@impl batched_forward_ops_match_single_lanes, llvm_cuda_f64, crate::LlvmModule, crate::CudaMat<f64>, "diffsl-llvm");
+        #[cfg(feature = "cuda")]
+        generate_tests!(@impl batched_derivative_ops_match_single_lanes, llvm_cuda_f64, crate::LlvmModule, crate::CudaMat<f64>, "diffsl-llvm");
+        #[cfg(feature = "cuda")]
+        generate_tests!(@impl batched_forward_ops_match_single_lanes, llvm_cuda_f32, crate::LlvmModule, crate::CudaMat<f32>, "diffsl-llvm");
+        #[cfg(feature = "cuda")]
+        generate_tests!(@impl batched_derivative_ops_match_single_lanes, llvm_cuda_f32, crate::LlvmModule, crate::CudaMat<f32>, "diffsl-llvm");
     }
 }

@@ -243,7 +243,7 @@ pub fn exponential_decay_with_algebraic_problem_sens<M: Matrix + 'static>() -> (
 #[cfg(feature = "diffsl")]
 pub fn exponential_decay_with_algebraic_problem_diffsl<
     M: Matrix<T = f64>,
-    CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
+    CG: crate::DiffSlCompile<M::V>,
 >(
     prep_adjoint: bool,
 ) -> OdeSolverProblem<crate::DiffSl<M, CG>> {

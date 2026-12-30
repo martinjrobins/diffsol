@@ -29,10 +29,7 @@ fn robertson_soln_data() -> [([f64; 3], f64); 13] {
 
 #[cfg(feature = "diffsl")]
 #[allow(clippy::type_complexity)]
-pub fn robertson_ode_diffsl_problem<
-    M: Matrix<T = f64>,
-    CG: crate::CodegenModuleJit + crate::CodegenModuleCompile,
->() -> (
+pub fn robertson_ode_diffsl_problem<M: Matrix<T = f64>, CG: crate::DiffSlCompile<M::V>>() -> (
     OdeSolverProblem<impl crate::OdeEquationsImplicitAdjoint<M = M, V = M::V, T = M::T, C = M::C>>,
     OdeSolverSolution<M::V>,
 ) {

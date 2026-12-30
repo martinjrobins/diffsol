@@ -38,6 +38,7 @@ fn make_hybrid_ode(
         LinearSolverType::Default,
         ode_solver,
         false,
+        1,
     )
     .unwrap()
 }
