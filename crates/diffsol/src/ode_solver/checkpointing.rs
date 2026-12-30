@@ -12,9 +12,10 @@ type InterpolateFn<V, T> = fn(&HermiteInterpolator<V>, T, &mut V) -> Option<()>;
 /// Hermite interpolator for ODE solution trajectories.
 ///
 /// This interpolator uses cubic Hermite interpolation based on solution values and
-/// derivatives at discrete time points. It provides smooth interpolation between
-/// checkpoints and is used internally by the checkpointing system for adjoint
-/// sensitivity analysis.
+/// derivatives at discrete time points. The checkpointing system for adjoint sensitivity
+/// analysis uses it between the steps of a solve, and also records the solver's own
+/// interpolation at the middle of each step. The interpolation is then quartic, and the same as
+/// the solver's for a method such as tsit45, whose dense output is more accurate than the cubic.
 #[derive(Clone)]
 pub struct HermiteInterpolator<V>
 where
@@ -26,6 +27,9 @@ where
     /// [Self::records_sens]
     ss: Vec<V>,
     sdots: Vec<V>,
+    /// the solution (and the sensitivities) at the middle of each interval, or empty
+    ymids: Vec<V>,
+    smids: Vec<V>,
     record_sens: bool,
     ts: Vec<V::T>,
 }
@@ -40,6 +44,8 @@ where
             ydots: Vec::new(),
             ss: Vec::new(),
             sdots: Vec::new(),
+            ymids: Vec::new(),
+            smids: Vec::new(),
             record_sens: false,
             ts: Vec::new(),
         }
@@ -66,6 +72,8 @@ where
             ydots,
             ss: Vec::new(),
             sdots: Vec::new(),
+            ymids: Vec::new(),
+            smids: Vec::new(),
             record_sens: false,
             ts,
         }
@@ -133,6 +141,10 @@ where
                 result = Err(e);
                 break;
             }
+            result = self.push_mid(solver, solver.state().t);
+            if result.is_err() {
+                break;
+            }
             self.push(&solver.state());
         }
         self.truncate_to_samples();
@@ -156,6 +168,34 @@ where
         self.ts.push(state.t);
     }
 
+    /// Add the middle of the interval from the last sample to `t1`, the time of the next one, as
+    /// `solver` interpolates it in its last step. Call this before [Self::push] for each sample
+    /// after the first, or for none.
+    pub(crate) fn push_mid<'a, Eqn, Method>(
+        &mut self,
+        solver: &Method,
+        t1: V::T,
+    ) -> Result<(), DiffsolError>
+    where
+        Eqn: OdeEquations<V = V, T = V::T> + 'a,
+        Method: OdeSolverMethod<'a, Eqn>,
+    {
+        let i = self.ts.len() - 1;
+        let t = self.ts[i] + (t1 - self.ts[i]) * V::T::from_f64(0.5).unwrap();
+        let state = solver.state();
+        if i == self.ymids.len() {
+            self.ymids.push(state.y.clone());
+        }
+        solver.interpolate_inplace(t, &mut self.ymids[i])?;
+        if self.record_sens {
+            if i == self.smids.len() {
+                self.smids.push(state.s.clone());
+            }
+            solver.interpolate_sens_inplace(t, &mut self.smids[i])?;
+        }
+        Ok(())
+    }
+
     /// Free the stored vectors that are not samples.
     fn truncate_to_samples(&mut self) {
         let n = self.ts.len();
@@ -163,6 +203,8 @@ where
         self.ydots.truncate(n);
         self.ss.truncate(n);
         self.sdots.truncate(n);
+        self.ymids.truncate(n.saturating_sub(1));
+        self.smids.truncate(n.saturating_sub(1));
     }
 
     /// Take the samples out as an interpolator, and leave an empty interpolator with the same
@@ -185,7 +227,7 @@ where
 
     /// Interpolate the solution at a given time point.
     ///
-    /// Uses cubic Hermite interpolation to compute the solution value at time `t`.
+    /// Uses the Hermite interpolation of [Self] to compute the solution value at time `t`.
     ///
     /// # Arguments
     /// - `t`: The time at which to interpolate
@@ -195,7 +237,7 @@ where
     /// `Some(())` if the interpolation succeeded (t is within range), `None` if
     /// t is outside the range of stored time points.
     pub fn interpolate(&self, t: V::T, y: &mut V) -> Option<()> {
-        Self::hermite(&self.ts, &self.ys, &self.ydots, t, y)
+        Self::hermite(&self.ts, &self.ys, &self.ydots, &self.ymids, t, y)
     }
 
     /// Interpolate the forward sensitivities at a given time point, as [Self::interpolate].
@@ -207,11 +249,12 @@ where
         if !self.record_sens {
             return None;
         }
-        Self::hermite(&self.ts, &self.ss, &self.sdots, t, s)
+        Self::hermite(&self.ts, &self.ss, &self.sdots, &self.smids, t, s)
     }
 
-    /// The cubic Hermite interpolant of the values `us` with derivatives `fs` at the times `ts`.
-    fn hermite(ts: &[V::T], us: &[V], fs: &[V], t: V::T, y: &mut V) -> Option<()> {
+    /// The cubic Hermite interpolant of the values `us` with derivatives `fs` at the times `ts`, or
+    /// the quartic one that is also `mids` at the middle of each interval, if not empty.
+    fn hermite(ts: &[V::T], us: &[V], fs: &[V], mids: &[V], t: V::T, y: &mut V) -> Option<()> {
         if t < ts[0] || t > ts[ts.len() - 1] {
             return None;
         }
@@ -242,6 +285,21 @@ where
             let q = c_f0 * f0[i] + c_du * (u1[i] - u0[i]) + c_f1 * f1[i];
             *y = c_u0 * u0[i] + c_q * q + theta * u1[i];
         });
+        if let Some(mid) = mids.get(idx - 1) {
+            // add (4 theta (1 - theta))^2 (mid - p(1/2)), where
+            // p(1/2) = (u0 + u1) / 2 + h (f0 - f1) / 8
+            let half = V::T::from_f64(0.5).unwrap();
+            let h_8 = h * V::T::from_f64(0.125).unwrap();
+            let bump = V::T::from_f64(4.0).unwrap() * c_q;
+            let c_mid = bump * bump;
+            y.for_each_elem(
+                [u0, u1, f0, f1, mid],
+                move |y, [u0, u1, f0, f1, mid], _lane, i| {
+                    let p_mid = half * (u0[i] + u1[i]) + h_8 * (f0[i] - f1[i]);
+                    *y += c_mid * (mid[i] - p_mid);
+                },
+            );
+        }
         Some(())
     }
 }

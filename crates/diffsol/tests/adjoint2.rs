@@ -900,7 +900,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             integral::<LogisticResetMass>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          70        0     150       0     16      1      0      0     0    15     0     0     0     0
+        bdf          70        0     149       0     16      1      0      0     0    15     0     0     0     0
         tr_bdf2     247        0    1571       0     21      1      0      0     0    20     0     0     0     0
         esdirk34     66        0     778       0      8      1      0      0     0     7     0     0     0     0
         "###);
@@ -911,7 +911,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             integral::<LogisticDaeReset>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          74        0     161       0     18      1      0      0     0    17     0     0     0     0
+        bdf          74        0     160       0     18      1      0      0     0    17     0     0     0     0
         tr_bdf2     329        0    2051       0     24      1      0      0     0    23     0     0     0     0
         esdirk34     61        0     745       0      8      1      0      0     0     7     0     0     0     0
         "###);
