@@ -776,7 +776,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem_sens::<M>(1, false), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          54        0     115       0     14      1      0      0     0    13    57    65     2     0
+        bdf          54        0     114       0     13      1      0      0     0    12    57    64     2     0
         tr_bdf2      90        0     418       0     10      1      0      0     0     9   209   216     2     0
         esdirk34     33        0     236       0      6      1      0      0     0     5   119   122     1     0
         tsit45       10        0       0       0      0      0      0      0     0     0    62    61     0     0
@@ -791,7 +791,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem_diffsl::<M, LlvmModule>(false), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          54        0     115       0     14      1      0      0     0    13     0     0     0     0
+        bdf          54        0     114       0     13      1      0      0     0    12     0     0     0     0
         tr_bdf2      90        0     418       0     10      1      0      0     0     9     0     0     0     0
         esdirk34     33        0     236       0      6      1      0      0     0     5     0     0     0     0
         tsit45       10        0       0       0      0      0      0      0     0     0     0     0     0     0
@@ -803,7 +803,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             exponential_decay_with_algebraic_problem_sens::<M>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          36        0      73       0     12      1      0      0     0    11    43    58     5     0
+        bdf          36        0      73       0     11      1      0      0     0    10    43    58     5     0
         tr_bdf2      20        0      99       0      6      1      0      0     0     5    56    71     5     0
         esdirk34      8        0      61       0      5      1      0      0     0     4    37    52     5     0
         "###);
@@ -814,7 +814,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson_sens::<M>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         309        2    1139       5     82      1     19      1     2    59   530   690    23     0
+        bdf         309        2    1139       5     81      1     19      1     2    58   530   690    23     0
         tr_bdf2     288        0    3012       3     57      1      7      0     0    49  1551  1518    15     0
         esdirk34    242        0    3849      10     66      1     15      2     0    48  1942  1979    20     0
         "###);
@@ -825,7 +825,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson_ode::<M>(1), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         532        7    1904       0     95      1      3      0     7    84     0     0     0     0
+        bdf         532        7    1904       0     94      1      3      0     7    83     0     0     0     0
         tr_bdf2     776        8    6414       0    104      1      6      0     8    89     0     0     0     0
         esdirk34    481        2    7487       4     93      1      9      0     2    81     0     0     0     0
         "###);
@@ -850,7 +850,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (exponential_decay_with_shift_reset_problem::<M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          85       11     244       0     36      1      0      0    11    24   126   133     2     0
+        bdf          85       11     243       0     35      1      0      0    11    23   126   132     2     0
         tr_bdf2     103        0     479       0     12      1      0      0     0    11   243   253     3     0
         esdirk34     36        0     262       0      7      1      0      0     0     6   136   139     1     0
         tsit45       12        0       0       0      0      0      0      0     0     0    78    77     0     0

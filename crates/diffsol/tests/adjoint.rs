@@ -17,10 +17,10 @@ use diffsol::{
         checkpointing::CheckpointingPath, problem::OdeSolverSolution, OdeSolverStatistics,
     },
     AdjointOdeSolverMethod, AugmentedOdeSolverMethod, BdfMethod, Checkpointing, DefaultDenseMatrix,
-    DefaultSolver, ExplicitRkMethod, FaerLU, FaerMat, FaerSparseLU, FaerSparseMat, NalgebraLU,
-    NalgebraMat, OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeMethod, OdeMethodAdjoint,
-    OdeSolverConfig, OdeSolverMethod, OdeSolverProblem, OdeSolverState, OdeSolverStopReason, Op,
-    SegmentEnd, Solution, Vector, VectorRef,
+    DefaultSolver, ExplicitRkMethod, FaerLU, FaerMat, FaerSparseLU, FaerSparseMat, Matrix,
+    NalgebraLU, NalgebraMat, OdeEquationsImplicit, OdeEquationsImplicitAdjoint, OdeMethod,
+    OdeMethodAdjoint, OdeSolverConfig, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
+    OdeSolverStopReason, Op, SegmentEnd, Solution, Vector, VectorRef,
 };
 use diffsol_la::MatrixRef;
 
@@ -793,7 +793,6 @@ solver_tests! {
 
     mod faer_sparse<FaerSparseMat<f64>, FaerSparseLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_gradients(exponential_decay_problem_adjoint::<M>(1, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        #[ignore = "bug: AdjointRhs::new uses the sparsity of the outputs for a matrix with one column for each loss"]
         more_losses_than_outputs: check_loss(&mut exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         resets_batched: check_gradients(exponential_decay_with_time_reset_problem_adjoint::<M>(2), &T_EVAL, decay_out_with_time_reset, decay_out_with_time_reset_integral, FACTOR);
 
@@ -846,6 +845,27 @@ mod errors {
             adjoint.solve_adjoint_backwards_pass(&[], &[]),
             OdeSolverError::Other(e) if e.contains("integrate_out")
         );
+    }
+
+    #[test]
+    fn fewer_losses_than_integrated_outputs() {
+        fn check<M: Matrix<T = f64, V: DefaultDenseMatrix> + DefaultSolver>()
+        where
+            for<'b> &'b M::V: VectorRef<M::V>,
+            for<'b> &'b M: MatrixRef<M>,
+        {
+            let problem = exponential_decay_problem_adjoint::<M>(1, true, true).0;
+            assert!(problem.integrate_out && problem.eqn.nout() > 1);
+            let method = BdfMethod::<M::LS>::new();
+            let mut solver = method.solver(&problem).unwrap();
+            let (path, ..) = solver.solve_with_checkpointing(1.0, None).unwrap();
+            assert_solver_error!(
+                method.solver_adjoint(&problem, path, Some(solver), Some(1)),
+                OdeSolverError::Other(e) if e.contains("adjoint channels")
+            );
+        }
+        check::<NalgebraMat<f64>>();
+        check::<FaerSparseMat<f64>>();
     }
 
     #[test]
@@ -973,7 +993,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem_adjoint::<M>(1, true, true), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          98       15     123       0     35      1      0      0    15    19   170     2     1   128
+        bdf          98       15     122       0     34      1      0      0    15    18   170     2     1   127
         tr_bdf2     135        0     312       0     10      1      0      0     0     9   438     4     2   319
         esdirk34     37        0     134       0      7      1      0      0     0     6   212     2     1   137
         tsit45       12        0       0       0      0      0      0      0     0     0   119     0     0    73
@@ -985,7 +1005,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             exponential_decay_with_algebraic_problem_adjoint::<M>(true), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          79        8     100       0     28      1      0      0     8    19   158    15     5   119
+        bdf          79        8     100       0     27      1      0      0     8    18   158    15     5   119
         tr_bdf2      40        0      97       0      9      1      0      0     0     8   215    15     5   113
         esdirk34     25        0      90       0      7      1      0      0     0     6   181    15     5   106
         "###);
@@ -997,7 +1017,7 @@ mod statistics {
             exponential_decay_problem_adjoint::<M>(1, true, false),
             |method: &_, problem: &_, _: &_| run_data(method, problem, &T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          43        0      47       0     14      1      0      0     0    13   187     2     1   189
+        bdf          43        0      47       0     13      1      0      0     0    12   187     2     1   189
         tr_bdf2      46        0     110       0      8      1      0      0     0     7   207     2     1   130
         esdirk34     19        1      75       0      9      1      0      0     1     7   179     2     1   167
         tsit45        9        0       0       0      0      0      0      0     0     0   124     0     0    84
@@ -1010,7 +1030,7 @@ mod statistics {
             exponential_decay_with_algebraic_problem_adjoint::<M>(false),
             |method: &_, problem: &_, _: &_| run_data(method, problem, &T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          47        0      52       0     15      1      0      0     0    14   162    15     5   198
+        bdf          47        0      52       0     14      1      0      0     0    13   162    15     5   198
         tr_bdf2      49        0     117       0     10      1      0      0     0     9   208    15     5   162
         esdirk34     18        1      74       0     10      1      0      0     1     8   188    15     5   193
         "###);
@@ -1022,7 +1042,7 @@ mod statistics {
             robertson_adjoint::<M>(),
             |method: &_, problem: &_, _: &_| run_data(method, problem, &ROBERTSON_T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         118        1     211       6     38      1      6      0     1    30  1129    33    11  1537
+        bdf         118        1     211       6     37      1      6      0     1    29  1129    33    11  1537
         tr_bdf2     105        0     538       4     24      1      4      0     0    19  1499    27     9  1700
         esdirk34     90        0     626       8     30      1      6      2     0    21  1985    33    11  2305
         "###);
@@ -1035,7 +1055,7 @@ mod statistics {
             (logistic::<LogisticReset, M>(), ()),
             |method: &_, problem: &_, _: &_| run_data(method, problem, &LOGISTIC_T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         147       23     237       0     63      4      0      0    23    36     0     0     0     0
+        bdf         147       23     237       0     62      4      0      0    23    35     0     0     0     0
         tr_bdf2     296        5    1114       0     29      4      0      0     5    20     0     0     0     0
         esdirk34     75        1     588       0     11      4      0      0     1     6     0     0     0     0
         tsit45       23        4       0       0      0      0      0      0     0     0     0     0     0     0

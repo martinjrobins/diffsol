@@ -2,8 +2,8 @@ use num_traits::FromPrimitive;
 use std::{cell::RefCell, rc::Rc};
 
 use crate::{
-    error::DiffsolError, vector::Vector, Adjoint2Equations, AdjointContext, AdjointEquations,
-    BacktrackingLineSearch, Bdf, BdfMethod, BdfState, CheckpointingPath, Context,
+    error::DiffsolError, ode_solver_error, vector::Vector, Adjoint2Equations, AdjointContext,
+    AdjointEquations, BacktrackingLineSearch, Bdf, BdfMethod, BdfState, CheckpointingPath, Context,
     DefaultDenseMatrix, ExplicitRk, ExplicitRkMethod, LinearSolver, MatrixRef, OdeEquations,
     OdeEquationsAdjoint, OdeEquationsImplicit, OdeEquationsImplicitAdjoint,
     OdeEquationsImplicitHessian, OdeEquationsImplicitSecondOrderAdjoint, OdeEquationsImplicitSens,
@@ -643,6 +643,17 @@ where
         nout_override: Option<usize>,
     ) -> Result<AdjointEquations<'a, Eqn, S>, DiffsolError> {
         let nout = nout_override.unwrap_or_else(|| self.eqn.nout());
+        // channel `i` has the integral of output `i`
+        if self.integrate_out && self.eqn.out().is_some() && nout < self.eqn.nout() {
+            return Err(ode_solver_error!(
+                Other,
+                format!(
+                    "{nout} adjoint channels are too few for the integrals of {} outputs: \
+                     increase nout_override, or set integrate_out to false",
+                    self.eqn.nout()
+                )
+            ));
+        }
         // the adjoint state holds one channel per output in its batch lanes
         let aug_ctx = self
             .context()

@@ -728,16 +728,7 @@ solver_tests! {
         model_index_dae: staged::check_model_index(model_index::DAE, model_index::TO_FIXED_TIME, None);
         #[cfg(feature = "diffsl-llvm")]
         model_index_dae_stops_on_root: staged::check_model_index(model_index::DAE, model_index::TO_STOP, Some(model_index::STOP_ROOT));
-    }
-
-    #[cfg(feature = "diffsl-llvm")]
-    mod nalgebra_sdirk<NalgebraMat<f64>, NalgebraLU<f64>> for [tr_bdf2, esdirk34] {
-        model_index_dae_tensor: staged::check_model_index(model_index::DAE_TENSOR, model_index::TO_STOP, Some(model_index::STOP_ROOT));
-    }
-
-    #[cfg(feature = "diffsl-llvm")]
-    mod nalgebra_bdf<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf] {
-        #[ignore = "bug: too many error test failures in the backward pass with a replay of the forward solve"]
+        #[cfg(feature = "diffsl-llvm")]
         model_index_dae_tensor: staged::check_model_index(model_index::DAE_TENSOR, model_index::TO_STOP, Some(model_index::STOP_ROOT));
     }
 
@@ -898,7 +889,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             integral::<Logistic>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         108       11     316       0     30      1      0      0    11    18     0     0     0     0
+        bdf         108       11     314       0     29      1      0      0    11    17     0     0     0     0
         tr_bdf2     258        0    1806       0     19      1      0      0     0    18     0     0     0     0
         esdirk34     61        0     767       0      6      1      0      0     0     5     0     0     0     0
         tsit45       11        0       0       0      0      0      0      0     0     0     0     0     0     0
@@ -910,7 +901,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             integral::<LogisticResetMass>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         133       10     360       0     32      1      0      0    10    21     0     0     0     0
+        bdf         133       10     360       0     31      1      0      0    10    20     0     0     0     0
         tr_bdf2     247        0    1571       0     21      1      0      0     0    20     0     0     0     0
         esdirk34     66        0     778       0      8      1      0      0     0     7     0     0     0     0
         "###);
@@ -921,7 +912,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             integral::<LogisticDaeReset>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         141       21     443       0     47      1      0      0    21    25     0     0     0     0
+        bdf         141       21     443       0     46      1      0      0    21    24     0     0     0     0
         tr_bdf2     329        0    2051       0     24      1      0      0     0    23     0     0     0     0
         esdirk34     61        0     745       0      8      1      0      0     0     7     0     0     0     0
         "###);

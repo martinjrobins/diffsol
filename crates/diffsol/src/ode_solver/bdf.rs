@@ -457,6 +457,9 @@ where
         let mut vjp_convergence = derivative_convergence;
         vjp_convergence.set_transient_updates(1);
 
+        // this can change the order, which the Newton matrix depends on
+        state.set_problem(problem)?;
+
         let op = if integrate_main_eqn {
             // setup linear solver for first step
             let mut bdf_callable = BdfCallable::new(&problem.eqn, problem.context().clone());
@@ -467,8 +470,6 @@ where
         } else {
             None
         };
-
-        state.set_problem(problem)?;
 
         let ctx = problem.eqn.context();
         let root_finder = if integrate_main_eqn {
@@ -498,6 +499,10 @@ where
 
         // init U matrix (deps only on order so need to update whenever order changes)
         let u = Self::_compute_r(state.order, Eqn::T::one());
+
+        // the first Newton matrix is for this step size, as after a checkpoint
+        let mut jacobian_update = JacobianUpdate::new(options);
+        jacobian_update.update_rhs_jacobian(state.h * alpha[state.order]);
 
         Ok(Self {
             convergence,
@@ -537,7 +542,7 @@ where
             state,
             tstop: None,
             root_finder,
-            jacobian_update: JacobianUpdate::new(&problem.ode_options),
+            jacobian_update,
             jacobian_check_pending: false,
             config,
         })
@@ -2424,7 +2429,7 @@ mod test {
             exponential_decay_problem_sens,
         },
         AdjointOdeSolverMethod, MatrixCommon, NalgebraLU, OdeBuilder, OdeEquations,
-        OdeSolverConfig, OdeSolverMethod, OdeSolverStopReason, Vector,
+        OdeSolverConfig, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Vector,
     };
 
     type M = NalgebraMat<f64>;
@@ -2531,6 +2536,39 @@ mod test {
                 .state()
                 .s
                 .assert_eq_norm(plain.state().s, &tol, 1e-6, 1.0);
+        }
+    }
+
+    /// A new solver from a changed state (for example after a reset) makes the same steps as a
+    /// replay from its first checkpoint, so its first Newton matrix is for order one, and not for
+    /// the order before the change.
+    #[test]
+    fn bdf_new_solver_from_changed_state_steps_as_replay() {
+        for tol in [1e-4, 1e-6, 1e-8, 1e-10] {
+            let mut problem = ad_test_problem_for_sens::<M>(true, None);
+            problem.rtol = tol;
+            problem.atol.fill(tol);
+            let mut solver = problem.bdf_sens::<LS>().unwrap();
+            while solver.order() < 3 {
+                solver.step().unwrap();
+            }
+            let mut state = solver.into_state();
+            // this marks the differences as out of date. The step size is small, so that the first
+            // step is accepted: a failed one makes a new Newton matrix
+            *state.as_mut().h *= 1e-3;
+            let mut solver = problem.bdf_solver_sens::<LS>(state).unwrap();
+            let mut replay = problem.bdf_sens::<LS>().unwrap();
+            replay.set_state(solver.state_clone());
+            for step in 0..20 {
+                solver.step().unwrap();
+                replay.step().unwrap();
+                let (a, b) = (solver.state(), replay.state());
+                let what = format!("step {step}, tolerance {tol}");
+                assert_eq!(a.t, b.t, "{what}");
+                assert_eq!(a.y.clone_as_vec(), b.y.clone_as_vec(), "{what}");
+                assert_eq!(a.s.clone_as_vec(), b.s.clone_as_vec(), "{what}");
+            }
+            assert_eq!(solver.get_statistics().number_of_nonlinear_solver_fails, 0);
         }
     }
 

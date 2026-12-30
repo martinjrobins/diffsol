@@ -1189,7 +1189,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<Logistic, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          82        1     109       0     31      1      0      0     1    29     0     0     0     0
+        bdf          82        1     109       0     30      1      0      0     1    28     0     0     0     0
         tr_bdf2     280        3    1050       0     48      1      0      0     3    44     0     0     0     0
         esdirk34     75        1     595       0     18      1      0      0     1    16     0     0     0     0
         tsit45       22        1       0       0      0      0      0      0     0     0     0     0     0     0
@@ -1201,7 +1201,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<LogisticReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         147       23     243       0     93      1      0      0    23    69     0     0     0     0
+        bdf         147       23     243       0     92      1      0      0    23    68     0     0     0     0
         tr_bdf2     297        7    1159       0     58      1      0      0     7    50     0     0     0     0
         esdirk34     74        3     616       0     21      1      0      0     3    17     0     0     0     0
         tsit45       23        4       0       0      0      0      0      0     0     0     0     0     0     0
@@ -1213,7 +1213,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             (logistic::<LogisticDaeReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         186       21     297       0    104      1      2      0    21    80     0     0     0     0
+        bdf         186       21     297       0    103      1      2      0    21    79     0     0     0     0
         tr_bdf2     354        3    2000       0     67      1      1      0     3    62     0     0     0     0
         esdirk34     87        0    1157       4     28      1      3      1     0    23     0     0     0     0
         "###);
