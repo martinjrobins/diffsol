@@ -1870,13 +1870,13 @@ where
 
                 // update statistics
                 self.statistics.number_of_error_test_failures += 1;
-                if self.statistics.number_of_error_test_failures - old_num_error_test_failures
-                    >= self.config.maximum_error_test_failures
-                {
+                let num_failures =
+                    self.statistics.number_of_error_test_failures - old_num_error_test_failures;
+                if num_failures >= self.config.maximum_error_test_failures {
                     return Err(DiffsolError::from(
                         OdeSolverError::TooManyErrorTestFailures {
                             time: self.state.t.to_f64().unwrap(),
-                            num_failures: self.statistics.number_of_error_test_failures,
+                            num_failures,
                         },
                     ));
                 }

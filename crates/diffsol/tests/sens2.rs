@@ -25,7 +25,7 @@ use diffsol_la::MatrixRef;
 /// The error of the first-order sensitivities that is permitted, as in the tests of them.
 const SENS_FACTOR: f64 = 2500.0;
 /// As [SENS_FACTOR], for the second-order sensitivities, which are not in the error control. The
-/// largest error is that of tr_bdf2 after three resets (7450), a relative error of 1e-4.
+/// largest error is that of tr_bdf2 after three resets (8380), a relative error of 1e-4.
 const SENS2_FACTOR: f64 = 10000.0;
 
 /// The columns of a dense solve at `t_eval`: the solution, and the first- and second-order

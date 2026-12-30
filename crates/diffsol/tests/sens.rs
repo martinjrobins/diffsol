@@ -67,7 +67,7 @@ const T_EVAL: [f64; 7] = [0.0, 1.0, 3.5, 5.5, 7.0, 8.0, 10.0];
 /// As [FACTOR], after resets.
 const RESETS_FACTOR: f64 = 100.0;
 /// As [RESETS_FACTOR], for the logistic models: the solution grows after each reset, and the
-/// tolerances are 1e-8. The largest error is that of tr_bdf2 (2050), which has the lowest order.
+/// tolerances are 1e-8. The largest error is that of tr_bdf2 (2130), which has the lowest order.
 const GROWTH_FACTOR: f64 = 2500.0;
 /// As [FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (46).
 const SOLVES_FACTOR: f64 = 60.0;
