@@ -57,8 +57,25 @@ pub fn gradient(mut f: impl FnMut(&[f64]) -> f64, p: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// The second derivative of `f` at `p` along `dir1` and `dir2`, by central differences with one
-/// step of Richardson extrapolation: the higher derivatives through the resets are large.
+/// One step of Richardson extrapolation of the central differences `difference(h)`.
+fn extrapolate(mut difference: impl FnMut(f64) -> Vec<f64>, h: f64) -> Vec<f64> {
+    let (coarse, fine) = (difference(h), difference(0.5 * h));
+    let extrapolated = fine.iter().zip(&coarse).map(|(f, c)| (4.0 * f - c) / 3.0);
+    extrapolated.collect()
+}
+
+/// As [derivative], for an `f` that solves the model. The extrapolation permits a large `h`, so the
+/// error of the solves has a small effect.
+pub fn derivative_of_solve(
+    mut f: impl FnMut(&[f64]) -> Vec<f64>,
+    p: &[f64],
+    dir: &[f64],
+) -> Vec<f64> {
+    extrapolate(|h| derivative(&mut f, p, dir, h), 1e-3)
+}
+
+/// The second derivative of `f` at `p` along `dir1` and `dir2`, by central differences with
+/// extrapolation: the higher derivatives through the resets are large.
 pub fn second_derivative(
     f: impl Fn(&[f64]) -> Vec<f64>,
     p: &[f64],
@@ -66,10 +83,10 @@ pub fn second_derivative(
     dir2: &[f64],
     h: f64,
 ) -> Vec<f64> {
-    let second = |h| derivative(|p| derivative(&f, p, dir1, h), p, dir2, h);
-    let (coarse, fine) = (second(h), second(0.5 * h));
-    let extrapolated = fine.iter().zip(&coarse).map(|(f, c)| (4.0 * f - c) / 3.0);
-    extrapolated.collect()
+    extrapolate(
+        |h| derivative(|p| derivative(&f, p, dir1, h), p, dir2, h),
+        h,
+    )
 }
 
 /// The parameters of the [LogisticReset] models. Their resets are at t = 0.605, 1.222 and 1.827.

@@ -26,12 +26,12 @@ use diffsol_la::MatrixRef;
 
 /// The error that is permitted for the decay models: the backward solve adds its error to that of
 /// the forward solve. The largest error is that of tr_bdf2 (22).
-const FACTOR: f64 = 30.0;
+const FACTOR: Limit = Limit::new(30.0, 20.0);
 /// As [FACTOR], for the models with resets, with tolerances of 1e-8. The largest error is that of
-/// tr_bdf2 (255).
-const GROWTH_FACTOR: f64 = 400.0;
+/// tr_bdf2 (196).
+const GROWTH_FACTOR: Limit = Limit::new(300.0, 60.0);
 /// As [FACTOR], for [check_against_solves].
-const SOLVES_FACTOR: f64 = 60.0;
+const SOLVES_FACTOR: Limit = Limit::new(60.0, 30.0);
 
 // ---------------------------------------------------------------------------------------------
 // Closed-form solutions of the exponential decay models, for `p = (k, y0)`
@@ -126,7 +126,7 @@ fn check_loss<Eqn, Method>(
     t_eval: &[f64],
     out: impl Fn(&[f64], f64) -> Vec<f64>,
     integral: impl Fn(&[f64], f64) -> Vec<f64>,
-    factor: f64,
+    factor: Limit,
 ) where
     Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodAdjoint<Eqn>,
@@ -154,7 +154,7 @@ fn check_gradients<Eqn, Method>(
     t_eval: &[f64],
     out: impl Fn(&[f64], f64) -> Vec<f64>,
     integral: impl Fn(&[f64], f64) -> Vec<f64>,
-    factor: f64,
+    factor: Limit,
 ) where
     Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodAdjoint<Eqn>,
@@ -517,7 +517,7 @@ fn check_many_data_points<Eqn, Method>(
     let actual = backward(method, &problem, path, Some(solver), &t_eval, loss);
     let expected = exact_gradients(&problem, &t_eval, loss, 9.0, &out, &out);
     // BDF starts again at order 1 at each data point
-    const RESTARTS_FACTOR: f64 = 100.0;
+    const RESTARTS_FACTOR: f64 = 80.0;
     assert_gradients(&problem, "data", &actual, &expected, RESTARTS_FACTOR);
 }
 
@@ -551,7 +551,7 @@ mod staged {
         model_index::{restart, Eqn, Problem, P, STOP_ROOT},
         *,
     };
-    use diffsol::{OdeEquations, SdirkMethod};
+    use diffsol::OdeEquations;
 
     type LS = NalgebraLU<f64>;
 
@@ -662,7 +662,7 @@ mod staged {
     }
 
     /// All the functions of the model `code` use the model index. The solve has two resets, and
-    /// stops at `end`. The reference is differences of accurate ESDIRK34 solves.
+    /// stops at `end`. The reference is differences of accurate tsit45 solves.
     pub fn check_model_index<Method: OdeMethodAdjoint<Eqn>>(
         method: &Method,
         code: &str,
@@ -671,11 +671,16 @@ mod staged {
     ) {
         const LOSSES: [Loss; 2] = [Loss::Data, Loss::Integral];
         let expected: [Vec<f64>; 2] = shared(format!("{code} {t_eval:?}"), || {
-            let esdirk34 = SdirkMethod::<LS, _>::esdirk34();
-            let mut accurate = model_index::problem(code, &P, 1e-10);
+            let tsit45 = ExplicitRkMethod::tsit45();
+            let mut accurate = model_index::problem(model_index::explicit(code), &P, 1e-12);
             LOSSES.map(|loss| {
                 accurate.integrate_out = loss.has_integral();
-                gradient(|p| forward(&esdirk34, &mut accurate, p, t_eval, loss).0, &P)
+                let mut loss_at =
+                    |p: &[f64]| vec![forward(&tsit45, &mut accurate, p, t_eval, loss).0];
+                let directions = (0..P.len()).map(|k| unit(P.len(), k));
+                directions
+                    .flat_map(|dir| derivative_of_solve(&mut loss_at, &P, &dir))
+                    .collect()
             })
         });
         let mut problem = model_index::problem(code, &P, 1e-8);
@@ -723,7 +728,7 @@ solver_tests! {
     mod nalgebra<NalgebraMat<f64>, NalgebraLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_gradients(exponential_decay_problem_adjoint::<M>(1, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         more_losses_than_outputs: check_loss(&mut exponential_decay_problem_adjoint::<M>(1, true, true).0, Loss::MoreThanOutputs, &T_EVAL, decay_out, decay_out_integral, FACTOR);
-        solve_without_error_control: check_gradients(exponential_decay_problem_adjoint::<M>(1, false, true).0, &T_EVAL, decay_out, decay_out_integral, 100.0);
+        solve_without_error_control: check_gradients(exponential_decay_problem_adjoint::<M>(1, false, true).0, &T_EVAL, decay_out, decay_out_integral, Limit::new(100.0, 40.0));
         solve_batched: check_gradients(exponential_decay_problem_adjoint::<M>(2, true, true).0, &T_EVAL, decay_out, decay_out_integral, FACTOR);
         nonlinear: check_logistic(logistic::<Logistic, M>());
         against_solves: check_against_solves(ad_test_problem::<M>(AD_TEST_P, false, 1e-8), ad_test_problem::<Dense>(AD_TEST_P, false, 1e-8), &[0.5, 2.0, 5.0]);
@@ -1033,7 +1038,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem_adjoint::<M>(1, true, true), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          48        0      55       0     12      1      0      0     0    11   105     2     1    58
+        bdf          49        0      56       0     12      1      0      0     0    11   106     2     1    59
         tr_bdf2     135        0     312       0     10      1      0      0     0     9   438     4     2   319
         esdirk34     37        0     134       0      7      1      0      0     0     6   212     2     1   137
         tsit45       12        0       0       0      0      0      0      0     0     0   119     0     0    73
@@ -1082,8 +1087,8 @@ mod statistics {
             robertson_adjoint::<M>(),
             |method: &_, problem: &_, _: &_| run_data(method, problem, &ROBERTSON_T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         118        1     211       6     37      1      6      0     1    29   881    33    11  1086
-        tr_bdf2     105        0     538       4     24      1      4      0     0    19  1350    27     9  1453
+        bdf         118        1     211       6     37      1      6      0     1    29   923    33    11  1142
+        tr_bdf2     105        0     538       4     24      1      4      0     0    19  1363    27     9  1471
         esdirk34     90        0     626       8     30      1      6      2     0    21  1579    33    11  1787
         "###);
     }

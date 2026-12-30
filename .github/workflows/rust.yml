@@ -33,6 +33,9 @@ jobs:
     name: ${{ matrix.basename }} - ${{ matrix.os }} - ${{ matrix.toolchain }}
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
+    env:
+      # solver statistics depend on the roundoff of the platform, so only Linux checks the snapshots
+      INSTA_FORCE_PASS: ${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}
     strategy:
         matrix:
           book:

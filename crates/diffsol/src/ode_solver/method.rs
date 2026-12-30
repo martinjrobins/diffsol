@@ -817,13 +817,21 @@ where
         self.checkpointers
     }
 
-    fn record_sample(&mut self, solver: &Method) {
+    /// Record the middle of the last step of `solver`, which ends at `t1`: its end, or a root in
+    /// it, before [OdeSolverMethod::state_mut_back] moves the state there.
+    fn record_mid(&mut self, solver: &Method, t1: Eqn::T) -> Result<(), DiffsolError> {
+        self.samples.push_mid(solver, t1)
+    }
+
+    fn record_sample(&mut self, solver: &Method) -> Result<(), DiffsolError> {
+        self.record_mid(solver, solver.state().t)?;
         self.samples.push(&solver.state());
+        Ok(())
     }
 
     fn reset_samples_from_current(&mut self, solver: &Method) {
         self.samples.clear();
-        self.record_sample(solver);
+        self.samples.push(&solver.state());
     }
 
     /// Start the segment after a reset, from the current state.
@@ -841,8 +849,9 @@ where
         self.reset_samples_from_current(solver);
     }
 
+    /// Record the last state of a segment, after [Self::record_mid].
     fn record_terminal_state(&mut self, solver: &Method) {
-        self.record_sample(solver);
+        self.samples.push(&solver.state());
         self.checkpoints.push(solver.state_clone());
     }
 
@@ -859,9 +868,11 @@ where
         self.checkpointers.push(checkpointer);
     }
 
-    fn finish_terminal_segment(&mut self, solver: &Method) {
+    fn finish_terminal_segment(&mut self, solver: &Method) -> Result<(), DiffsolError> {
+        self.record_mid(solver, solver.state().t)?;
         self.record_terminal_state(solver);
         self.finish_segment(SegmentEnd::Time);
+        Ok(())
     }
 }
 
@@ -996,7 +1007,7 @@ where
         match stop_reason {
             OdeSolverStopReason::InternalTimestep => {
                 if let Some(checkpointing) = checkpointing.as_mut() {
-                    checkpointing.record_sample(&*s);
+                    checkpointing.record_sample(&*s)?;
                     nsteps += 1;
                     if nsteps > max_steps_between_checkpoints {
                         checkpointing.checkpoint_and_restart_samples(s);
@@ -1025,6 +1036,9 @@ where
                 {
                     dense_write_out(s, ret, t_eval[col], col, tmp_nout, tmp_nstates)?;
                     col += 1;
+                }
+                if let Some(checkpointing) = checkpointing.as_mut() {
+                    checkpointing.record_mid(&*s, t_root)?;
                 }
                 s.state_mut_back(t_root)?;
                 if let Some(checkpointing) = checkpointing.as_mut() {
@@ -1069,7 +1083,7 @@ where
             }
         }
     } else if let Some(checkpointing) = checkpointing.as_mut() {
-        checkpointing.finish_terminal_segment(&*s);
+        checkpointing.finish_terminal_segment(&*s)?;
     }
     Ok((
         stop_reason,
@@ -1171,7 +1185,7 @@ where
             OdeSolverStopReason::InternalTimestep => {
                 write_out(s, ret_y, ret_t, tmp_nout);
                 if let Some(checkpointing) = checkpointing.as_mut() {
-                    checkpointing.record_sample(&*s);
+                    checkpointing.record_sample(&*s)?;
                     nsteps += 1;
                     if nsteps > max_steps_between_checkpoints {
                         checkpointing.checkpoint_and_restart_samples(s);
@@ -1184,6 +1198,9 @@ where
                 break OdeSolverStopReason::TstopReached;
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
+                if let Some(checkpointing) = checkpointing.as_mut() {
+                    checkpointing.record_mid(&*s, t_root)?;
+                }
                 s.state_mut_back(t_root)?;
                 if let Some(checkpointing) = checkpointing.as_mut() {
                     checkpointing.record_terminal_state(&*s);
@@ -1221,7 +1238,7 @@ where
     };
     if !matches!(stop_reason, OdeSolverStopReason::RootFound(_, _)) {
         if let Some(checkpointing) = checkpointing.as_mut() {
-            checkpointing.finish_terminal_segment(&*s);
+            checkpointing.finish_terminal_segment(&*s)?;
         }
     }
     Ok((

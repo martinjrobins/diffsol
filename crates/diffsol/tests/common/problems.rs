@@ -129,6 +129,38 @@ pub mod model_index {
         out_i { k_i[N] * z + 0.1 * q * y * y }
     ";
 
+    /// [DAE] with no algebraic state. The reset uses `z` from before the reset, so from `N - 1`.
+    const DAE_EXPLICIT: &str = "
+        in_i { p0 = 1.0, p1 = 0.9, p2 = 0.8, q = 0.5 }
+        u_i { y = 1 }
+        z { y + 0.1 * q * in_i[N] * y * y }
+        F_i { in_i[N] * y * (1 - 0.05 * z) }
+        stop_i { 1, z - 2 * in_i[N], z - 3.5 * in_i[N], z - 6 * in_i[N] }
+        reset_i { y * (1 + 0.1 * in_i[N]) + 0.05 * q * t + 0.01 * (y + 0.1 * q * in_i[N - 1] * y * y) }
+        out_i { in_i[N] * z + 0.1 * q * y * y }
+    ";
+
+    /// As [DAE_EXPLICIT], for [DAE_TENSOR].
+    const DAE_TENSOR_EXPLICIT: &str = "
+        in_i { p0 = 1.0, p1 = 0.9, p2 = 0.8, q = 0.5 }
+        k_i { p0 * (1 + 0.1 * q), p1 * p1, p2 + 0.1 * q * q }
+        u_i { y = 1 }
+        z { y + 0.1 * q * k_i[N] * y * y }
+        F_i { k_i[N] * y * (1 - 0.05 * z) }
+        stop_i { 1, z - 2 * k_i[N], z - 3.5 * k_i[N], z - 6 * k_i[N] }
+        reset_i { y * (1 + 0.1 * k_i[N]) + 0.05 * q * t + 0.01 * (y + 0.1 * q * k_i[N - 1] * y * y) }
+        out_i { k_i[N] * z + 0.1 * q * y * y }
+    ";
+
+    /// The model `code` with no algebraic state, for accurate reference solves with tsit45.
+    pub fn explicit(code: &str) -> &str {
+        match code {
+            DAE => DAE_EXPLICIT,
+            DAE_TENSOR => DAE_TENSOR_EXPLICIT,
+            _ => code,
+        }
+    }
+
     /// The parameters of the models.
     pub const P: [f64; 4] = [1.0, 0.9, 0.8, 0.5];
     /// The root where the solve stops, with no reset.

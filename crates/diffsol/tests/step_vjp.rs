@@ -28,10 +28,10 @@ use diffsol_la::MatrixRef;
 /// (6).
 const DENSE_FACTOR: f64 = 10.0;
 /// As [DENSE_FACTOR], if the sensitivities change the steps: a solve for them that fails makes the
-/// step smaller. The largest error is that of esdirk34 (65).
-const OTHER_STEPS_FACTOR: f64 = 100.0;
+/// step smaller. The largest error is that of esdirk34 (38).
+const OTHER_STEPS_FACTOR: f64 = 60.0;
 /// As [OTHER_STEPS_FACTOR], for staged solves. The largest error is that of tr_bdf2 (540).
-const STAGED_FACTOR: f64 = 800.0;
+const STAGED_FACTOR: Limit = Limit::new(800.0, 250.0);
 /// As [FACTOR], for a cotangent that is pulled back through all the steps to t = 5.
 const TRAJECTORY_FACTOR: f64 = 20.0;
 
