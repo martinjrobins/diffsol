@@ -21,7 +21,7 @@ use diffsol::{
 
 /// The error that is permitted for staged solves, which can have other steps. The largest error is
 /// that of tr_bdf2 (690).
-const STAGED_FACTOR: f64 = 1000.0;
+const STAGED_FACTOR: Limit = Limit::new(1000.0, 400.0);
 
 /// `problem` with only the states in the error control, and accurate Newton solves. The iteration
 /// limit is one that no derivative solve reaches: a failed one updates the Newton matrix, and the

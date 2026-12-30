@@ -21,13 +21,13 @@ use diffsol::{
 use diffsol_la::MatrixRef;
 
 /// The error of the gradients that is permitted. The tolerances are 1e-8. The largest
-/// error is that of tr_bdf2 (213).
-const GRADIENT_FACTOR: f64 = 300.0;
+/// error is that of tr_bdf2 (175).
+const GRADIENT_FACTOR: Limit = Limit::new(250.0, 30.0);
 /// As [GRADIENT_FACTOR], for the Hessian-vector products, which are not in the error control. The
 /// largest error is that of tr_bdf2 (2650), a relative error of 3e-5.
-const HESSIAN_FACTOR: f64 = 4000.0;
-/// As [HESSIAN_FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (1260).
-const SOLVES_FACTOR: f64 = 2000.0;
+const HESSIAN_FACTOR: Limit = Limit::new(4000.0, 1200.0);
+/// As [HESSIAN_FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (1190).
+const SOLVES_FACTOR: Limit = Limit::new(2000.0, 500.0);
 
 // ---------------------------------------------------------------------------------------------
 // Checks
@@ -132,7 +132,7 @@ fn assert_derivatives<Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64>>(
     what: &str,
     actual: &Derivatives<Eqn::V>,
     expected: &Derivatives<Vec<f64>>,
-    factors: (f64, f64),
+    factors: (Limit, Limit),
 ) {
     assert_gradients(
         problem,
@@ -150,7 +150,7 @@ fn assert_derivatives<Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64>>(
     }
 }
 
-const FACTORS: (f64, f64) = (GRADIENT_FACTOR, HESSIAN_FACTOR);
+const FACTORS: (Limit, Limit) = (GRADIENT_FACTOR, HESSIAN_FACTOR);
 
 /// The derivatives of `loss` after a solve, which applies the resets or stops at the root, and is
 /// dense if the loss has data, with all the steps in memory, and with a solver that makes them again from the checkpoints.
@@ -248,7 +248,13 @@ fn check_stop_column<D, Method>(
     let expected = to_vecs(solve(&STOP_T_EVAL));
     for t_eval in [vec![0.2, 0.4, path[0].end_t()], vec![0.2, 0.4, 2.0, 3.0]] {
         let what = format!("{t_eval:?}");
-        assert_derivatives(&problem, &what, &solve(&t_eval), &expected, (1e-3, 1e-3));
+        assert_derivatives(
+            &problem,
+            &what,
+            &solve(&t_eval),
+            &expected,
+            (1e-3.into(), 1e-3.into()),
+        );
     }
 
     let t_eval = &STOP_T_EVAL[..2];
@@ -456,7 +462,7 @@ mod staged {
         model_index::{restart, Eqn, Problem, DIRECTION, P, STOP_ROOT},
         *,
     };
-    use diffsol::{OdeEquations, Op, SdirkMethod};
+    use diffsol::{OdeEquations, Op};
 
     type LS = NalgebraLU<f64>;
 
@@ -594,7 +600,7 @@ mod staged {
     }
 
     /// All the functions of the model `code` use the model index. The solve has two resets, and
-    /// stops at `end`. The reference is differences of accurate ESDIRK34 solves: of the losses for
+    /// stops at `end`. The reference is differences of accurate tsit45 solves: of the losses for
     /// the gradient, and of the gradients for the Hessian-vector product.
     pub fn check_model_index<Method: OdeMethodSens<Eqn> + OdeMethodAdjoint2<Eqn>>(
         method: &Method,
@@ -604,19 +610,21 @@ mod staged {
     ) {
         const LOSSES: [Loss; 2] = [Loss::Data, Loss::Integral];
         let expected: [[Vec<f64>; 2]; 2] = shared(format!("{code} {t_eval:?}"), || {
-            let esdirk34 = SdirkMethod::<LS, _>::esdirk34();
-            let mut accurate = problem(code, &P, &DIRECTION, 1e-10);
+            let tsit45 = ExplicitRkMethod::tsit45();
+            let mut accurate = problem(model_index::explicit(code), &P, &DIRECTION, 1e-12);
             LOSSES.map(|loss| {
                 accurate.integrate_out = loss.has_integral();
-                let gradient = gradient(
-                    |p| forward(&esdirk34, &mut accurate, p, t_eval, loss).loss,
-                    &P,
-                );
+                let mut loss_at =
+                    |p: &[f64]| vec![forward(&tsit45, &mut accurate, p, t_eval, loss).loss];
+                let directions = (0..P.len()).map(|k| unit(P.len(), k));
+                let gradient = directions
+                    .flat_map(|dir| derivative_of_solve(&mut loss_at, &P, &dir))
+                    .collect();
                 let gradient_at = |p: &[f64]| {
-                    let forward = forward(&esdirk34, &mut accurate, p, t_eval, loss);
-                    to_vec(&backward(&esdirk34, &mut accurate, forward, loss).gradients[0])
+                    let forward = forward(&tsit45, &mut accurate, p, t_eval, loss);
+                    to_vec(&backward(&tsit45, &mut accurate, forward, loss).gradients[0])
                 };
-                let product = derivative(gradient_at, &P, &DIRECTION, 1e-4);
+                let product = derivative_of_solve(gradient_at, &P, &DIRECTION);
                 [gradient, product]
             })
         });

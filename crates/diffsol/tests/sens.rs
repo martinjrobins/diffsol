@@ -65,12 +65,12 @@ const T_EVAL: [f64; 7] = [0.0, 1.0, 3.5, 5.5, 7.0, 8.0, 10.0];
 // ---------------------------------------------------------------------------------------------
 
 /// As [FACTOR], after resets.
-const RESETS_FACTOR: f64 = 100.0;
+const RESETS_FACTOR: Limit = Limit::new(30.0, 15.0);
 /// As [RESETS_FACTOR], for the logistic models, with tolerances of 1e-8. The largest error is that
 /// of tr_bdf2 (490), which has the lowest order.
-const GROWTH_FACTOR: f64 = 700.0;
+const GROWTH_FACTOR: Limit = Limit::new(700.0, 60.0);
 /// As [FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (47).
-const SOLVES_FACTOR: f64 = 60.0;
+const SOLVES_FACTOR: Limit = Limit::new(60.0, 20.0);
 
 /// The columns of a dense solve at `t_eval`: the solution, and the sensitivities in each
 /// direction. `exact(p, t)` is the solution of one lane.
@@ -81,7 +81,7 @@ fn assert_dense<Eqn: OdeEquationsImplicitSens<T = f64, V: DefaultDenseMatrix>>(
     sens: &[<Eqn::V as DefaultDenseMatrix>::M],
     t_eval: &[f64],
     exact: impl Fn(&[f64], f64) -> Vec<f64>,
-    factor: f64,
+    factor: Limit,
 ) {
     let (ys, sens): (_, Vec<_>) = (columns(ys), sens.iter().map(columns).collect());
     assert_eq!(sens.len(), problem.nsens_directions(), "{what}");
@@ -127,7 +127,7 @@ fn check_solve<Eqn, Method>(
     problem: OdeSolverProblem<Eqn>,
     t_eval: &[f64],
     exact: impl Fn(&[f64], f64) -> Vec<f64>,
-    factor: f64,
+    factor: Limit,
 ) where
     Eqn: OdeEquationsImplicitSens<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodSens<Eqn>,

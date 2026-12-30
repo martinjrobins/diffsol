@@ -24,10 +24,10 @@ use diffsol_la::MatrixRef;
 
 /// The error of the first-order sensitivities that is permitted. The largest error is that of
 /// tr_bdf2 (164).
-const SENS_FACTOR: f64 = 250.0;
+const SENS_FACTOR: Limit = Limit::new(250.0, 40.0);
 /// As [SENS_FACTOR], for the second-order sensitivities, which are not in the error control. The
 /// largest error is that of tr_bdf2 (1270), a relative error of 1e-5.
-const SENS2_FACTOR: f64 = 2000.0;
+const SENS2_FACTOR: Limit = Limit::new(2000.0, 600.0);
 
 /// The columns of a dense solve at `t_eval`: the solution, and the first- and second-order
 /// sensitivities. `exact(p, t)` is the solution of one lane.

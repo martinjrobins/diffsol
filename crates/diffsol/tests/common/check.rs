@@ -1,14 +1,67 @@
 //! Comparison of results with reference values, in the norm that the solver uses for its error
 //! control ([Vector::assert_eq_norm]). `factor` is the error that is permitted, in tolerances.
 
+use std::cell::Cell;
+
 use diffsol::{
     ode_solver::problem::OdeSolverSolution, Context, DenseMatrix, NonLinearOp, OdeEquations,
     OdeEquationsImplicitSens, OdeSolverProblem, Op, Vector, VectorIndex, VectorView,
 };
 use num_traits::{FromPrimitive, ToPrimitive};
 
+/// The error that is permitted, in tolerances. tr_bdf2 has its own value: its error is several
+/// times that of the other solvers.
+#[derive(Clone, Copy)]
+pub struct Limit {
+    pub tr_bdf2: f64,
+    pub others: f64,
+}
+
+impl Limit {
+    pub const fn new(tr_bdf2: f64, others: f64) -> Self {
+        Self { tr_bdf2, others }
+    }
+
+    /// The value for the solver of the test.
+    fn get(self) -> f64 {
+        if IS_TR_BDF2.get() {
+            self.tr_bdf2
+        } else {
+            self.others
+        }
+    }
+}
+
+impl From<f64> for Limit {
+    fn from(limit: f64) -> Self {
+        Self::new(limit, limit)
+    }
+}
+
+thread_local! {
+    /// The tests that do not use [SolverScope] have the limits of tr_bdf2.
+    static IS_TR_BDF2: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Selects the limits of a solver until it is dropped: tests can run one after the other on the
+/// same thread.
+pub struct SolverScope;
+
+impl SolverScope {
+    pub fn new(solver: &str) -> Self {
+        IS_TR_BDF2.set(solver == "tr_bdf2");
+        Self
+    }
+}
+
+impl Drop for SolverScope {
+    fn drop(&mut self) {
+        IS_TR_BDF2.set(true);
+    }
+}
+
 /// The error that is permitted by default.
-pub const FACTOR: f64 = 20.0;
+pub const FACTOR: Limit = Limit::new(20.0, 10.0);
 
 /// The entries of all the lanes of `v`, one lane after the other.
 pub fn to_vec<V: Vector>(v: &V) -> Vec<f64> {
@@ -37,14 +90,19 @@ fn assert_eq_norm<V: Vector>(
     expected: &[f64],
     atol: &V,
     rtol: V::T,
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     // the last line of the output of a failed test is the comparison that failed
     println!("{what}");
     let expected = expected.iter().map(|&x| V::T::from_f64(x).unwrap());
     let expected = V::from_vec(expected.collect(), actual.context().clone());
     assert_eq!(actual.len(), expected.len());
-    actual.assert_eq_norm(&expected, atol, rtol, V::T::from_f64(factor).unwrap());
+    actual.assert_eq_norm(
+        &expected,
+        atol,
+        rtol,
+        V::T::from_f64(factor.into().get()).unwrap(),
+    );
 }
 
 /// Values with no tolerances of their own, with the relative tolerance and the first absolute
@@ -54,7 +112,7 @@ pub fn assert_values<Eqn: OdeEquations>(
     what: &str,
     actual: &[f64],
     expected: &[f64],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     let ctx = problem.context().clone_with_nbatch(1).unwrap();
     let actual = actual.iter().map(|&x| Eqn::T::from_f64(x).unwrap());
@@ -69,7 +127,7 @@ pub fn assert_state<Eqn: OdeEquations>(
     what: &str,
     actual: &Eqn::V,
     expected: &[f64],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     assert_eq_norm(what, actual, expected, &problem.atol, problem.rtol, factor);
 }
@@ -81,7 +139,7 @@ pub fn assert_out<Eqn: OdeEquations>(
     what: &str,
     actual: &Eqn::V,
     expected: &[f64],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     let (atol, rtol) = match (&problem.out_atol, problem.out_rtol) {
         (Some(atol), Some(rtol)) => (atol.clone(), rtol),
@@ -100,7 +158,7 @@ pub fn assert_solution<Eqn: OdeEquations>(
     what: &str,
     actual: &Eqn::V,
     expected: &[f64],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     if problem.integrate_out || problem.eqn.out().is_some() {
         assert_out(problem, what, actual, expected, factor);
@@ -132,7 +190,7 @@ pub fn assert_sens<Eqn: OdeEquationsImplicitSens>(
     k: usize,
     actual: &Eqn::V,
     expected: &[f64],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     let mut atol = match &problem.sens_atol {
         Some(atol) if atol.context().nbatch() > problem.context().nbatch() => {
@@ -158,7 +216,7 @@ pub fn assert_gradient<Eqn: OdeEquations>(
     k: usize,
     actual: &Eqn::V,
     expected: &[f64],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     let atol = problem.param_atol.clone().unwrap_or_else(|| {
         let first = problem.atol.clone_as_vec()[0];
@@ -175,8 +233,9 @@ pub fn assert_gradients<Eqn: OdeEquations>(
     what: &str,
     actual: &[Eqn::V],
     expected: &[Vec<f64>],
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
+    let factor = factor.into();
     assert_eq!(actual.len(), expected.len(), "{what}");
     for (k, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         assert_gradient(problem, what, k, actual, expected, factor);
@@ -190,11 +249,11 @@ pub fn assert_matches_reference<Eqn: OdeEquations>(
     soln: &OdeSolverSolution<Eqn::V>,
     y: &Eqn::V,
     index: usize,
-    factor: f64,
+    factor: impl Into<Limit>,
 ) {
     let point = &soln.solution_points[index];
     println!("t = {}", point.t);
-    let factor = Eqn::T::from_f64(factor).unwrap();
+    let factor = Eqn::T::from_f64(factor.into().get()).unwrap();
     // the tolerances of the problem are those of the state, not of the output
     match problem.eqn.out() {
         Some(out) => {
