@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use crate::{
     error::DiffsolError, other_error, OdeEquations, OdeSolverMethod, OdeSolverState, Scalar, Vector,
 };
-use num_traits::{abs, One};
+use num_traits::{abs, One, Zero};
 
 /// An interpolation of a [HermiteInterpolator] (of the state or of the sensitivities) at a time.
 type InterpolateFn<V, T> = fn(&HermiteInterpolator<V>, T, &mut V) -> Option<()>;
@@ -273,33 +273,32 @@ where
         let f0 = &fs[idx - 1];
         let f1 = &fs[idx];
 
-        // p(theta) = theta * (theta - 1) * Q(theta) + (1 - theta) * u0 + theta * u1, where
+        // The cubic is p(theta) = (1 - theta) u0 + theta u1 + theta (theta - 1) Q(theta), where
         // Q(theta) = (1 - 2 theta) (u1 - u0) + h (theta - 1) f0 + h theta f1
-        let two = V::T::from_f64(2.0).unwrap();
-        let c_du = V::T::one() - two * theta;
-        let c_f0 = h * (theta - V::T::one());
-        let c_f1 = h * theta;
-        let c_q = theta * (theta - V::T::one());
-        let c_u0 = V::T::one() - theta;
-        y.for_each_elem([u0, u1, f0, f1], move |y, [u0, u1, f0, f1], _lane, i| {
-            let q = c_f0 * f0[i] + c_du * (u1[i] - u0[i]) + c_f1 * f1[i];
-            *y = c_u0 * u0[i] + c_q * q + theta * u1[i];
-        });
-        if let Some(mid) = mids.get(idx - 1) {
-            // add (4 theta (1 - theta))^2 (mid - p(1/2)), where
-            // p(1/2) = (u0 + u1) / 2 + h (f0 - f1) / 8
-            let half = V::T::from_f64(0.5).unwrap();
-            let h_8 = h * V::T::from_f64(0.125).unwrap();
-            let bump = V::T::from_f64(4.0).unwrap() * c_q;
-            let c_mid = bump * bump;
-            y.for_each_elem(
-                [u0, u1, f0, f1, mid],
-                move |y, [u0, u1, f0, f1, mid], _lane, i| {
-                    let p_mid = half * (u0[i] + u1[i]) + h_8 * (f0[i] - f1[i]);
-                    *y += c_mid * (mid[i] - p_mid);
-                },
-            );
-        }
+        // The quartic adds c_mid (mid - p(1/2)), where c_mid = (4 theta (1 - theta))^2 and
+        // p(1/2) = (u0 + u1) / 2 + h (f0 - f1) / 8
+        let one = V::T::one();
+        let half = V::T::from_f64(0.5).unwrap();
+        let (mid, c_mid) = match mids.get(idx - 1) {
+            Some(mid) => {
+                let bump = V::T::from_f64(4.0).unwrap() * theta * (one - theta);
+                (mid, bump * bump)
+            }
+            None => (u0, V::T::zero()),
+        };
+        let c_q = theta * (theta - one);
+        let c_du = c_q * (one - theta - theta);
+        let c_mid_f = c_mid * V::T::from_f64(0.125).unwrap();
+        let c_u0 = one - theta - c_du - half * c_mid;
+        let c_u1 = theta + c_du - half * c_mid;
+        let c_f0 = h * (c_q * (theta - one) - c_mid_f);
+        let c_f1 = h * (c_q * theta + c_mid_f);
+        y.for_each_elem(
+            [u0, u1, f0, f1, mid],
+            move |y, [u0, u1, f0, f1, mid], _lane, i| {
+                *y = c_u0 * u0[i] + c_u1 * u1[i] + c_f0 * f0[i] + c_f1 * f1[i] + c_mid * mid[i];
+            },
+        );
         Some(())
     }
 }

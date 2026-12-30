@@ -1081,7 +1081,7 @@ mod statistics {
             robertson_adjoint::<M>(),
             |method: &_, problem: &_, _: &_| run_data(method, problem, &ROBERTSON_T_EVAL)), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         118        1     211       6     37      1      6      0     1    29   924    33    11  1142
+        bdf         118        1     211       6     37      1      6      0     1    29   923    33    11  1142
         tr_bdf2     105        0     538       4     24      1      4      0     0    19  1363    27     9  1471
         esdirk34     90        0     626       8     30      1      6      2     0    21  1579    33    11  1787
         "###);
