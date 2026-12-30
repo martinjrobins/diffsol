@@ -490,9 +490,9 @@ where
     }
 }
 
-/// As [RESETS_FACTOR], for a solution that grows after each reset, with tolerances of 1e-8. The
-/// largest error is that of tr_bdf2 (300), which has the lowest order.
-const GROWTH_FACTOR: f64 = 400.0;
+/// As [RESETS_FACTOR], with tolerances of 1e-8: the error of a method of low order, in tolerances,
+/// is larger for small tolerances. The largest error is that of tr_bdf2 (87).
+const GROWTH_FACTOR: f64 = 120.0;
 
 /// A nonlinear root and reset that depend on the state, the parameters and the time.
 fn check_logistic_resets<D, M, Method>(method: &Method, problem: OdeSolverProblem<ModelEqn<D, M>>)
@@ -569,8 +569,8 @@ fn check_state_at_reset_is_consistent<D, Method>(
     let (path, ..) = solver
         .solve_dense_with_checkpointing(&LOGISTIC_T_EVAL, None)
         .unwrap();
-    assert_eq!(path.len(), 4);
-    for segment in &path[..3] {
+    assert_eq!(path.len(), 3);
+    for segment in &path[..2] {
         let state = segment.last_checkpoint();
         let mut consistent = state.clone();
         method.set_consistent(&problem, &mut consistent).unwrap();
@@ -751,8 +751,6 @@ where
     Method: OdeMethod<Eqn>,
 {
     let t_eval = [0.0, 0.7, 3.3, 9.0];
-    // cubic Hermite interpolation between steps: its error grows with the step size
-    const INTERPOLATED: f64 = 250.0;
     let mut y = problem.context().vector_zeros(2);
 
     let mut solver = method.solver(&problem).unwrap();
@@ -766,7 +764,7 @@ where
         path[0]
             .interpolate::<NoCheckpointingSolver<_, _>>(None, t, &mut y)
             .unwrap();
-        assert_state(&problem, "one segment", &y, &exact_decay(t), INTERPOLATED);
+        assert_state(&problem, "one segment", &y, &exact_decay(t), FACTOR);
     }
 
     // the replay solver makes the other segments again
@@ -775,7 +773,7 @@ where
     assert!(path[0].needs_solver());
     for t in t_eval.into_iter().rev() {
         path[0].interpolate(Some(&mut solver), t, &mut y).unwrap();
-        assert_state(&problem, "many segments", &y, &exact_decay(t), INTERPOLATED);
+        assert_state(&problem, "many segments", &y, &exact_decay(t), FACTOR);
     }
 }
 
@@ -1066,6 +1064,22 @@ where
             Err(e) => panic!("unexpected error: {e}"),
             Ok(_) => panic!("expected an error"),
         }
+    }
+}
+
+/// The `dy` of the state after each step is the derivative of the solution: the interpolation of
+/// the checkpoints uses it.
+fn check_dy_after_steps<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64>,
+    Method: OdeMethod<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    while solver.state().t < 10.0 {
+        solver.step().unwrap();
+        let state = solver.state();
+        let expected: Vec<_> = exact_decay(state.t).iter().map(|y| -K * y).collect();
+        assert_state(&problem, "dy", state.dy, &expected, FACTOR);
     }
 }
 
@@ -1375,6 +1389,7 @@ solver_tests! {
         param_sweep: check_param_sweep(exponential_decay_problem::<M>(1).0);
         param_change_between_solvers: check_param_change_between_solvers(exponential_decay_problem::<M>(1).0);
         set_consistent: check_set_consistent(exponential_decay_problem::<M>(1).0);
+        dy_after_steps: check_dy_after_steps(exponential_decay_problem::<M>(1).0);
 
         interpolate: check_interpolate(exponential_decay_problem::<M>(1).0);
         interpolate_out: check_interpolate(exponential_decay_problem_with_root::<M>(true));

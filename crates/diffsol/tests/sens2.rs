@@ -22,11 +22,12 @@ use diffsol_la::MatrixRef;
 // Checks
 // ---------------------------------------------------------------------------------------------
 
-/// The error of the first-order sensitivities that is permitted, as in the tests of them.
-const SENS_FACTOR: f64 = 2500.0;
+/// The error of the first-order sensitivities that is permitted. The largest error is that of
+/// tr_bdf2 (164).
+const SENS_FACTOR: f64 = 250.0;
 /// As [SENS_FACTOR], for the second-order sensitivities, which are not in the error control. The
-/// largest error is that of tr_bdf2 after three resets (8380), a relative error of 1e-4.
-const SENS2_FACTOR: f64 = 10000.0;
+/// largest error is that of tr_bdf2 (1270), a relative error of 1e-5.
+const SENS2_FACTOR: f64 = 2000.0;
 
 /// The columns of a dense solve at `t_eval`: the solution, and the first- and second-order
 /// sensitivities. `exact(p, t)` is the solution of one lane.
@@ -120,7 +121,7 @@ where
         nresets += 1;
         assert!(nresets < 10, "the solve does not finish");
     }
-    assert_eq!(nresets, if D::HAS_RESET { 3 } else { 0 });
+    assert_eq!(nresets, if D::HAS_RESET { 2 } else { 0 });
     assert_eq!(soln.ts, t_eval);
     assert_dense(
         &problem,
@@ -721,10 +722,10 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<LogisticReset, M>(), &LOGISTIC_T_EVAL[..]), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         214       22     906       0     65      1      0      0    22    42     0     0     0     0
-        tr_bdf2     776        1    7687       0     51      1      0      0     1    49     0     0     0     0
-        esdirk34    147        1    3081       0     13      1      0      0     1    11     0     0     0     0
-        tsit45       33        1       0       0      0      0      0      0     0     0     0     0     0     0
+        bdf         172       14     694       0     47      1      0      0    14    32     0     0     0     0
+        tr_bdf2     657        1    6492       0     45      1      0      0     1    43     0     0     0     0
+        esdirk34    116        0    2394       0      9      1      0      0     0     8     0     0     0     0
+        tsit45       26        0       0       0      0      0      0      0     0     0     0     0     0     0
         "###);
     }
 
@@ -733,9 +734,9 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             (logistic::<LogisticDaeReset, M>(), &LOGISTIC_T_EVAL[..]), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         219       23    1139       0     70      1      0      0    23    46     0     0     0     0
-        tr_bdf2     589        0    9367       0     41      1      1      0     0    39     0     0     0     0
-        esdirk34    136        1    3890       0     14      1      2      0     1    10     0     0     0     0
+        bdf         177       15     887       0     52      1      0      0    15    36     0     0     0     0
+        tr_bdf2     466        0    7696       0     34      1      1      0     0    32     0     0     0     0
+        esdirk34    105        0    3119       0     10      1      1      0     0     8     0     0     0     0
         "###);
     }
 }

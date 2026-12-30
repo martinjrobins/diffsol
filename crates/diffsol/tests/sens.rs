@@ -66,10 +66,10 @@ const T_EVAL: [f64; 7] = [0.0, 1.0, 3.5, 5.5, 7.0, 8.0, 10.0];
 
 /// As [FACTOR], after resets.
 const RESETS_FACTOR: f64 = 100.0;
-/// As [RESETS_FACTOR], for the logistic models: the solution grows after each reset, and the
-/// tolerances are 1e-8. The largest error is that of tr_bdf2 (2130), which has the lowest order.
-const GROWTH_FACTOR: f64 = 2500.0;
-/// As [FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (46).
+/// As [RESETS_FACTOR], for the logistic models, with tolerances of 1e-8. The largest error is that
+/// of tr_bdf2 (490), which has the lowest order.
+const GROWTH_FACTOR: f64 = 700.0;
+/// As [FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (47).
 const SOLVES_FACTOR: f64 = 60.0;
 
 /// The columns of a dense solve at `t_eval`: the solution, and the sensitivities in each
@@ -294,8 +294,6 @@ fn check_checkpointing<Eqn, Method>(
     Eqn: OdeEquationsImplicitSens<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodSens<Eqn>,
 {
-    // cubic Hermite interpolation between steps: its error grows with the step size
-    const INTERPOLATED: f64 = 400.0;
     let mut s = method.state_sens(&problem).unwrap().as_ref().s.clone();
     for max_steps in [None, Some(2)] {
         let mut solver = method.solver_sens(&problem).unwrap();
@@ -326,7 +324,7 @@ fn check_checkpointing<Eqn, Method>(
                 .enumerate()
             {
                 let what = format!("max_steps {max_steps:?}, t = {t}");
-                assert_sens(&problem, &what, k, s, expected, INTERPOLATED);
+                assert_sens(&problem, &what, k, s, expected, FACTOR);
             }
         }
     }
@@ -413,8 +411,8 @@ fn check_state_at_reset_is_consistent<D, Method>(
     let (path, ..) = solver
         .solve_dense_with_sens_checkpointing(&LOGISTIC_T_EVAL, None)
         .unwrap();
-    assert_eq!(path.len(), 4);
-    for segment in &path[..3] {
+    assert_eq!(path.len(), 3);
+    for segment in &path[..2] {
         let state = segment.last_checkpoint();
         let mut consistent = state.clone();
         method

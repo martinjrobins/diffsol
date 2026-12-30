@@ -20,15 +20,14 @@ use diffsol::{
 };
 use diffsol_la::MatrixRef;
 
-/// The error of the gradients that is permitted. The largest errors here and below are for the
-/// logistic models: the solution grows after each reset, and the tolerances are 1e-8. This one is
-/// that of tr_bdf2 (3900).
-const GRADIENT_FACTOR: f64 = 5000.0;
+/// The error of the gradients that is permitted. The tolerances are 1e-8. The largest
+/// error is that of tr_bdf2 (213).
+const GRADIENT_FACTOR: f64 = 300.0;
 /// As [GRADIENT_FACTOR], for the Hessian-vector products, which are not in the error control. The
-/// largest errors are those of BDF (10020) and tr_bdf2 (9060), a relative error of 1e-4.
-const HESSIAN_FACTOR: f64 = 12000.0;
-/// As [HESSIAN_FACTOR], for [check_against_solves]. The largest error is that of BDF (2710).
-const SOLVES_FACTOR: f64 = 4000.0;
+/// largest error is that of tr_bdf2 (2650), a relative error of 3e-5.
+const HESSIAN_FACTOR: f64 = 4000.0;
+/// As [HESSIAN_FACTOR], for [check_against_solves]. The largest error is that of tr_bdf2 (1260).
+const SOLVES_FACTOR: f64 = 2000.0;
 
 // ---------------------------------------------------------------------------------------------
 // Checks
@@ -181,7 +180,7 @@ fn check_loss<D, M, Method>(
                 .unwrap();
             (path, ys, reason)
         };
-        assert_eq!(path.len(), if D::HAS_RESET { 4 } else { 1 });
+        assert_eq!(path.len(), if D::HAS_RESET { 3 } else { 1 });
         let stops = matches!(reason, OdeSolverStopReason::RootFound(..));
         assert_eq!(stops, stops_at_root::<D>());
         assert_eq!(path.iter().any(|segment| segment.needs_solver()), replay);
@@ -276,7 +275,7 @@ fn check_staged<D, Method>(
         .solve_dense_with_sens_checkpointing(&LOGISTIC_T_EVAL, None)
         .unwrap();
     let t_reset = path[0].end_t();
-    let t_eval = [0.3, t_reset, 0.9, 1.5, 2.1];
+    let t_eval = [0.3, t_reset, 0.9, 1.5, 1.7];
 
     let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
     let mut path = Vec::new();
@@ -293,9 +292,9 @@ fn check_staged<D, Method>(
         solver.apply_reset_with_sens(0).unwrap();
         state = solver.into_state();
     };
-    assert_eq!((path.len(), path[0].end_t()), (4, t_reset));
+    assert_eq!((path.len(), path[0].end_t()), (3, t_reset));
     let out = logistic_with_time_at_reset::<D>(t_reset);
-    let expected = exact_derivatives(&problem, &t_eval, Loss::Data, 2.1, out, out);
+    let expected = exact_derivatives(&problem, &t_eval, Loss::Data, 1.7, out, out);
     let loss = Loss::Data;
     let actual = backward(
         method,
@@ -889,7 +888,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             integral::<Logistic>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         108       11     314       0     29      1      0      0    11    17     0     0     0     0
+        bdf          61        0     137       0     14      1      0      0     0    13     0     0     0     0
         tr_bdf2     258        0    1806       0     19      1      0      0     0    18     0     0     0     0
         esdirk34     61        0     767       0      6      1      0      0     0     5     0     0     0     0
         tsit45       11        0       0       0      0      0      0      0     0     0     0     0     0     0
@@ -901,7 +900,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             integral::<LogisticResetMass>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         133       10     360       0     31      1      0      0    10    20     0     0     0     0
+        bdf          70        0     150       0     16      1      0      0     0    15     0     0     0     0
         tr_bdf2     247        0    1571       0     21      1      0      0     0    20     0     0     0     0
         esdirk34     66        0     778       0      8      1      0      0     0     7     0     0     0     0
         "###);
@@ -912,7 +911,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             integral::<LogisticDaeReset>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         141       21     443       0     46      1      0      0    21    24     0     0     0     0
+        bdf          74        0     161       0     18      1      0      0     0    17     0     0     0     0
         tr_bdf2     329        0    2051       0     24      1      0      0     0    23     0     0     0     0
         esdirk34     61        0     745       0      8      1      0      0     0     7     0     0     0     0
         "###);

@@ -28,10 +28,10 @@ use diffsol_la::MatrixRef;
 /// (6).
 const DENSE_FACTOR: f64 = 10.0;
 /// As [DENSE_FACTOR], if the sensitivities change the steps: a solve for them that fails makes the
-/// step smaller. The largest error is that of esdirk34 (660).
-const OTHER_STEPS_FACTOR: f64 = 1000.0;
+/// step smaller. The largest error is that of esdirk34 (65).
+const OTHER_STEPS_FACTOR: f64 = 100.0;
 /// As [OTHER_STEPS_FACTOR], for staged solves. The largest error is that of tr_bdf2 (540).
-const STAGED_FACTOR: f64 = 1000.0;
+const STAGED_FACTOR: f64 = 800.0;
 /// As [FACTOR], for a cotangent that is pulled back through all the steps to t = 5.
 const TRAJECTORY_FACTOR: f64 = 20.0;
 
@@ -560,7 +560,7 @@ where
     assert_eq!(nsegments(&problem, &tape), 1);
 }
 
-/// [check_dense] for a solve with three resets.
+/// [check_dense] for a solve with two resets.
 fn check_resets<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
 where
     Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix> + OdeEquationsImplicitSens,
@@ -568,7 +568,7 @@ where
 {
     let problem = uncontrolled(problem);
     let tape = check_dense(method, &problem, &LOGISTIC_T_EVAL, false);
-    assert_eq!(nsegments(&problem, &tape), 4);
+    assert_eq!(nsegments(&problem, &tape), 3);
 }
 
 /// [check_dense] for a solve that stops at a root, with the stop at each column.
@@ -603,7 +603,7 @@ fn check_times_near_reset<D, Method>(
     let problem = uncontrolled(problem);
     let new_solver = || method.solver_vjp(&problem).unwrap();
     let [tau, between, _] = times_near_first_root(new_solver());
-    check_dense(method, &problem, &[0.3, tau, between, 2.1], true);
+    check_dense(method, &problem, &[0.3, tau, between, 1.7], true);
     for last in [tau * (1.0 - 1e-9), tau, tau * (1.0 + 1e-9)] {
         check_dense(method, &problem, &[0.3, last], true);
     }
@@ -629,7 +629,7 @@ fn check_times_near_stop<D, Method>(
     let problem = uncontrolled(problem);
     let new_solver = || method.solver_vjp(&problem).unwrap();
     let [tau, between, step_end] = times_near_first_root(new_solver());
-    for t_eval in [[0.2, tau, between, 2.1], [0.2, between, step_end, 2.1]] {
+    for t_eval in [[0.2, tau, between, 1.7], [0.2, between, step_end, 1.7]] {
         let tape = check_dense(method, &problem, &t_eval, true);
         assert_eq!(tape.t_eval().len(), 2);
     }
@@ -1189,10 +1189,10 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<Logistic, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          82        1     109       0     30      1      0      0     1    28     0     0     0     0
-        tr_bdf2     280        3    1050       0     48      1      0      0     3    44     0     0     0     0
-        esdirk34     75        1     595       0     18      1      0      0     1    16     0     0     0     0
-        tsit45       22        1       0       0      0      0      0      0     0     0     0     0     0     0
+        bdf          75        1     100       0     28      1      0      0     1    26     0     0     0     0
+        tr_bdf2     236        3     904       0     41      1      0      0     3    37     0     0     0     0
+        esdirk34     61        1     510       0     18      1      0      0     1    16     0     0     0     0
+        tsit45       18        1       0       0      0      0      0      0     0     0     0     0     0     0
         "###);
     }
 
@@ -1201,10 +1201,10 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<LogisticReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         147       23     243       0     92      1      0      0    23    68     0     0     0     0
-        tr_bdf2     297        7    1159       0     58      1      0      0     7    50     0     0     0     0
-        esdirk34     74        3     616       0     21      1      0      0     3    17     0     0     0     0
-        tsit45       23        4       0       0      0      0      0      0     0     0     0     0     0     0
+        bdf         119       17     192       0     72      1      0      0    17    54     0     0     0     0
+        tr_bdf2     251        7     978       0     50      1      0      0     7    42     0     0     0     0
+        esdirk34     59        3     523       0     18      1      0      0     3    14     0     0     0     0
+        tsit45       19        4       0       0      0      0      0      0     0     0     0     0     0     0
         "###);
     }
 
@@ -1213,9 +1213,9 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             (logistic::<LogisticDaeReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         186       21     297       0    103      1      2      0    21    79     0     0     0     0
-        tr_bdf2     354        3    2000       0     67      1      1      0     3    62     0     0     0     0
-        esdirk34     87        0    1157       4     28      1      3      1     0    23     0     0     0     0
+        bdf         158       15     234       0     79      1      0      0    15    63     0     0     0     0
+        tr_bdf2     303        3    1722       0     60      1      1      0     3    55     0     0     0     0
+        esdirk34     68        0     821       5     27      1      4      1     0    21     0     0     0     0
         "###);
     }
 }

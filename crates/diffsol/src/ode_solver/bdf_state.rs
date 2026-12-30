@@ -30,7 +30,7 @@ pub(crate) struct BdfStepRecord<T> {
 /// State container for the BDF integrator. For the common state API use `as_ref` and `as_mut` methods.
 ///
 /// The history `diff` is the integrator's real state; after a step `y` and `dy` are readouts of
-/// it: `y = diff[:, 0]`, and `dy` is `diff[:, 1] / h` of the accepted attempt, taken before any
+/// it: `y = diff[:, 0]`, and `dy` is `Σ_j diff[:, j] / (j h)` of the accepted attempt, taken before any
 /// step-size rescale at the end of the step.
 #[derive(Clone)]
 pub struct BdfState<V, M = <V as DefaultDenseMatrix>::M>

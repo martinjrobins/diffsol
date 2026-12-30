@@ -1076,6 +1076,13 @@ where
         weights
     }
 
+    /// The weights `1 / j` of the columns `j = 1..` of a history in the derivative of its
+    /// polynomial at the end of the step, multiplied by `h`: as
+    /// [Self::interpolate_derivative_from_diff] at `t1`.
+    fn end_derivative_weights() -> [Eqn::T; MAX_ORDER] {
+        std::array::from_fn(|i| Eqn::T::one() / Eqn::T::from_usize(i + 1).unwrap())
+    }
+
     // Interpolate the time derivative dy/dt of the BDF polynomial at time t.
     // Uses the product-rule differentiation of the interpolating polynomial from page 7 of [1].
     // For each term pi_i(t) = prod_{j=0}^{i-1} (t - (t1 - j*h)) / ((j+1)*h),
@@ -1912,21 +1919,19 @@ where
                 state.y.copy_from(&self.y_predict);
             }
             state.t = self.t_predict;
-            // dy = diff[:, 1] / h, in one pass rather than a copy and a scale
-            let inv_h = Eqn::T::one() / state.h;
-            state
-                .dy
-                .axpy_v(inv_h, &state.diff.column(1), Eqn::T::zero());
-            // and likewise ds from the sensitivities' history; s is already the corrector's
+            // the derivative at the end of the step of the polynomial of the history
+            let (order, inv_h) = (state.order, Eqn::T::one() / state.h);
+            let derivative = |diff: &M, dx: &mut Eqn::V| {
+                let weights = Self::end_derivative_weights();
+                diff.gemv_cols(1, order + 1, inv_h, &weights[..order], Eqn::T::zero(), dx);
+            };
+            derivative(&state.diff, &mut state.dy);
+            // s is already the corrector's
             if self.s_op.is_some() {
-                state
-                    .ds
-                    .axpy_v(inv_h, &state.sdiff.column(1), Eqn::T::zero());
+                derivative(&state.sdiff, &mut state.ds);
             }
             if self.s2_op.is_some() {
-                state
-                    .ds2
-                    .axpy_v(inv_h, &state.s2diff.column(1), Eqn::T::zero());
+                derivative(&state.s2diff, &mut state.ds2);
             }
         }
 
@@ -2158,11 +2163,13 @@ where
         c: &mut BdfState<Eqn::V, M>,
     ) {
         let one = Eqn::T::one();
-        // fold in the readouts: y = diff[:, 0] at the end, and dy = diff[:, 1] / h before the
-        // rescale at the end of the step
+        // fold in the readouts: y = diff[:, 0] at the end, and dy = Σ_j diff[:, j] / (j h) before
+        // the rescale at the end of the step
         c.diff.column_mut(0).axpy(one, &c.y, one);
         Self::ad_rescale(&mut c.diff, end.order, step.h, step.h_end, true);
-        c.diff.column_mut(1).axpy(one / step.h, &c.dy, one);
+        let weights = Self::end_derivative_weights();
+        let weights = &weights[..step.order];
+        (c.diff).ger_cols(1, step.order + 1, one / step.h, weights, &c.dy);
 
         // c.y and c.dy are now folded in, so until the readouts at the end they hold the
         // corrector's right-hand side d_bar and its solution w
