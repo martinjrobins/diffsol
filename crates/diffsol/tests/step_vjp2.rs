@@ -19,20 +19,20 @@ use diffsol::{
     VjpPass2,
 };
 
-/// The error of the gradients and the Hessian-vector products of dense solves that is permitted. The
-/// largest error is that of tr_bdf2 (51).
-const DENSE_FACTOR: f64 = 80.0;
-/// As [DENSE_FACTOR], for staged solves, which can have other steps. The largest error is that of
-/// tr_bdf2 (690).
+/// The error that is permitted for staged solves, which can have other steps. The largest error is
+/// that of tr_bdf2 (690).
 const STAGED_FACTOR: f64 = 1000.0;
 
-/// `problem` with only the states in the error control, and accurate Newton solves.
+/// `problem` with only the states in the error control, and accurate Newton solves. The iteration
+/// limit is one that no derivative solve reaches: a failed one updates the Newton matrix, and the
+/// solves that are compared would then have different steps.
 fn accurate_uncontrolled<Eqn: OdeEquations<T = f64>>(
     problem: OdeSolverProblem<Eqn>,
 ) -> OdeSolverProblem<Eqn> {
     let mut problem = uncontrolled(problem);
     problem.ode_options.nonlinear_solver_tolerance = 1e-6;
-    problem.ode_options.derivative_solve_tolerance = 1e-4;
+    problem.ode_options.derivative_solve_tolerance = 1e-5;
+    problem.ode_options.derivative_solve_max_iter = 50;
     problem
 }
 
@@ -292,13 +292,7 @@ where
     for (j, dy) in columns(&dys).iter().enumerate() {
         for (k, dy) in channels(dy, nk).iter().enumerate() {
             let expected = to_vec(&columns(&sens[k])[j]);
-            assert_solution(
-                problem,
-                &format!("{what}, dy {k}"),
-                dy,
-                &expected,
-                DENSE_FACTOR,
-            );
+            assert_solution(problem, &format!("{what}, dy {k}"), dy, &expected, FACTOR);
         }
     }
 
@@ -331,7 +325,7 @@ where
             &format!("{what}, gradient"),
             &actual,
             &expected,
-            DENSE_FACTOR,
+            FACTOR,
         );
 
         let (mut actual, mut expected) = (Vec::new(), Vec::new());
@@ -354,7 +348,7 @@ where
             &format!("{what}, Hessian"),
             &actual,
             &expected,
-            DENSE_FACTOR,
+            FACTOR,
         );
     }
 
@@ -1032,7 +1026,7 @@ mod statistics {
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf         177       15     536       0     89      1      7      0    15    66     0     0     0     0
         tr_bdf2     466        0    5006       0     67      1      0      0     0    66     0     0     0     0
-        esdirk34    105        0    1946       1     23      1      3      0     0    19     0     0     0     0
+        esdirk34    105        0    1939       1     24      1      2      0     0    21     0     0     0     0
         "###);
     }
 }

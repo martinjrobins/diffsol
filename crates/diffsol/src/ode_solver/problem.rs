@@ -144,7 +144,7 @@ pub struct OdeSolverOptions<T: Scalar> {
     /// Newton convergence test scaling factor (default: 0.2).
     pub nonlinear_solver_tolerance: T,
     /// Derivative convergence test scaling factor, used for the forward sensitivities and
-    /// [crate::StepVjp] (default 0.2).
+    /// [crate::StepVjp] (default 0.2). A solve that roundoff keeps from reaching it fails.
     pub derivative_solve_tolerance: T,
     /// Maximum number of iterations per derivative solve, used for the forward sensitivities and
     /// [crate::StepVjp] (default: 10).

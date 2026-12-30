@@ -812,9 +812,9 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson_sens::<M>(), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         309        2    1139       5     81      1     19      1     2    58   530   690    23     0
-        tr_bdf2     288        0    3012       3     57      1      7      0     0    49  1551  1518    15     0
-        esdirk34    242        0    3849      10     66      1     15      2     0    48  1942  1979    20     0
+        bdf         311        2    1202       9     81      1     17      1     2    60   581   699    22     0
+        tr_bdf2     286        0    3024       3     55      1      7      0     0    47  1563  1518    15     0
+        esdirk34    237        0    3906       8     67      1     14      2     0    50  1988  1987    19     0
         "###);
     }
 
@@ -823,9 +823,9 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson_ode::<M>(1), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         532        7    1904       0     94      1      3      0     7    83     0     0     0     0
-        tr_bdf2     776        8    6414       0    104      1      6      0     8    89     0     0     0     0
-        esdirk34    481        2    7487       4     93      1      9      0     2    81     0     0     0     0
+        bdf         541       17    1979       0    107      1      4      0    17    85     0     0     0     0
+        tr_bdf2     777        8    6389       0    104      1      5      0     8    90     0     0     0     0
+        esdirk34    481        4    7143       2     93      1      9      0     4    79     0     0     0     0
         "###);
     }
 

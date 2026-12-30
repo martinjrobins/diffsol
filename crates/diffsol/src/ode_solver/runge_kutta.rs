@@ -287,6 +287,11 @@ where
         self.s2diff.nrows() > 0
     }
 
+    /// The state and time of stage `i`, the stage that was solved last, of a step of size `h`.
+    pub(crate) fn stage_state(&self, i: usize, h: Eqn::T) -> (&Eqn::V, Eqn::T) {
+        (&self.old_state.y, self.state.t + self.tableau.c()[i] * h)
+    }
+
     /// The state of the first augmented equations at the stage that was solved last.
     pub(crate) fn stage_aug_state(&self) -> &Eqn::V {
         &self.old_state.s

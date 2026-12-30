@@ -711,9 +711,9 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             (robertson_model::<true, M>(1e-6, 1e-10), &ROBERTSON_T_EVAL[..4]), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         221        1    1536       1     36      1      3      0     1    31     0     0     0     0
-        tr_bdf2     374        3    6175       0     38      1      1      0     3    33     0     0     0     0
-        esdirk34    170        3    5309       3     36      1      7      1     3    24     0     0     0     0
+        bdf         225        1    1561       2     37      1      3      0     1    32     0     0     0     0
+        tr_bdf2     374        3    6155       0     38      1      1      0     3    33     0     0     0     0
+        esdirk34    156        2    4871       3     33      1      6      1     2    23     0     0     0     0
         "###);
     }
 
@@ -735,8 +735,8 @@ mod statistics {
             (logistic::<LogisticDaeReset, M>(), &LOGISTIC_T_EVAL[..]), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
         bdf         177       15     887       0     52      1      0      0    15    36     0     0     0     0
-        tr_bdf2     466        0    7696       0     34      1      1      0     0    32     0     0     0     0
-        esdirk34    105        0    3119       0     10      1      1      0     0     8     0     0     0     0
+        tr_bdf2     466        0    7686       0     34      1      1      0     0    32     0     0     0     0
+        esdirk34    105        0    3010       0     11      1      2      0     0     8     0     0     0     0
         "###);
     }
 }

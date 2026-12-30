@@ -666,25 +666,11 @@ where
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
     ) -> Result<bool, DiffsolError> {
+        if self.jacobian_update.check_rhs_jacobian_update(c, &state) {
+            return self.refresh_jacobian_at(c, state, at);
+        }
         let (y, t) = at.unwrap_or((&self.state.y, self.state.t));
-        let did_update = if self.jacobian_update.check_rhs_jacobian_update(c, &state) {
-            let did_reset = if let Some(op) = self.op.as_mut() {
-                op.set_jacobian_is_stale();
-                self.nonlinear_solver.reset_jacobian(op, y, t)?;
-                true
-            } else if let Some(s_op) = self.s_op.as_mut() {
-                s_op.set_jacobian_is_stale();
-                self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.state.s, self.state.t)?;
-                true
-            } else {
-                false
-            };
-            self.jacobian_update.update_rhs_jacobian(c);
-            self.jacobian_update.update_jacobian(c);
-            self.reset_etas();
-            did_reset
-        } else if self.jacobian_update.check_jacobian_update(c, &state) {
+        let did_update = if self.jacobian_update.check_jacobian_update(c, &state) {
             let did_reset = if let Some(op) = self.op.as_mut() {
                 self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
@@ -706,6 +692,53 @@ where
             self.statistics.record_linear_solver_setup(state);
         }
         Ok(did_update)
+    }
+
+    /// Evaluate the rhs Jacobian at `at` (a state and time), or at the solver's state if `None`,
+    /// and rebuild the Newton matrix from it for `c`, recorded as an update for `state`. Returns
+    /// whether the matrix was updated.
+    fn refresh_jacobian_at(
+        &mut self,
+        c: Eqn::T,
+        state: SolverState,
+        at: Option<(&Eqn::V, Eqn::T)>,
+    ) -> Result<bool, DiffsolError> {
+        let (y, t) = at.unwrap_or((&self.state.y, self.state.t));
+        let did_update = if let Some(op) = self.op.as_mut() {
+            op.set_jacobian_is_stale();
+            self.nonlinear_solver.reset_jacobian(op, y, t)?;
+            true
+        } else if let Some(s_op) = self.s_op.as_mut() {
+            s_op.set_jacobian_is_stale();
+            self.nonlinear_solver
+                .reset_jacobian(s_op, &self.state.s, self.state.t)?;
+            true
+        } else {
+            false
+        };
+        self.jacobian_update.update_rhs_jacobian(c);
+        self.jacobian_update.update_jacobian(c);
+        self.reset_etas();
+        if did_update {
+            self.statistics.record_linear_solver_setup(state);
+        }
+        Ok(did_update)
+    }
+
+    /// Update the Newton matrix after a failed solve of the augmented equations: with the main
+    /// equations, to the exact matrix of that solve, from the rhs Jacobian at the solution of the
+    /// step's corrector.
+    fn sens_jacobian_update(
+        &mut self,
+        c: Eqn::T,
+        t_new: Eqn::T,
+        state: SolverState,
+    ) -> Result<bool, DiffsolError> {
+        if self.op.is_none() {
+            return self._jacobian_updates_at(c, state, None);
+        }
+        let y_new = self.y_new.clone();
+        self.refresh_jacobian_at(c, state, Some((&y_new, t_new)))
     }
 
     fn _update_step_size(&mut self, factor: Eqn::T, order: usize) -> Result<Eqn::T, DiffsolError> {
@@ -1262,10 +1295,9 @@ where
         // equations, shared by all channels, and the solution holds one channel per batch lane.
         // With the main equations, this is a linear solve with the Jacobian at the corrected
         // solution, the derivative of the step, converged to the derivative tolerance: if the
-        // Newton matrix is too poor a preconditioner for that, it is updated as for a failed
-        // Newton solve and the solve retried once, and only then does the step attempt fail.
-        // Without them (an adjoint solve backwards) it is the step's own solve, and a failure
-        // fails the step attempt
+        // Newton matrix is too poor a preconditioner for that, the solve is retried with its
+        // exact matrix, so that it does not cut the step. Without them (an adjoint solve
+        // backwards) it is the step's own solve, and a failure fails the step attempt
         let retries: &[_] = if self.op.is_some() {
             &[SolverState::FirstConvergenceFail]
         } else {
@@ -1294,7 +1326,7 @@ where
                 s.statistics.number_of_nonlinear_solver_iterations += convergence.niter();
                 result
             },
-            |s, state| s._jacobian_updates_at(c, state, None),
+            |s, state| s.sens_jacobian_update(c, t_new, state),
         )?;
         Self::_aug_deltas(&mut self.s_deltas, &self.state.s, &self.s_predict);
 
@@ -1309,8 +1341,8 @@ where
 
     /// Solve the second augmented equations for the step, with the state of the main and the
     /// first augmented equations at the end of the step. As for the first augmented equations,
-    /// if the Newton matrix is too poor a preconditioner, it is updated as for a failed Newton
-    /// solve and the solve retried once.
+    /// if the Newton matrix is too poor a preconditioner, the solve is retried with its exact
+    /// matrix.
     fn sensitivity2_solve(&mut self, t_new: Eqn::T) -> Result<(), DiffsolError> {
         let order = self.state.order;
         let s2_op = self.s2_op.as_mut().unwrap();
@@ -1350,7 +1382,7 @@ where
                 s.statistics.number_of_nonlinear_solver_iterations += s.s2_convergence.niter();
                 result
             },
-            |s, state| s._jacobian_updates_at(c, state, None),
+            |s, state| s.sens_jacobian_update(c, t_new, state),
         )?;
         Self::_aug_deltas(&mut self.s2_deltas, &self.state.s2, &self.s2_predict);
         if self.s2_op.as_ref().unwrap().eqn().out().is_some() {
@@ -1761,7 +1793,7 @@ where
             {
                 solve_result = Err(ode_solver_error!(SensitivitySolveFailed));
                 // with the main equations, the sensitivity solve has already updated the Newton
-                // matrix as for a first failure, and retried: cut the step
+                // matrix, and retried: cut the step
                 if self.op.is_some() {
                     convergence_fail = true;
                 }
@@ -2506,9 +2538,8 @@ mod test {
     }
 
     /// A sensitivity solve that the Newton matrix is too poor a preconditioner for (forced with
-    /// a small iteration limit) is retried after a Jacobian update and, if that fails too, fails
-    /// the step attempt, which is retried with a smaller step. Either way the run reaches the
-    /// same sensitivities.
+    /// a small iteration limit) is retried with its exact matrix, which converges in two
+    /// iterations, so no step attempt fails, and the run reaches the same sensitivities.
     #[test]
     fn bdf_sens_solve_failure_updates_jacobian() {
         for dae in [false, true] {
@@ -2516,9 +2547,7 @@ mod test {
             let (plain, _) = sens_run_on_ad_test_model(&plain_problem);
             let tol = <M as MatrixCommon>::V::from_element(3, 1e-6, Default::default());
 
-            // enough iterations for an updated matrix to converge, but not a stale one: the
-            // retries succeed, so no step attempt fails
-            let problem = ad_test_problem_for_sens::<M>(dae, Some(4));
+            let problem = ad_test_problem_for_sens::<M>(dae, Some(2));
             let (solver, _) = sens_run_on_ad_test_model(&problem);
             let stats = solver.get_statistics();
             assert!(
@@ -2526,19 +2555,6 @@ mod test {
                 "no sensitivity solve failed"
             );
             assert_eq!(stats.number_of_nonlinear_solver_fails, 0);
-            solver
-                .state()
-                .s
-                .assert_eq_norm(plain.state().s, &tol, 1e-6, 1.0);
-
-            // one fewer, and some retries fail too, so their steps are cut
-            let problem = ad_test_problem_for_sens::<M>(dae, Some(3));
-            let (solver, _) = sens_run_on_ad_test_model(&problem);
-            let stats = solver.get_statistics();
-            assert!(
-                stats.number_of_linear_solver_setups_from_second_convergence_fail > 0,
-                "no step was cut"
-            );
             solver
                 .state()
                 .s
