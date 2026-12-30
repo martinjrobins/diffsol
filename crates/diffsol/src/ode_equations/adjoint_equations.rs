@@ -11,9 +11,9 @@ use crate::{
     ode_equations::{one_sided_time_derivative_with_step, one_sided_time_step},
     op::nonlinear_op::NonLinearOpJacobian,
     AugmentedOdeEquations, CheckpointingPath, ConstantOp, ConstantOpSensAdjoint, Context, LinearOp,
-    LinearOpTranspose, Matrix, NonLinearOp, NonLinearOpAdjoint, NonLinearOpSensAdjoint,
-    OdeEquations, OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig, OdeSolverMethod,
-    OdeSolverProblem, OdeSolverState, Op, Scalar, Vector,
+    LinearOpTranspose, Matrix, MatrixSparsity, NonLinearOp, NonLinearOpAdjoint,
+    NonLinearOpSensAdjoint, OdeEquations, OdeEquationsAdjoint, OdeEquationsRef, OdeSolverConfig,
+    OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, Scalar, Vector,
 };
 
 pub struct AdjointContext<'a, Eqn, State, Method>
@@ -362,7 +362,8 @@ where
         let out_adjoint = match (with_out, eqn.out()) {
             (false, _) => <Eqn::M as Matrix>::zeros(0, 0, ctx),
             (true, Some(out)) => {
-                <Eqn::M as Matrix>::new_from_sparsity(nstates, nout, out.adjoint_sparsity(), ctx)
+                let sparsity = with_ncols::<Eqn::M>(out.adjoint_sparsity(), nout);
+                <Eqn::M as Matrix>::new_from_sparsity(nstates, nout, sparsity, ctx)
             }
             (true, None) => {
                 // With no output function, the integrated output is the identity on the state.
@@ -497,12 +498,11 @@ where
         let ctx = eqn.context().clone();
         // with no out operator there is no `g_p` term at all
         let out_sens_adjoint = match (with_out, eqn.out()) {
-            (true, Some(out)) => <Eqn::M as Matrix>::new_from_sparsity(
-                eqn.rhs().nparams(),
-                context.borrow().max_index,
-                out.sens_adjoint_sparsity(),
-                ctx,
-            ),
+            (true, Some(out)) => {
+                let ncols = context.borrow().max_index;
+                let sparsity = with_ncols::<Eqn::M>(out.sens_adjoint_sparsity(), ncols);
+                <Eqn::M as Matrix>::new_from_sparsity(eqn.rhs().nparams(), ncols, sparsity, ctx)
+            }
             _ => <Eqn::M as Matrix>::zeros(0, 0, ctx),
         };
         Self {
@@ -586,6 +586,18 @@ where
     fn jacobian_sparsity(&self) -> Option<<Self::M as Matrix>::Sparsity> {
         self.eqn.rhs().sens_adjoint_sparsity()
     }
+}
+
+/// `sparsity` with empty columns added at the end, up to `ncols`: the adjoint can have more channels
+/// than the output function has outputs.
+fn with_ncols<M: Matrix>(sparsity: Option<M::Sparsity>, ncols: usize) -> Option<M::Sparsity> {
+    sparsity.map(|s| {
+        if s.ncols() >= ncols {
+            return s;
+        }
+        M::Sparsity::try_from_indices(s.nrows(), ncols, s.indices())
+            .expect("failed to add empty columns to a sparsity pattern")
+    })
 }
 
 /// Adjoint equations for ODEs

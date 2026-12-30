@@ -53,6 +53,10 @@ num-traits = "0.2.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+# line numbers in backtraces, but no variables in a debugger: the test binaries are large
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

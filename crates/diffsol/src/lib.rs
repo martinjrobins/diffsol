@@ -153,8 +153,9 @@
 //! `derivative_solve_tolerance` (see [OdeSolverOptions]): make it small for gradients that agree
 //! with finite differences of the solver. [ExplicitRk] needs no solve, so its sensitivities are
 //! exact. Left out of error control, the sensitivities do not change the steps, unless a
-//! sensitivity solve fails: it is then retried after a Jacobian update, and if that fails too the
-//! step attempt is retried with a smaller step size. For the reverse mode of the
+//! sensitivity solve fails: it is then retried after a Jacobian update, which later steps use too,
+//! so their sizes can differ slightly from those of a solve without sensitivities. A larger
+//! `derivative_solve_max_iter` makes such failures rarer. For the reverse mode of the
 //! same derivative ('discretise-then-optimise'), see [StepVjp]. For a solution to the adjoint
 //! equations ('optimise-then-discretise'), see the Adjoint section below.
 //!

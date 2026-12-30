@@ -457,6 +457,9 @@ where
         let mut vjp_convergence = derivative_convergence;
         vjp_convergence.set_transient_updates(1);
 
+        // this can change the order, which the Newton matrix depends on
+        state.set_problem(problem)?;
+
         let op = if integrate_main_eqn {
             // setup linear solver for first step
             let mut bdf_callable = BdfCallable::new(&problem.eqn, problem.context().clone());
@@ -467,8 +470,6 @@ where
         } else {
             None
         };
-
-        state.set_problem(problem)?;
 
         let ctx = problem.eqn.context();
         let root_finder = if integrate_main_eqn {
@@ -498,6 +499,10 @@ where
 
         // init U matrix (deps only on order so need to update whenever order changes)
         let u = Self::_compute_r(state.order, Eqn::T::one());
+
+        // the first Newton matrix is for this step size, as after a checkpoint
+        let mut jacobian_update = JacobianUpdate::new(options);
+        jacobian_update.update_rhs_jacobian(state.h * alpha[state.order]);
 
         Ok(Self {
             convergence,
@@ -537,7 +542,7 @@ where
             state,
             tstop: None,
             root_finder,
-            jacobian_update: JacobianUpdate::new(&problem.ode_options),
+            jacobian_update,
             jacobian_check_pending: false,
             config,
         })
@@ -661,25 +666,11 @@ where
         state: SolverState,
         at: Option<(&Eqn::V, Eqn::T)>,
     ) -> Result<bool, DiffsolError> {
+        if self.jacobian_update.check_rhs_jacobian_update(c, &state) {
+            return self.refresh_jacobian_at(c, state, at);
+        }
         let (y, t) = at.unwrap_or((&self.state.y, self.state.t));
-        let did_update = if self.jacobian_update.check_rhs_jacobian_update(c, &state) {
-            let did_reset = if let Some(op) = self.op.as_mut() {
-                op.set_jacobian_is_stale();
-                self.nonlinear_solver.reset_jacobian(op, y, t)?;
-                true
-            } else if let Some(s_op) = self.s_op.as_mut() {
-                s_op.set_jacobian_is_stale();
-                self.nonlinear_solver
-                    .reset_jacobian(s_op, &self.state.s, self.state.t)?;
-                true
-            } else {
-                false
-            };
-            self.jacobian_update.update_rhs_jacobian(c);
-            self.jacobian_update.update_jacobian(c);
-            self.reset_etas();
-            did_reset
-        } else if self.jacobian_update.check_jacobian_update(c, &state) {
+        let did_update = if self.jacobian_update.check_jacobian_update(c, &state) {
             let did_reset = if let Some(op) = self.op.as_mut() {
                 self.nonlinear_solver.reset_jacobian(op, y, t)?;
                 true
@@ -701,6 +692,53 @@ where
             self.statistics.record_linear_solver_setup(state);
         }
         Ok(did_update)
+    }
+
+    /// Evaluate the rhs Jacobian at `at` (a state and time), or at the solver's state if `None`,
+    /// and rebuild the Newton matrix from it for `c`, recorded as an update for `state`. Returns
+    /// whether the matrix was updated.
+    fn refresh_jacobian_at(
+        &mut self,
+        c: Eqn::T,
+        state: SolverState,
+        at: Option<(&Eqn::V, Eqn::T)>,
+    ) -> Result<bool, DiffsolError> {
+        let (y, t) = at.unwrap_or((&self.state.y, self.state.t));
+        let did_update = if let Some(op) = self.op.as_mut() {
+            op.set_jacobian_is_stale();
+            self.nonlinear_solver.reset_jacobian(op, y, t)?;
+            true
+        } else if let Some(s_op) = self.s_op.as_mut() {
+            s_op.set_jacobian_is_stale();
+            self.nonlinear_solver
+                .reset_jacobian(s_op, &self.state.s, self.state.t)?;
+            true
+        } else {
+            false
+        };
+        self.jacobian_update.update_rhs_jacobian(c);
+        self.jacobian_update.update_jacobian(c);
+        self.reset_etas();
+        if did_update {
+            self.statistics.record_linear_solver_setup(state);
+        }
+        Ok(did_update)
+    }
+
+    /// Update the Newton matrix after a failed solve of the augmented equations: with the main
+    /// equations, to the exact matrix of that solve, from the rhs Jacobian at the solution of the
+    /// step's corrector.
+    fn sens_jacobian_update(
+        &mut self,
+        c: Eqn::T,
+        t_new: Eqn::T,
+        state: SolverState,
+    ) -> Result<bool, DiffsolError> {
+        if self.op.is_none() {
+            return self._jacobian_updates_at(c, state, None);
+        }
+        let y_new = self.y_new.clone();
+        self.refresh_jacobian_at(c, state, Some((&y_new, t_new)))
     }
 
     fn _update_step_size(&mut self, factor: Eqn::T, order: usize) -> Result<Eqn::T, DiffsolError> {
@@ -1071,6 +1109,13 @@ where
         weights
     }
 
+    /// The weights `1 / j` of the columns `j = 1..` of a history in the derivative of its
+    /// polynomial at the end of the step, multiplied by `h`: as
+    /// [Self::interpolate_derivative_from_diff] at `t1`.
+    fn end_derivative_weights() -> [Eqn::T; MAX_ORDER] {
+        std::array::from_fn(|i| Eqn::T::one() / Eqn::T::from_usize(i + 1).unwrap())
+    }
+
     // Interpolate the time derivative dy/dt of the BDF polynomial at time t.
     // Uses the product-rule differentiation of the interpolating polynomial from page 7 of [1].
     // For each term pi_i(t) = prod_{j=0}^{i-1} (t - (t1 - j*h)) / ((j+1)*h),
@@ -1250,10 +1295,9 @@ where
         // equations, shared by all channels, and the solution holds one channel per batch lane.
         // With the main equations, this is a linear solve with the Jacobian at the corrected
         // solution, the derivative of the step, converged to the derivative tolerance: if the
-        // Newton matrix is too poor a preconditioner for that, it is updated as for a failed
-        // Newton solve and the solve retried once, and only then does the step attempt fail.
-        // Without them (an adjoint solve backwards) it is the step's own solve, and a failure
-        // fails the step attempt
+        // Newton matrix is too poor a preconditioner for that, the solve is retried with its
+        // exact matrix, so that it does not cut the step. Without them (an adjoint solve
+        // backwards) it is the step's own solve, and a failure fails the step attempt
         let retries: &[_] = if self.op.is_some() {
             &[SolverState::FirstConvergenceFail]
         } else {
@@ -1282,7 +1326,7 @@ where
                 s.statistics.number_of_nonlinear_solver_iterations += convergence.niter();
                 result
             },
-            |s, state| s._jacobian_updates_at(c, state, None),
+            |s, state| s.sens_jacobian_update(c, t_new, state),
         )?;
         Self::_aug_deltas(&mut self.s_deltas, &self.state.s, &self.s_predict);
 
@@ -1297,8 +1341,8 @@ where
 
     /// Solve the second augmented equations for the step, with the state of the main and the
     /// first augmented equations at the end of the step. As for the first augmented equations,
-    /// if the Newton matrix is too poor a preconditioner, it is updated as for a failed Newton
-    /// solve and the solve retried once.
+    /// if the Newton matrix is too poor a preconditioner, the solve is retried with its exact
+    /// matrix.
     fn sensitivity2_solve(&mut self, t_new: Eqn::T) -> Result<(), DiffsolError> {
         let order = self.state.order;
         let s2_op = self.s2_op.as_mut().unwrap();
@@ -1338,7 +1382,7 @@ where
                 s.statistics.number_of_nonlinear_solver_iterations += s.s2_convergence.niter();
                 result
             },
-            |s, state| s._jacobian_updates_at(c, state, None),
+            |s, state| s.sens_jacobian_update(c, t_new, state),
         )?;
         Self::_aug_deltas(&mut self.s2_deltas, &self.state.s2, &self.s2_predict);
         if self.s2_op.as_ref().unwrap().eqn().out().is_some() {
@@ -1749,7 +1793,7 @@ where
             {
                 solve_result = Err(ode_solver_error!(SensitivitySolveFailed));
                 // with the main equations, the sensitivity solve has already updated the Newton
-                // matrix as for a first failure, and retried: cut the step
+                // matrix, and retried: cut the step
                 if self.op.is_some() {
                     convergence_fail = true;
                 }
@@ -1865,13 +1909,13 @@ where
 
                 // update statistics
                 self.statistics.number_of_error_test_failures += 1;
-                if self.statistics.number_of_error_test_failures - old_num_error_test_failures
-                    >= self.config.maximum_error_test_failures
-                {
+                let num_failures =
+                    self.statistics.number_of_error_test_failures - old_num_error_test_failures;
+                if num_failures >= self.config.maximum_error_test_failures {
                     return Err(DiffsolError::from(
                         OdeSolverError::TooManyErrorTestFailures {
                             time: self.state.t.to_f64().unwrap(),
-                            num_failures: self.statistics.number_of_error_test_failures,
+                            num_failures,
                         },
                     ));
                 }
@@ -1907,21 +1951,19 @@ where
                 state.y.copy_from(&self.y_predict);
             }
             state.t = self.t_predict;
-            // dy = diff[:, 1] / h, in one pass rather than a copy and a scale
-            let inv_h = Eqn::T::one() / state.h;
-            state
-                .dy
-                .axpy_v(inv_h, &state.diff.column(1), Eqn::T::zero());
-            // and likewise ds from the sensitivities' history; s is already the corrector's
+            // the derivative at the end of the step of the polynomial of the history
+            let (order, inv_h) = (state.order, Eqn::T::one() / state.h);
+            let derivative = |diff: &M, dx: &mut Eqn::V| {
+                let weights = Self::end_derivative_weights();
+                diff.gemv_cols(1, order + 1, inv_h, &weights[..order], Eqn::T::zero(), dx);
+            };
+            derivative(&state.diff, &mut state.dy);
+            // s is already the corrector's
             if self.s_op.is_some() {
-                state
-                    .ds
-                    .axpy_v(inv_h, &state.sdiff.column(1), Eqn::T::zero());
+                derivative(&state.sdiff, &mut state.ds);
             }
             if self.s2_op.is_some() {
-                state
-                    .ds2
-                    .axpy_v(inv_h, &state.s2diff.column(1), Eqn::T::zero());
+                derivative(&state.s2diff, &mut state.ds2);
             }
         }
 
@@ -2153,11 +2195,13 @@ where
         c: &mut BdfState<Eqn::V, M>,
     ) {
         let one = Eqn::T::one();
-        // fold in the readouts: y = diff[:, 0] at the end, and dy = diff[:, 1] / h before the
-        // rescale at the end of the step
+        // fold in the readouts: y = diff[:, 0] at the end, and dy = Σ_j diff[:, j] / (j h) before
+        // the rescale at the end of the step
         c.diff.column_mut(0).axpy(one, &c.y, one);
         Self::ad_rescale(&mut c.diff, end.order, step.h, step.h_end, true);
-        c.diff.column_mut(1).axpy(one / step.h, &c.dy, one);
+        let weights = Self::end_derivative_weights();
+        let weights = &weights[..step.order];
+        (c.diff).ger_cols(1, step.order + 1, one / step.h, weights, &c.dy);
 
         // c.y and c.dy are now folded in, so until the readouts at the end they hold the
         // corrector's right-hand side d_bar and its solution w
@@ -2424,7 +2468,7 @@ mod test {
             exponential_decay_problem_sens,
         },
         AdjointOdeSolverMethod, MatrixCommon, NalgebraLU, OdeBuilder, OdeEquations,
-        OdeSolverConfig, OdeSolverMethod, OdeSolverStopReason, Vector,
+        OdeSolverConfig, OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Vector,
     };
 
     type M = NalgebraMat<f64>;
@@ -2494,9 +2538,8 @@ mod test {
     }
 
     /// A sensitivity solve that the Newton matrix is too poor a preconditioner for (forced with
-    /// a small iteration limit) is retried after a Jacobian update and, if that fails too, fails
-    /// the step attempt, which is retried with a smaller step. Either way the run reaches the
-    /// same sensitivities.
+    /// a small iteration limit) is retried with its exact matrix, which converges in two
+    /// iterations, so no step attempt fails, and the run reaches the same sensitivities.
     #[test]
     fn bdf_sens_solve_failure_updates_jacobian() {
         for dae in [false, true] {
@@ -2504,9 +2547,7 @@ mod test {
             let (plain, _) = sens_run_on_ad_test_model(&plain_problem);
             let tol = <M as MatrixCommon>::V::from_element(3, 1e-6, Default::default());
 
-            // enough iterations for an updated matrix to converge, but not a stale one: the
-            // retries succeed, so no step attempt fails
-            let problem = ad_test_problem_for_sens::<M>(dae, Some(4));
+            let problem = ad_test_problem_for_sens::<M>(dae, Some(2));
             let (solver, _) = sens_run_on_ad_test_model(&problem);
             let stats = solver.get_statistics();
             assert!(
@@ -2518,19 +2559,39 @@ mod test {
                 .state()
                 .s
                 .assert_eq_norm(plain.state().s, &tol, 1e-6, 1.0);
+        }
+    }
 
-            // one fewer, and some retries fail too, so their steps are cut
-            let problem = ad_test_problem_for_sens::<M>(dae, Some(3));
-            let (solver, _) = sens_run_on_ad_test_model(&problem);
-            let stats = solver.get_statistics();
-            assert!(
-                stats.number_of_linear_solver_setups_from_second_convergence_fail > 0,
-                "no step was cut"
-            );
-            solver
-                .state()
-                .s
-                .assert_eq_norm(plain.state().s, &tol, 1e-6, 1.0);
+    /// A new solver from a changed state (for example after a reset) makes the same steps as a
+    /// replay from its first checkpoint, so its first Newton matrix is for order one, and not for
+    /// the order before the change.
+    #[test]
+    fn bdf_new_solver_from_changed_state_steps_as_replay() {
+        for tol in [1e-4, 1e-6, 1e-8, 1e-10] {
+            let mut problem = ad_test_problem_for_sens::<M>(true, None);
+            problem.rtol = tol;
+            problem.atol.fill(tol);
+            let mut solver = problem.bdf_sens::<LS>().unwrap();
+            while solver.order() < 3 {
+                solver.step().unwrap();
+            }
+            let mut state = solver.into_state();
+            // this marks the differences as out of date. The step size is small, so that the first
+            // step is accepted: a failed one makes a new Newton matrix
+            *state.as_mut().h *= 1e-3;
+            let mut solver = problem.bdf_solver_sens::<LS>(state).unwrap();
+            let mut replay = problem.bdf_sens::<LS>().unwrap();
+            replay.set_state(solver.state_clone());
+            for step in 0..20 {
+                solver.step().unwrap();
+                replay.step().unwrap();
+                let (a, b) = (solver.state(), replay.state());
+                let what = format!("step {step}, tolerance {tol}");
+                assert_eq!(a.t, b.t, "{what}");
+                assert_eq!(a.y.clone_as_vec(), b.y.clone_as_vec(), "{what}");
+                assert_eq!(a.s.clone_as_vec(), b.s.clone_as_vec(), "{what}");
+            }
+            assert_eq!(solver.get_statistics().number_of_nonlinear_solver_fails, 0);
         }
     }
 

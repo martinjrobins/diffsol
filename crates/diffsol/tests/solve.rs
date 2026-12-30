@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use diffsol::{
-    error::OdeSolverError,
+    error::{DiffsolError, NonLinearSolverError, OdeSolverError},
     ode_equations::test_models::{
         dydt_y2::dydt_y2_problem, exponential_decay::*, exponential_decay_with_algebraic::*,
         foodweb::foodweb_problem, gaussian_decay::gaussian_decay_problem, heat2d::heat2d_problem,
@@ -490,9 +490,9 @@ where
     }
 }
 
-/// As [RESETS_FACTOR], for a solution that grows after each reset, with tolerances of 1e-8. The
-/// largest error is that of tr_bdf2 (300), which has the lowest order.
-const GROWTH_FACTOR: f64 = 400.0;
+/// As [RESETS_FACTOR], with tolerances of 1e-8: the error of a method of low order, in tolerances,
+/// is larger for small tolerances. The largest error is that of tr_bdf2 (87).
+const GROWTH_FACTOR: f64 = 120.0;
 
 /// A nonlinear root and reset that depend on the state, the parameters and the time.
 fn check_logistic_resets<D, M, Method>(method: &Method, problem: OdeSolverProblem<ModelEqn<D, M>>)
@@ -569,8 +569,8 @@ fn check_state_at_reset_is_consistent<D, Method>(
     let (path, ..) = solver
         .solve_dense_with_checkpointing(&LOGISTIC_T_EVAL, None)
         .unwrap();
-    assert_eq!(path.len(), 4);
-    for segment in &path[..3] {
+    assert_eq!(path.len(), 3);
+    for segment in &path[..2] {
         let state = segment.last_checkpoint();
         let mut consistent = state.clone();
         method.set_consistent(&problem, &mut consistent).unwrap();
@@ -751,8 +751,6 @@ where
     Method: OdeMethod<Eqn>,
 {
     let t_eval = [0.0, 0.7, 3.3, 9.0];
-    // cubic Hermite interpolation between steps: its error grows with the step size
-    const INTERPOLATED: f64 = 250.0;
     let mut y = problem.context().vector_zeros(2);
 
     let mut solver = method.solver(&problem).unwrap();
@@ -766,7 +764,7 @@ where
         path[0]
             .interpolate::<NoCheckpointingSolver<_, _>>(None, t, &mut y)
             .unwrap();
-        assert_state(&problem, "one segment", &y, &exact_decay(t), INTERPOLATED);
+        assert_state(&problem, "one segment", &y, &exact_decay(t), FACTOR);
     }
 
     // the replay solver makes the other segments again
@@ -775,7 +773,7 @@ where
     assert!(path[0].needs_solver());
     for t in t_eval.into_iter().rev() {
         path[0].interpolate(Some(&mut solver), t, &mut y).unwrap();
-        assert_state(&problem, "many segments", &y, &exact_decay(t), INTERPOLATED);
+        assert_state(&problem, "many segments", &y, &exact_decay(t), FACTOR);
     }
 }
 
@@ -862,6 +860,36 @@ where
         OdeSolverError::TooManyTimesteps { num_steps: 2, .. }
     );
     assert_eq!(solver.state().t, time);
+}
+
+/// A step that fails the error test the maximum number of times is an error, which does not count
+/// the failures of the steps before.
+fn check_max_error_test_failures<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64>,
+    Method: OdeMethod<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    // much too large for the tolerances
+    *solver.state_mut().h = 1e3;
+    solver.step().unwrap();
+    let before = solver.get_statistics().number_of_error_test_failures;
+    assert!(before > 0);
+
+    *solver
+        .config_mut()
+        .as_base_mut()
+        .maximum_error_test_failures = 2;
+    *solver.state_mut().h = 1e3;
+    assert_solver_error!(
+        solver.step(),
+        OdeSolverError::TooManyErrorTestFailures {
+            num_failures: 2,
+            ..
+        }
+    );
+    let after = solver.get_statistics().number_of_error_test_failures;
+    assert_eq!(after - before, 2);
 }
 
 /// The maximum time step limits the steps in both directions of time, also when the state or the
@@ -1021,6 +1049,40 @@ fn check_default_consistent_state<Eqn, Method>(
     assert_state(problem, "dy", state.as_ref().dy, dy, FACTOR);
 }
 
+/// Algebraic equations with no solution are an error, with and without a line search.
+fn check_no_consistent_state<Eqn, Method>(method: &Method, mut problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64>,
+    Method: OdeMethod<Eqn>,
+{
+    for line_search in [false, true] {
+        problem.ic_options.use_linesearch = line_search;
+        match method.state(&problem) {
+            Err(DiffsolError::NonLinearSolverError(
+                NonLinearSolverError::InitialConditionDidNotConverge,
+            )) => {}
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+}
+
+/// The `dy` of the state after each step is the derivative of the solution: the interpolation of
+/// the checkpoints uses it.
+fn check_dy_after_steps<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64>,
+    Method: OdeMethod<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    while solver.state().t < 10.0 {
+        solver.step().unwrap();
+        let state = solver.state();
+        let expected: Vec<_> = exact_decay(state.t).iter().map(|y| -K * y).collect();
+        assert_state(&problem, "dy", state.dy, &expected, FACTOR);
+    }
+}
+
 /// #481: with no mass matrix, `set_consistent` sets `dy = f(y)` after a change to `y`.
 fn check_set_consistent<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
 where
@@ -1148,6 +1210,56 @@ fn scalar_decay<M: Matrix<T = f64> + 'static>(
         .unwrap()
 }
 
+/// As [exponential_decay_with_reset_problem], with a root and a reset that have no derivatives.
+fn decay_with_reset_no_derivatives<M: Matrix<T = f64> + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>> {
+    OdeBuilder::<M>::new()
+        .rhs_implicit(
+            |y, _, _, dy| {
+                dy[0] = -K * y[0];
+                dy[1] = -K * y[1];
+            },
+            |_, _, _, v, jv| {
+                jv[0] = -K * v[0];
+                jv[1] = -K * v[1];
+            },
+        )
+        .init(|_, _, y| y.fill(1.0), 2)
+        .root(
+            |y, _, _, g| {
+                g[0] = y[0] - 0.6;
+                g[1] = y[0] - 0.3;
+            },
+            2,
+        )
+        .reset(|_, _, _, y| y.fill(0.4))
+        .build()
+        .unwrap()
+}
+
+/// `u' = -u`, `0 = v^2 + 1`, which has no solution.
+fn dae_with_no_solution<M: Matrix<T = f64> + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>> {
+    OdeBuilder::<M>::new()
+        .rhs_implicit(
+            |x, _, _, y| {
+                y[0] = -x[0];
+                y[1] = x[1] * x[1] + 1.0;
+            },
+            |x, _, _, v, y| {
+                y[0] = -v[0];
+                y[1] = 2.0 * x[1] * v[1];
+            },
+        )
+        .mass(|v, _, _, beta, y| {
+            y[0] = v[0] + beta * y[0];
+            y[1] *= beta;
+        })
+        .init(|_, _, y| y.fill(0.5), 2)
+        .build()
+        .unwrap()
+}
+
 /// `y' = -0.1 y` with a root at t = 0.999.
 fn decay_with_time_root<M: Matrix<T = f64> + 'static>(
 ) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>> {
@@ -1264,6 +1376,7 @@ solver_tests! {
         root_on_the_step_to_a_stop_time: check_root_on_the_step_to_a_stop_time(decay_with_time_root::<M>());
 
         resets: check_resets(exponential_decay_with_reset_problem::<M>());
+        resets_no_derivatives: check_resets(decay_with_reset_no_derivatives::<M>());
         resets_staged: check_staged_resets(exponential_decay_with_reset_problem::<M>());
         resets_batched: check_batched_reset(exponential_decay_with_time_reset_problem::<M>(2));
         reset_after_step: check_reset_after_step(exponential_decay_with_reset_problem::<M>());
@@ -1276,6 +1389,7 @@ solver_tests! {
         param_sweep: check_param_sweep(exponential_decay_problem::<M>(1).0);
         param_change_between_solvers: check_param_change_between_solvers(exponential_decay_problem::<M>(1).0);
         set_consistent: check_set_consistent(exponential_decay_problem::<M>(1).0);
+        dy_after_steps: check_dy_after_steps(exponential_decay_problem::<M>(1).0);
 
         interpolate: check_interpolate(exponential_decay_problem::<M>(1).0);
         interpolate_out: check_interpolate(exponential_decay_problem_with_root::<M>(true));
@@ -1288,6 +1402,7 @@ solver_tests! {
 
         config: check_config(robertson_ode::<M>(1).0);
         max_number_of_timesteps: check_max_number_of_timesteps(exponential_decay_problem::<M>(1).0);
+        max_error_test_failures: check_max_error_test_failures(exponential_decay_problem::<M>(1).0);
         max_timestep: check_max_timestep(exponential_decay_problem::<M>(1).0);
         fixed_step: check_fixed_step(exponential_decay_problem::<M>(1).0);
         nan: check_nan_lane(nan_lane_problem(1));
@@ -1337,6 +1452,7 @@ solver_tests! {
         consistent_state_dae: check_consistent_state(exponential_decay_with_algebraic_problem_sens::<M>().0, &[1.0; 3], &[-0.1; 3]);
         consistent_state_mass: check_consistent_state(exponential_decay_problem_with_mass::<M>().0, &[1.0; 2], &[-0.05, -0.1]);
         consistent_state_off_diagonal_mass: check_off_diagonal_mass(dae_with_mass::<M>);
+        no_consistent_state: check_no_consistent_state(dae_with_no_solution::<M>());
         set_consistent_time_dependent_mass: check_set_consistent_time_dependent_mass(nonlinear_algebraic_time_dependent_mass_problem::<M>());
     }
 
@@ -1491,7 +1607,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem::<M>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          43        0      46       0     13      1      0      0     0    12    48     2     1     0
+        bdf          43        0      46       0     12      1      0      0     0    11    48     2     1     0
         tr_bdf2      46        0     110       0      8      1      0      0     0     7   112     2     1     0
         esdirk34     18        0      66       0      6      1      0      0     0     5    68     2     1     0
         tsit45        9        0       0       0      0      0      0      0     0     0    56     0     0     0
@@ -1503,7 +1619,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(FaerLU<f64>, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem::<FaerMat<f64>>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          43        0      46       0     13      1      0      0     0    12    48     2     1     0
+        bdf          43        0      46       0     12      1      0      0     0    11    48     2     1     0
         tr_bdf2      46        0     110       0      8      1      0      0     0     7   112     2     1     0
         esdirk34     18        0      66       0      6      1      0      0     0     5    68     2     1     0
         tsit45        9        0       0       0      0      0      0      0     0     0    56     0     0     0
@@ -1528,7 +1644,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             exponential_decay_with_algebraic_problem::<M>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          30        0      31       0     12      1      0      0     0    11    38     9     3     0
+        bdf          30        0      31       0     11      1      0      0     0    10    38     9     3     0
         tr_bdf2      10        0      28       0      7      1      0      0     0     6    35     9     3     0
         esdirk34      7        0      27       0      6      1      0      0     0     5    34     9     3     0
         "###);
@@ -1539,7 +1655,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson::<M>(false), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         306        7     638      10     79      1     10      0     7    61   644    42    14     0
+        bdf         306        7     638      10     78      1     10      0     7    60   644    42    14     0
         tr_bdf2     290        0    1606       7     56      1      7      0     0    48  1612    36    12     0
         esdirk34    232        0    2013      14     66      1     12      2     0    51  2019    48    16     0
         "###);
@@ -1550,7 +1666,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson::<M>(true), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         306        7     638      10     79      1     10      0     7    61   644    43    14     0
+        bdf         306        7     638      10     78      1     10      0     7    60   644    43    14     0
         tr_bdf2     290        0    1606       7     56      1      7      0     0    48  1612    37    12     0
         esdirk34    232        0    2013      14     66      1     12      2     0    51  2019    49    16     0
         "###);
@@ -1561,7 +1677,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson_ode::<M>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         391        2     812       5     82      1      5      0     2    74     0     0     0     0
+        bdf         391        2     812       5     81      1      5      0     2    73     0     0     0     0
         tr_bdf2     378        1    2130       7     76      1      7      0     1    67     0     0     0     0
         esdirk34    252        0    2708       9     76      1      9      0     0    66     0     0     0     0
         "###);
@@ -1572,7 +1688,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             robertson_ode::<M>(3), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         391        2     812       5     82      1      5      0     2    74     0     0     0     0
+        bdf         391        2     812       5     81      1      5      0     2    73     0     0     0     0
         tr_bdf2     378        1    2130       7     76      1      7      0     1    67     0     0     0     0
         esdirk34    252        0    2708       9     76      1      9      0     0    66     0     0     0     0
         "###);
@@ -1583,7 +1699,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             dydt_y2_problem::<M>(false, 10), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         157        4     275       0     33      1      0      0     4    28   277    40     4     0
+        bdf         157        4     275       0     32      1      0      0     4    27   277    40     4     0
         tr_bdf2     172        0     862       0     17      1      0      0     0    16   864    40     4     0
         esdirk34    100        2    1346       3     18      1      3      0     2    12  1348    40     4     0
         "###);
@@ -1594,7 +1710,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             dydt_y2_problem::<M>(true, 10), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         157        4     275       0     33      1      0      0     4    28   277     5     4     0
+        bdf         157        4     275       0     32      1      0      0     4    27   277     5     4     0
         tr_bdf2     172        0     862       0     17      1      0      0     0    16   864     5     4     0
         esdirk34    100        2    1346       3     18      1      3      0     2    12  1348     5     4     0
         "###);
@@ -1605,7 +1721,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             gaussian_decay_problem::<M>(10), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          64        6      97       0     23      1      0      0     6    16    99    20     2     0
+        bdf          64        6      97       0     22      1      0      0     6    15    99    20     2     0
         tr_bdf2      94        1     362       0     17      1      0      0     1    15   364    20     2     0
         esdirk34     52        1     434       0     16      1      0      0     1    14   436    20     2     0
         "###);
@@ -1616,7 +1732,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(FaerSparseLU<f64>, [bdf, tr_bdf2, esdirk34],
             heat2d_problem::<FaerSparseMat<f64>, 10>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         158        0     176       0     29      1      0      0     0    28     0     0     0     0
+        bdf         158        0     176       0     28      1      0      0     0    27     0     0     0     0
         tr_bdf2     298        0     692       0     31      1      0      0     0    30     0     0     0     0
         esdirk34    137        1     485       0     20      1      0      0     1    18     0     0     0     0
         "###);
@@ -1627,7 +1743,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(FaerSparseLU<f64>, [bdf, tr_bdf2, esdirk34],
             foodweb_problem::<FaerSparseMat<f64>, 10>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         146        0     298      13     41      1     13      0     0    27     0     0     0     0
+        bdf         146        0     297      13     40      1     13      0     0    26     0     0     0     0
         tr_bdf2     165        0     659       8     27      1      8      0     0    18     0     0     0     0
         esdirk34     92        1     577       7     22      1      7      0     1    13     0     0     0     0
         "###);
@@ -1664,7 +1780,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (exponential_decay_with_reset_problem::<M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         120       24     202       0     66      1      0      0    24    41   216     6     3     0
+        bdf         120       24     202       0     65      1      0      0    24    40   216     6     3     0
         tr_bdf2      75        0     177       0     10      1      0      0     0     9   191     4     2     0
         esdirk34     38        0     138       0      8      1      0      0     0     7   152     2     1     0
         tsit45       13        0       0       0      0      0      0      0     0     0    92     0     0     0

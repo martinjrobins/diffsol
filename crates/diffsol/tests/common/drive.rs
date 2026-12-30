@@ -87,7 +87,7 @@ where
     Eqn: OdeEquations<T = f64> + 'a,
     S: OdeSolverMethod<'a, Eqn>,
 {
-    solver.set_stop_time(2.1).unwrap();
+    solver.set_stop_time(1.7).unwrap();
     let (tau, _) = step_to_root(&mut solver);
     let step_end = solver.state().t;
     assert!(step_end > tau);
@@ -114,7 +114,7 @@ where
             }
         }
     };
-    let (mut before, mut after) = (0.3, 2.1);
+    let (mut before, mut after) = (0.3, 1.7);
     let last = loop {
         let last = 0.5 * (before + after);
         assert!(before < last && last < after, "no last time at the root");

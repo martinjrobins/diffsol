@@ -19,22 +19,20 @@ use diffsol::{
     VjpPass2,
 };
 
-/// The error of the gradients and the Hessian-vector products of dense solves that is permitted. The
-/// largest error is that of BDF (170).
-const DENSE_FACTOR: f64 = 250.0;
-/// As [DENSE_FACTOR], for staged solves, which can have other steps. The largest error is that of
-/// tr_bdf2 (1900).
-const STAGED_FACTOR: f64 = 2500.0;
-/// As [FACTOR], for cotangents that are pulled back through all the steps to t = 5. The
-/// largest error is that of BDF (75).
-const TRAJECTORY_FACTOR: f64 = 100.0;
+/// The error that is permitted for staged solves, which can have other steps. The largest error is
+/// that of tr_bdf2 (690).
+const STAGED_FACTOR: f64 = 1000.0;
 
-/// `problem` with only the states in the error control, and accurate Newton solves.
+/// `problem` with only the states in the error control, and accurate Newton solves. The iteration
+/// limit is one that no derivative solve reaches: a failed one updates the Newton matrix, and the
+/// solves that are compared would then have different steps.
 fn accurate_uncontrolled<Eqn: OdeEquations<T = f64>>(
     problem: OdeSolverProblem<Eqn>,
 ) -> OdeSolverProblem<Eqn> {
     let mut problem = uncontrolled(problem);
     problem.ode_options.nonlinear_solver_tolerance = 1e-6;
+    problem.ode_options.derivative_solve_tolerance = 1e-5;
+    problem.ode_options.derivative_solve_max_iter = 50;
     problem
 }
 
@@ -142,7 +140,7 @@ where
             let steps = &steps[..nsteps];
             let (p_bar, p_bar2) = pull_back(&mut solver, steps, &mut lambda, &mut mu);
             let actual = pair_products(&start, &lambda, &mu, &p_bar2, &pairs);
-            assert_values(&problem, &what, &actual, &expected, TRAJECTORY_FACTOR);
+            assert_values(&problem, &what, &actual, &expected, FACTOR);
 
             let mut p_first = Eqn::V::zeros(nparams, ctx.clone());
             for step in steps.iter().rev() {
@@ -202,13 +200,7 @@ where
             let (p, p2) = run(&mut problem, &seed[k], &c[i], &c2[i * 3 + k]);
             let what = format!("loss {i}, direction {k}");
             for (all, one) in [(&p_bar[i], p), (&p_bar2[i * 3 + k], p2)] {
-                assert_values(
-                    &problem,
-                    &what,
-                    &to_vec(all),
-                    &to_vec(&one),
-                    TRAJECTORY_FACTOR,
-                );
+                assert_values(&problem, &what, &to_vec(all), &to_vec(&one), FACTOR);
             }
         }
     }
@@ -300,13 +292,7 @@ where
     for (j, dy) in columns(&dys).iter().enumerate() {
         for (k, dy) in channels(dy, nk).iter().enumerate() {
             let expected = to_vec(&columns(&sens[k])[j]);
-            assert_solution(
-                problem,
-                &format!("{what}, dy {k}"),
-                dy,
-                &expected,
-                DENSE_FACTOR,
-            );
+            assert_solution(problem, &format!("{what}, dy {k}"), dy, &expected, FACTOR);
         }
     }
 
@@ -339,7 +325,7 @@ where
             &format!("{what}, gradient"),
             &actual,
             &expected,
-            DENSE_FACTOR,
+            FACTOR,
         );
 
         let (mut actual, mut expected) = (Vec::new(), Vec::new());
@@ -362,7 +348,7 @@ where
             &format!("{what}, Hessian"),
             &actual,
             &expected,
-            DENSE_FACTOR,
+            FACTOR,
         );
     }
 
@@ -479,7 +465,7 @@ fn check_times_near_reset<D, Method>(
     let problem = accurate_uncontrolled(problem);
     let new_solver = || method.solver_vjp2(&problem).unwrap();
     let [tau, between, _] = times_near_first_root(new_solver());
-    check_dense(method, &problem, &[0.3, tau, between, 2.1]);
+    check_dense(method, &problem, &[0.3, tau, between, 1.7]);
     // a root at the last time within the roundoff: there is no reset
     for last in last_times_at_root(new_solver) {
         let tape = check_dense(method, &problem, &[0.3, last]);
@@ -499,7 +485,7 @@ fn check_times_near_stop<D, Method>(
     let problem = accurate_uncontrolled(problem);
     let new_solver = || method.solver_vjp2(&problem).unwrap();
     let [tau, between, step_end] = times_near_first_root(new_solver());
-    for t_eval in [[0.2, tau, between, 2.1], [0.2, between, step_end, 2.1]] {
+    for t_eval in [[0.2, tau, between, 1.7], [0.2, between, step_end, 1.7]] {
         let tape = check_dense(method, &problem, &t_eval);
         assert_eq!(tape.t_eval().len(), 2);
     }
@@ -710,8 +696,8 @@ solver_tests! {
         solve_batched: check_solve(logistic_batched::<Logistic, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 0);
         solve_from_first_time: check_solve(ad_test::<M>(false), &[], &[0.0, 0.33, 1.0, 2.0], 0);
 
-        resets: check_solve(logistic::<LogisticReset, M>(), &[], &LOGISTIC_T_EVAL, 3);
-        resets_batched: check_solve(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 3);
+        resets: check_solve(logistic::<LogisticReset, M>(), &[], &LOGISTIC_T_EVAL, 2);
+        resets_batched: check_solve(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 2);
         resets_staged: check_staged(logistic::<LogisticReset, M>(), &LOGISTIC_T_EVAL);
         stops_on_root: check_stops_on_root(logistic::<LogisticRoot, M>(), &[]);
         stops_on_root_batched: check_stops_on_root(logistic_batched::<LogisticRoot, M>(), &SEED_BATCHED);
@@ -738,10 +724,10 @@ solver_tests! {
         robertson_ode: check_solve(robertson_model::<false, M>(1e-6, 1e-8), &[], &[0.4, 4.0, 40.0], 0);
         robertson_dae: check_solve(robertson_model::<true, M>(1e-6, 1e-8), &[], &[0.4, 4.0, 40.0], 0);
 
-        resets_mass: check_solve(logistic::<LogisticResetMass, M>(), &[], &LOGISTIC_T_EVAL, 3);
+        resets_mass: check_solve(logistic::<LogisticResetMass, M>(), &[], &LOGISTIC_T_EVAL, 2);
         resets_mass_staged: check_staged(logistic::<LogisticResetMass, M>(), &LOGISTIC_T_EVAL);
-        resets_dae: check_solve(logistic::<LogisticDaeReset, M>(), &[], &LOGISTIC_T_EVAL, 3);
-        resets_dae_batched: check_solve(logistic_batched::<LogisticDaeReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 3);
+        resets_dae: check_solve(logistic::<LogisticDaeReset, M>(), &[], &LOGISTIC_T_EVAL, 2);
+        resets_dae_batched: check_solve(logistic_batched::<LogisticDaeReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 2);
         resets_dae_staged: check_staged(logistic::<LogisticDaeReset, M>(), &LOGISTIC_T_EVAL);
         stops_on_root_mass: check_stops_on_root(logistic::<NoReset<LogisticResetMass>, M>(), &[]);
         stops_on_root_dae: check_stops_on_root(logistic::<LogisticDaeRoot, M>(), &[]);
@@ -758,11 +744,11 @@ solver_tests! {
 
     mod faer<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         steps: check_pull_back(ad_test::<M>(false));
-        resets_batched: check_solve(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 3);
+        resets_batched: check_solve(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 2);
     }
 
     mod faer_implicit<FaerMat<f64>, FaerLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        resets_dae: check_solve(logistic::<LogisticDaeReset, M>(), &[], &LOGISTIC_T_EVAL, 3);
+        resets_dae: check_solve(logistic::<LogisticDaeReset, M>(), &[], &LOGISTIC_T_EVAL, 2);
     }
 
     // the logistic models have no sparsity pattern
@@ -786,12 +772,12 @@ solver_tests! {
     #[cfg(feature = "cuda")]
     mod cuda<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34, tsit45] {
         solve: check_solve(logistic::<Logistic, M>(), &[], &LOGISTIC_T_EVAL, 0);
-        resets_batched: check_solve(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 3);
+        resets_batched: check_solve(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED, &LOGISTIC_T_EVAL, 2);
     }
 
     #[cfg(feature = "cuda")]
     mod cuda_implicit<diffsol::CudaMat<f64>, diffsol::CudaLU<f64>> for [bdf, tr_bdf2, esdirk34] {
-        resets_dae: check_solve(logistic::<LogisticDaeReset, M>(), &[], &LOGISTIC_T_EVAL, 3);
+        resets_dae: check_solve(logistic::<LogisticDaeReset, M>(), &[], &LOGISTIC_T_EVAL, 2);
     }
 }
 
@@ -1014,10 +1000,10 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<Logistic, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         134        0     288       0     33      1      0      0     0    32     0     0     0     0
-        tr_bdf2     596        0    3717       0     77      1      0      0     0    76     0     0     0     0
-        esdirk34    141        0    1804       0     21      1      0      0     0    20     0     0     0     0
-        tsit45       29        0       0       0      0      0      0      0     0     0     0     0     0     0
+        bdf         120        0     258       0     31      1      0      0     0    30     0     0     0     0
+        tr_bdf2     511        0    3237       0     68      1      0      0     0    67     0     0     0     0
+        esdirk34    115        0    1492       0     20      1      0      0     0    19     0     0     0     0
+        tsit45       25        0       0       0      0      0      0      0     0     0     0     0     0     0
         "###);
     }
 
@@ -1026,10 +1012,10 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (logistic::<LogisticReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         214       22     591       0    105      1      0      0    22    82     0     0     0     0
-        tr_bdf2     776        1    4749       0    100      1      0      0     1    98     0     0     0     0
-        esdirk34    147        1    1904       0     25      1      0      0     1    23     0     0     0     0
-        tsit45       33        1       0       0      0      0      0      0     0     0     0     0     0     0
+        bdf         172       14     452       0     76      1      0      0    14    61     0     0     0     0
+        tr_bdf2     657        1    4005       0     88      1      0      0     1    86     0     0     0     0
+        esdirk34    116        0    1475       0     18      1      0      0     0    17     0     0     0     0
+        tsit45       26        0       0       0      0      0      0      0     0     0     0     0     0     0
         "###);
     }
 
@@ -1038,9 +1024,9 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34],
             (logistic::<LogisticDaeReset, M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf         219       23     698       0    117      1      6      0    23    87     0     0     0     0
-        tr_bdf2     607        1    6270       0     88      1      0      0     1    86     0     0     0     0
-        esdirk34    313      121    7690       0    275      1      3      0   121   150     0     0     0     0
+        bdf         177       15     536       0     89      1      7      0    15    66     0     0     0     0
+        tr_bdf2     466        0    5006       0     67      1      0      0     0    66     0     0     0     0
+        esdirk34    105        0    1939       1     24      1      2      0     0    21     0     0     0     0
         "###);
     }
 }

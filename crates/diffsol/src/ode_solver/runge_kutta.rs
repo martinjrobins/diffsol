@@ -287,6 +287,11 @@ where
         self.s2diff.nrows() > 0
     }
 
+    /// The state and time of stage `i`, the stage that was solved last, of a step of size `h`.
+    pub(crate) fn stage_state(&self, i: usize, h: Eqn::T) -> (&Eqn::V, Eqn::T) {
+        (&self.old_state.y, self.state.t + self.tableau.c()[i] * h)
+    }
+
     /// The state of the first augmented equations at the stage that was solved last.
     pub(crate) fn stage_aug_state(&self) -> &Eqn::V {
         &self.old_state.s
@@ -962,8 +967,8 @@ where
     pub(crate) fn error_norm(
         &mut self,
         _h: Eqn::T,
-        augmented_eqn: Option<&mut impl AugmentedOdeEquations<Eqn>>,
-        linear_solver: impl FnOnce(&mut Eqn::V) -> Result<(), DiffsolError>,
+        augmented_eqn: Option<&impl AugmentedOdeEquations<Eqn>>,
+        linear_solver: impl Fn(&mut Eqn::V) -> Result<(), DiffsolError>,
     ) -> Result<Eqn::T, DiffsolError> {
         let s = self.tableau.s();
         let mut error_norm = Eqn::T::zero();
@@ -1013,6 +1018,10 @@ where
                 Eqn::T::zero(),
                 sens_error,
             );
+            // the state's filter removes the algebraic components.
+            if self.problem.eqn.mass().is_some() {
+                linear_solver(sens_error)?;
+            }
             let atol = aug_eqn.atol().unwrap();
             let err = sens_error.squared_norm(&self.state.s, atol, rtol);
             error_norm = error_norm.max(err);

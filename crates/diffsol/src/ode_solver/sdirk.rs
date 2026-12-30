@@ -497,9 +497,9 @@ where
     /// Solve stage `i` of the augmented equations, if any. With the main equations, these are
     /// the forward sensitivities, a linear solve with the stage's Jacobian, the derivative of
     /// the stage, converged to the derivative tolerance: if the Newton matrix is too poor a
-    /// preconditioner for that, it is updated as for a failed Newton solve and the solve retried
-    /// once, and only then does the step attempt fail. Without them (an adjoint solve backwards)
-    /// it is the stage's own solve, and a failure fails the step attempt.
+    /// preconditioner for that, the solve is retried with its exact matrix, so that it does not
+    /// cut the step. Without them (an adjoint solve backwards) it is the stage's own solve, and a
+    /// failure fails the step attempt.
     fn do_stage_sens(&mut self, i: usize, h: Eqn::T) -> Result<(), DiffsolError> {
         if self.s_op.is_none() {
             return Ok(());
@@ -527,7 +527,7 @@ where
                     false,
                 )
             },
-            |s, state| s.jacobian_updates_at(h, state, None),
+            |s, state| s.sens_jacobian_update(i, h, state),
         )?;
         if self.s2_op.is_none() {
             return Ok(());
@@ -550,8 +550,24 @@ where
                     true,
                 )
             },
-            |s, state| s.jacobian_updates_at(h, state, None),
+            |s, state| s.sens_jacobian_update(i, h, state),
         )
+    }
+
+    /// Update the Newton matrix after a failed solve of [Self::do_stage_sens]: with the main
+    /// equations, to the exact matrix of that solve, from the rhs Jacobian at stage `i`'s solution.
+    fn sens_jacobian_update(
+        &mut self,
+        i: usize,
+        h: Eqn::T,
+        state: SolverState,
+    ) -> Result<bool, DiffsolError> {
+        if self.op.is_none() {
+            return self.jacobian_updates_at(h, state, None);
+        }
+        let (y_i, t_i) = self.rk.stage_state(i, h);
+        let y_i = y_i.clone();
+        self.refresh_jacobian_at(h, state, Some((&y_i, t_i)))
     }
 
     fn update_op_step_size(&mut self, h: Eqn::T) {
@@ -713,7 +729,7 @@ where
                     true
                 } else if self.do_stage_sens(i, h).is_err() {
                     // with the main equations, the sensitivity solve has already updated the
-                    // Newton matrix as for a first failure, and retried: cut the step
+                    // Newton matrix, and retried: cut the step
                     if self.op.is_some() {
                         updated_jacobian = true;
                     }
@@ -760,29 +776,21 @@ where
                 // no error control: accept the step
                 break 'step (Eqn::T::one(), Eqn::T::zero());
             }
-            let error_norm = if self.problem().eqn().mass().is_some() && self.op.is_some() {
-                let linear_solver = |x: &mut Eqn::V| {
-                    let mass = self.op.as_ref().unwrap().current_mass();
+            let has_mass = self.problem().eqn().mass().is_some();
+            let linear_solver = |x: &mut Eqn::V| {
+                if has_mass {
+                    let mass = match (self.op.as_ref(), self.s_op.as_ref()) {
+                        (Some(op), _) => op.current_mass(),
+                        // an adjoint solve backwards
+                        (None, s_op) => s_op.unwrap().current_mass(),
+                    };
                     let new_x = x.clone();
                     mass.gemv(Eqn::T::one(), &new_x, Eqn::T::zero(), x);
-                    self.nonlinear_solver.solve_linearised_in_place(x)
-                };
-                self.rk.error_norm(
-                    h,
-                    self.s_op.as_mut().map(|s_op| s_op.eqn_mut()),
-                    linear_solver,
-                )?
-            } else {
-                let linear_solver =
-                    |x: &mut Eqn::V| self.nonlinear_solver.solve_linearised_in_place(x);
-                // let linear_solver = |_x: &mut Eqn::V| Ok(());
-                self.rk.error_norm(
-                    h,
-                    self.s_op.as_mut().map(|s_op| s_op.eqn_mut()),
-                    linear_solver,
-                )?
+                }
+                self.nonlinear_solver.solve_linearised_in_place(x)
             };
-            //let error_norm = self.rk.error_norm(h, self.s_op.as_mut().map(|s_op| s_op.eqn_mut()), |_err: &mut Eqn::V| Ok(()))?;
+            let s_eqn = self.s_op.as_ref().map(|s_op| s_op.eqn());
+            let error_norm = self.rk.error_norm(h, s_eqn, linear_solver)?;
 
             let maxiter = self.convergence.max_iter() as f64;
             let niter = self.convergence.niter() as f64;
@@ -1177,18 +1185,16 @@ mod test {
     }
 
     /// A sensitivity solve that the Newton matrix is too poor a preconditioner for (forced with
-    /// a small iteration limit) is retried after a Jacobian update, which converges, so no step
-    /// attempt fails, and the run reaches the same sensitivities.
+    /// a small iteration limit) is retried with its exact matrix, which converges in two
+    /// iterations, so no step attempt fails, and the run reaches the same sensitivities.
     #[test]
     fn sdirk_sens_solve_failure_updates_jacobian() {
         for dae in [false, true] {
             let plain_problem = ad_test_problem_for_sens::<M>(dae, None);
-            let mut plain = plain_problem.tr_bdf2_sens::<LS>().unwrap();
+            let mut plain = plain_problem.esdirk34_sens::<LS>().unwrap();
             step_times(&mut plain);
-            // enough iterations for an updated matrix to converge, but not a stale one: fewer
-            // and the retries fail too, more and no solve fails
-            let problem = ad_test_problem_for_sens::<M>(dae, Some(3));
-            let mut solver = problem.tr_bdf2_sens::<LS>().unwrap();
+            let problem = ad_test_problem_for_sens::<M>(dae, Some(2));
+            let mut solver = problem.esdirk34_sens::<LS>().unwrap();
             step_times(&mut solver);
             let stats = solver.get_statistics();
             assert!(
