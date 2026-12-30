@@ -1638,7 +1638,7 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(diffsol::CudaLU<f64>, [bdf, tr_bdf2, esdirk34, tsit45],
             exponential_decay_problem::<diffsol::CudaMat<f64>>(1), solve_by_steps), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          43        0      46       0     13      1      0      0     0    12    48     2     1     0
+        bdf          43        0      46       0     12      1      0      0     0    11    48     2     1     0
         tr_bdf2      46        0     110       0      8      1      0      0     0     7   112     2     1     0
         esdirk34     18        0      66       0      6      1      0      0     0     5    68     2     1     0
         tsit45        9        0       0       0      0      0      0      0     0     0    56     0     0     0

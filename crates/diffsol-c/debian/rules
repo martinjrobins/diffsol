@@ -38,7 +38,10 @@ export DIFFSOL_SONAME := libdiffsol.so.$(SOVERSION)
 	dh $@
 
 override_dh_auto_build:
-	cargo build -p diffsol-c --release --features $(FEATURES)
+	# with the single codegen unit of the release profile, rustc runs out of memory on the arm64
+	# CI runners (its peak is 13 GB, against 5 GB with 16 units)
+	cargo build -p diffsol-c --release --features $(FEATURES) \
+		--config profile.release.package.diffsol-c.codegen-units=16
 	# llvm-sys links LLVM statically if it does not find the shared library: stop if it did
 	readelf -d $(CARGO_TARGET_DIR)/release/libdiffsol_c.so | grep -q 'NEEDED.*libLLVM' \
 		|| { echo "error: the library does not link libLLVM dynamically" >&2; exit 1; }
