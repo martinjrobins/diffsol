@@ -211,6 +211,12 @@
 //! equations backwards in time and obtain your solution. The gradients of your outputs wrt the
 //! parameters are stored in the [StateRef::sg] field.
 //!
+//! The adjoint jumps at each data point of a discrete loss, where [Bdf] starts again at order one, so
+//! its error in the gradient grows with the number of points, by about one tolerance for each. With
+//! many points use an [Sdirk] solver for the backwards pass, for example
+//! [OdeSolverProblem::esdirk34_solver_adjoint], which accepts the checkpoints of any forwards
+//! solver, or the discrete adjoint [StepVjp], which does not solve the adjoint equations.
+//!
 //! If you wish to manually do the timestepping, then the best place to start is by looking at the
 //! source code for the [AdjointOdeSolverMethod::solve_adjoint_backwards_pass] method. During the
 //! solution of the forwards problem you will need to use checkpointing to store the solution at a

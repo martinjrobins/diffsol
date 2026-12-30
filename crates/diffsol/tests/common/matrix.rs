@@ -57,6 +57,7 @@ macro_rules! solver_tests {
                 $(#[$meta])*
                 #[test]
                 fn $name() {
+                    let _scope = SolverScope::new(stringify!($solver));
                     let _ = $($check)::+(&method!($solver, LS), $($arg),*);
                 }
             )*

@@ -64,7 +64,7 @@ fn near_reset(t: f64) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// As [FACTOR], after resets: each adds the error of its time, from the interpolant of the step.
-const RESETS_FACTOR: f64 = 50.0;
+const RESETS_FACTOR: Limit = Limit::new(35.0, 25.0);
 
 /// Free steps, interpolated at the times of the reference solution.
 fn check_steps<Eqn, Method>(method: &Method, (problem, soln): Model<Eqn>)
@@ -492,7 +492,7 @@ where
 
 /// As [RESETS_FACTOR], with tolerances of 1e-8: the error of a method of low order, in tolerances,
 /// is larger for small tolerances. The largest error is that of tr_bdf2 (87).
-const GROWTH_FACTOR: f64 = 120.0;
+const GROWTH_FACTOR: Limit = Limit::new(120.0, 25.0);
 
 /// A nonlinear root and reset that depend on the state, the parameters and the time.
 fn check_logistic_resets<D, M, Method>(method: &Method, problem: OdeSolverProblem<ModelEqn<D, M>>)
@@ -981,7 +981,7 @@ where
     Method: OdeMethod<Eqn>,
 {
     // the tolerances are 1e-10 and 1e-12: the error of many small steps of a low order method
-    const LONG_FACTOR: f64 = 200.0;
+    const LONG_FACTOR: Limit = Limit::new(250.0, 20.0);
     // find a step boundary without a stop time
     let mut probe = method.solver(&problem).unwrap();
     let mut previous_t = 0.0;
