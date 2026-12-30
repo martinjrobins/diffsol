@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use diffsol::{
-    error::OdeSolverError,
+    error::{DiffsolError, NonLinearSolverError, OdeSolverError},
     ode_equations::test_models::{
         dydt_y2::dydt_y2_problem, exponential_decay::*, exponential_decay_with_algebraic::*,
         foodweb::foodweb_problem, gaussian_decay::gaussian_decay_problem, heat2d::heat2d_problem,
@@ -864,6 +864,36 @@ where
     assert_eq!(solver.state().t, time);
 }
 
+/// A step that fails the error test the maximum number of times is an error, which does not count
+/// the failures of the steps before.
+fn check_max_error_test_failures<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64>,
+    Method: OdeMethod<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    // much too large for the tolerances
+    *solver.state_mut().h = 1e3;
+    solver.step().unwrap();
+    let before = solver.get_statistics().number_of_error_test_failures;
+    assert!(before > 0);
+
+    *solver
+        .config_mut()
+        .as_base_mut()
+        .maximum_error_test_failures = 2;
+    *solver.state_mut().h = 1e3;
+    assert_solver_error!(
+        solver.step(),
+        OdeSolverError::TooManyErrorTestFailures {
+            num_failures: 2,
+            ..
+        }
+    );
+    let after = solver.get_statistics().number_of_error_test_failures;
+    assert_eq!(after - before, 2);
+}
+
 /// The maximum time step limits the steps in both directions of time, also when the state or the
 /// stop time asks for more.
 fn check_max_timestep<Eqn, Method>(method: &Method, mut problem: OdeSolverProblem<Eqn>)
@@ -1021,6 +1051,24 @@ fn check_default_consistent_state<Eqn, Method>(
     assert_state(problem, "dy", state.as_ref().dy, dy, FACTOR);
 }
 
+/// Algebraic equations with no solution are an error, with and without a line search.
+fn check_no_consistent_state<Eqn, Method>(method: &Method, mut problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64>,
+    Method: OdeMethod<Eqn>,
+{
+    for line_search in [false, true] {
+        problem.ic_options.use_linesearch = line_search;
+        match method.state(&problem) {
+            Err(DiffsolError::NonLinearSolverError(
+                NonLinearSolverError::InitialConditionDidNotConverge,
+            )) => {}
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+}
+
 /// #481: with no mass matrix, `set_consistent` sets `dy = f(y)` after a change to `y`.
 fn check_set_consistent<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
 where
@@ -1148,6 +1196,56 @@ fn scalar_decay<M: Matrix<T = f64> + 'static>(
         .unwrap()
 }
 
+/// As [exponential_decay_with_reset_problem], with a root and a reset that have no derivatives.
+fn decay_with_reset_no_derivatives<M: Matrix<T = f64> + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>> {
+    OdeBuilder::<M>::new()
+        .rhs_implicit(
+            |y, _, _, dy| {
+                dy[0] = -K * y[0];
+                dy[1] = -K * y[1];
+            },
+            |_, _, _, v, jv| {
+                jv[0] = -K * v[0];
+                jv[1] = -K * v[1];
+            },
+        )
+        .init(|_, _, y| y.fill(1.0), 2)
+        .root(
+            |y, _, _, g| {
+                g[0] = y[0] - 0.6;
+                g[1] = y[0] - 0.3;
+            },
+            2,
+        )
+        .reset(|_, _, _, y| y.fill(0.4))
+        .build()
+        .unwrap()
+}
+
+/// `u' = -u`, `0 = v^2 + 1`, which has no solution.
+fn dae_with_no_solution<M: Matrix<T = f64> + 'static>(
+) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>> {
+    OdeBuilder::<M>::new()
+        .rhs_implicit(
+            |x, _, _, y| {
+                y[0] = -x[0];
+                y[1] = x[1] * x[1] + 1.0;
+            },
+            |x, _, _, v, y| {
+                y[0] = -v[0];
+                y[1] = 2.0 * x[1] * v[1];
+            },
+        )
+        .mass(|v, _, _, beta, y| {
+            y[0] = v[0] + beta * y[0];
+            y[1] *= beta;
+        })
+        .init(|_, _, y| y.fill(0.5), 2)
+        .build()
+        .unwrap()
+}
+
 /// `y' = -0.1 y` with a root at t = 0.999.
 fn decay_with_time_root<M: Matrix<T = f64> + 'static>(
 ) -> OdeSolverProblem<impl OdeEquationsImplicit<M = M, V = M::V, T = f64, C = M::C>> {
@@ -1264,6 +1362,7 @@ solver_tests! {
         root_on_the_step_to_a_stop_time: check_root_on_the_step_to_a_stop_time(decay_with_time_root::<M>());
 
         resets: check_resets(exponential_decay_with_reset_problem::<M>());
+        resets_no_derivatives: check_resets(decay_with_reset_no_derivatives::<M>());
         resets_staged: check_staged_resets(exponential_decay_with_reset_problem::<M>());
         resets_batched: check_batched_reset(exponential_decay_with_time_reset_problem::<M>(2));
         reset_after_step: check_reset_after_step(exponential_decay_with_reset_problem::<M>());
@@ -1288,6 +1387,7 @@ solver_tests! {
 
         config: check_config(robertson_ode::<M>(1).0);
         max_number_of_timesteps: check_max_number_of_timesteps(exponential_decay_problem::<M>(1).0);
+        max_error_test_failures: check_max_error_test_failures(exponential_decay_problem::<M>(1).0);
         max_timestep: check_max_timestep(exponential_decay_problem::<M>(1).0);
         fixed_step: check_fixed_step(exponential_decay_problem::<M>(1).0);
         nan: check_nan_lane(nan_lane_problem(1));
@@ -1337,6 +1437,7 @@ solver_tests! {
         consistent_state_dae: check_consistent_state(exponential_decay_with_algebraic_problem_sens::<M>().0, &[1.0; 3], &[-0.1; 3]);
         consistent_state_mass: check_consistent_state(exponential_decay_problem_with_mass::<M>().0, &[1.0; 2], &[-0.05, -0.1]);
         consistent_state_off_diagonal_mass: check_off_diagonal_mass(dae_with_mass::<M>);
+        no_consistent_state: check_no_consistent_state(dae_with_no_solution::<M>());
         set_consistent_time_dependent_mass: check_set_consistent_time_dependent_mass(nonlinear_algebraic_time_dependent_mass_problem::<M>());
     }
 
