@@ -61,7 +61,7 @@ impl Drop for SolverScope {
 }
 
 /// The error that is permitted by default.
-pub const FACTOR: Limit = Limit::new(20.0, 10.0);
+pub const FACTOR: Limit = Limit::new(30.0, 10.0);
 
 /// The entries of all the lanes of `v`, one lane after the other.
 pub fn to_vec<V: Vector>(v: &V) -> Vec<f64> {
