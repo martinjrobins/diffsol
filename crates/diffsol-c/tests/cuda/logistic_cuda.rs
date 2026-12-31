@@ -1,16 +1,13 @@
 //! The logistic model `dy/dt = r y (1 - y)`, `y(0) = 0.1`, with the `cuda_dense` matrix type. The
 //! C callbacks launch the CUDA kernels of `diffsol/src/ode_equations/test_models/logistic.cu`
 //! (compiled with NVRTC) with cudarc, on the stream of their output view.
-#![cfg(feature = "cuda")]
-
-mod common;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use common::{
+use crate::common::{
     all_ode_solvers, assert_close, logistic_integral, logistic_integral_dr, logistic_state,
     logistic_state_dr, vector_tensor, LOGISTIC_X0,
 };
@@ -26,7 +23,7 @@ use diffsol_c::{
 type View<'a> = *const TensorView<'a>;
 type ViewMut<'a> = *mut TensorViewMut<'a>;
 
-static SRC: &str = include_str!("../../diffsol/src/ode_equations/test_models/logistic.cu");
+static SRC: &str = include_str!("../../../diffsol/src/ode_equations/test_models/logistic.cu");
 
 /// The context of device 0, which diffsol uses, and the logistic kernels loaded in it.
 struct Kernels {
@@ -599,7 +596,7 @@ fn check_c_views(ode: *mut OdeWrapper) {
 #[cfg(feature = "diffsl-llvm")]
 mod diffsl {
     use super::*;
-    use common::{set_tolerances, LOGISTIC_CODE};
+    use crate::common::{set_tolerances, LOGISTIC_CODE};
     use diffsol_c::JitBackendType;
 
     fn new_ode<T: Model>(code: &str, ode_solver: OdeSolverType, nbatch: usize) -> OdeWrapper {
@@ -669,7 +666,7 @@ mod diffsl {
                 assert_close(ys.at(&[0, i, b]), expected, 1e-5, "reset");
             }
         }
-        let err = common::err_string(solve(&|b| 0.5 + b as f64 * 0.1));
+        let err = crate::common::err_string(solve(&|b| 0.5 + b as f64 * 0.1));
         assert!(err.contains("parameter 1"), "{err}");
     }
 
