@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.2...diffsol-c-v0.11.0) - 2026-12-31
+
+### Added
+
+- *(diffsol)* diffsl cuda backend ([#540](https://github.com/martinjrobins/diffsol/pull/540))
+- *(diffsol, diffsol-c)* solver descriptor traits OdeMethod ([#535](https://github.com/martinjrobins/diffsol/pull/535))
+- *(diffsol)* [**breaking**] add linear solver type to OdeSolverMethod ([#533](https://github.com/martinjrobins/diffsol/pull/533))
+- *(diffsol)* resets and stops for second-order discrete adjoint ([#532](https://github.com/martinjrobins/diffsol/pull/532))
+- *(diffsol)* staged step_vjp with resets ([#531](https://github.com/martinjrobins/diffsol/pull/531))
+- *(diffsol)* resets and stops for the first-order discrete adjoint  ([#529](https://github.com/martinjrobins/diffsol/pull/529))
+- *(diffsl-c)* hessian support for diffsl and callbacks ([#527](https://github.com/martinjrobins/diffsol/pull/527))
+- staged hessian support, break up sens and adjoint resets into before/after stages ([#525](https://github.com/martinjrobins/diffsol/pull/525))
+- *(diffsol)* apply terminal root correction to gradients ([#519](https://github.com/martinjrobins/diffsol/pull/519))
+- *(diffsol)* forward-over-adjoint hessians ([#518](https://github.com/martinjrobins/diffsol/pull/518))
+- *(diffsol-c)* expose fwd sens seed feature ([#508](https://github.com/martinjrobins/diffsol/pull/508))
+- *(diffsol-c)* [**breaking**] add cuda backend ([#505](https://github.com/martinjrobins/diffsol/pull/505))
+- *(diffsol)* [**breaking**] consistantly set dy, ds, dg in IC and resets ([#498](https://github.com/martinjrobins/diffsol/pull/498))
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+- *(diffsol, diffsol-c)* validate tolerances each >= 0, either > 0, and finite ([#496](https://github.com/martinjrobins/diffsol/pull/496))
+- *(diffsol-c, diffsol-la)* run weekly miri UB test ([#489](https://github.com/martinjrobins/diffsol/pull/489))
+
+### Other
+
+- slim down cuda and intel mac ci ([#541](https://github.com/martinjrobins/diffsol/pull/541))
+
 ## [0.10.2](https://github.com/martinjrobins/diffsol/compare/diffsol-c-v0.10.1...diffsol-c-v0.10.2) - 2026-12-01
 
 ### Added

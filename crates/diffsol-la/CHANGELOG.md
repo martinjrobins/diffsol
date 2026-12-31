@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/martinjrobins/diffsol/compare/diffsol-la-v0.3.1...diffsol-la-v0.4.0) - 2026-12-31
+
+### Added
+
+- *(diffsol)* diffsl cuda backend ([#540](https://github.com/martinjrobins/diffsol/pull/540))
+- *(diffsol)* [**breaking**] refactor integration tests ([#536](https://github.com/martinjrobins/diffsol/pull/536))
+- *(diffsol)* [**breaking**] add linear solver type to OdeSolverMethod ([#533](https://github.com/martinjrobins/diffsol/pull/533))
+- *(diffsol)* forward-over-forward sensitivities ([#512](https://github.com/martinjrobins/diffsol/pull/512))
+- *(diffsol-c)* [**breaking**] add cuda backend ([#505](https://github.com/martinjrobins/diffsol/pull/505))
+- *(diffsol)* [**breaking**] consistantly set dy, ds, dg in IC and resets ([#498](https://github.com/martinjrobins/diffsol/pull/498))
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+- *(diffsol-c, diffsol-la)* run weekly miri UB test ([#489](https://github.com/martinjrobins/diffsol/pull/489))
+- *(diffsol-la)* [**breaking**] un-deprecate cuda backend and align to cuda-oxide kernels ([#477](https://github.com/martinjrobins/diffsol/pull/477))
+
+### Fixed
+
+- *(diffsol-la)* consistently report singular matrix across backends ([#504](https://github.com/martinjrobins/diffsol/pull/504))
+- *(diffsol-la)* failed faer symbolic error raised in set_linearisation ([#502](https://github.com/martinjrobins/diffsol/pull/502))
+- *(diffsol-la)* [**breaking**] return on error on linear solver factorisation failure ([#483](https://github.com/martinjrobins/diffsol/pull/483))
+
+### Other
+
+- *(diffsol-la)* fuse gemv_cols for faer and nalgebra ([#517](https://github.com/martinjrobins/diffsol/pull/517))
+
 ## [0.3.1](https://github.com/martinjrobins/diffsol/compare/diffsol-la-v0.3.0...diffsol-la-v0.3.1) - 2026-11-07
 
 ### Fixed
