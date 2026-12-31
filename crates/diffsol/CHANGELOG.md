@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.3...diffsol-v0.21.0) - 2026-12-31
+
+### Added
+
+- *(diffsol)* diffsl cuda backend ([#540](https://github.com/martinjrobins/diffsol/pull/540))
+- *(diffsol)* mid sample in checkpointing increases interpolation accuracy ([#539](https://github.com/martinjrobins/diffsol/pull/539))
+- *(diffsol)* [**breaking**] refactor integration tests ([#536](https://github.com/martinjrobins/diffsol/pull/536))
+- *(diffsol, diffsol-c)* solver descriptor traits OdeMethod ([#535](https://github.com/martinjrobins/diffsol/pull/535))
+- *(diffsol)* [**breaking**] add linear solver type to OdeSolverMethod ([#533](https://github.com/martinjrobins/diffsol/pull/533))
+- *(diffsol)* resets and stops for second-order discrete adjoint ([#532](https://github.com/martinjrobins/diffsol/pull/532))
+- *(diffsol)* staged step_vjp with resets ([#531](https://github.com/martinjrobins/diffsol/pull/531))
+- *(diffsol)* resets and stops for the first-order discrete adjoint  ([#529](https://github.com/martinjrobins/diffsol/pull/529))
+- *(diffsol)* step_vjp2 ([#528](https://github.com/martinjrobins/diffsol/pull/528))
+- *(diffsl-c)* hessian support for diffsl and callbacks ([#527](https://github.com/martinjrobins/diffsol/pull/527))
+- staged hessian support, break up sens and adjoint resets into before/after stages ([#525](https://github.com/martinjrobins/diffsol/pull/525))
+- *(diffsol)* hessian terminal root support ([#524](https://github.com/martinjrobins/diffsol/pull/524))
+- *(diffsol)* support dae mass matrix for adjoint2 ([#522](https://github.com/martinjrobins/diffsol/pull/522))
+- *(diffsol)* adjoint gradient with resets supports DAE mass matrix ([#521](https://github.com/martinjrobins/diffsol/pull/521))
+- *(diffsol)* apply terminal root correction to gradients ([#519](https://github.com/martinjrobins/diffsol/pull/519))
+- *(diffsol)* forward-over-adjoint hessians ([#518](https://github.com/martinjrobins/diffsol/pull/518))
+- *(diffsol)* apply resets to sens2 equations ([#515](https://github.com/martinjrobins/diffsol/pull/515))
+- *(diffsol)* add mixed time second order grads, reset and stop grads for diffsl ([#514](https://github.com/martinjrobins/diffsol/pull/514))
+- *(diffsol)* forward-over-forward sensitivities ([#512](https://github.com/martinjrobins/diffsol/pull/512))
+- *(diffsol)* diffsl equations impl second order gradient traits ([#511](https://github.com/martinjrobins/diffsol/pull/511))
+- *(diffsol)* hessian traits for second order gradients ([#509](https://github.com/martinjrobins/diffsol/pull/509))
+- *(diffsol)* generalise forward sensitivities to over a set of user-defined directions ([#506](https://github.com/martinjrobins/diffsol/pull/506))
+- *(diffsol-c)* [**breaking**] add cuda backend ([#505](https://github.com/martinjrobins/diffsol/pull/505))
+- *(diffsol)* set_consistent rejects a mass matrix with off-diagonal non-zeros for algebraic block ([#503](https://github.com/martinjrobins/diffsol/pull/503))
+- *(diffsol)* [**breaking**] time partial now a provided method on the nonlinear op trait
+- *(diffsol)* [**breaking**] consistantly set dy, ds, dg in IC and resets ([#498](https://github.com/martinjrobins/diffsol/pull/498))
+- turn on undoc_unsafe_blocks, missing_safety_doc and mlt_unsafe_ops_per_block lints ([#497](https://github.com/martinjrobins/diffsol/pull/497))
+- *(diffsol, diffsol-c)* validate tolerances each >= 0, either > 0, and finite ([#496](https://github.com/martinjrobins/diffsol/pull/496))
+- add maximum adaptive timestep ([#442](https://github.com/martinjrobins/diffsol/pull/442))
+- *(diffsol)* make BacktrackingLineSearch::line_search pub ([#494](https://github.com/martinjrobins/diffsol/pull/494))
+- *(diffsol-la)* [**breaking**] un-deprecate cuda backend and align to cuda-oxide kernels ([#477](https://github.com/martinjrobins/diffsol/pull/477))
+
+### Fixed
+
+- *(diffsol)* misc solver fixes from integration test refactor ([#538](https://github.com/martinjrobins/diffsol/pull/538))
+- hessian checker uses M::T instead of f64 ([#510](https://github.com/martinjrobins/diffsol/pull/510))
+- *(diffsol-la)* [**breaking**] return on error on linear solver factorisation failure ([#483](https://github.com/martinjrobins/diffsol/pull/483))
+
+### Other
+
+- slim down cuda and intel mac ci ([#541](https://github.com/martinjrobins/diffsol/pull/541))
+- *(diffsol)* update gradient benchmarks to include second order resets ([#534](https://github.com/martinjrobins/diffsol/pull/534))
+- *(diffsol-la)* fuse gemv_cols for faer and nalgebra ([#517](https://github.com/martinjrobins/diffsol/pull/517))
+
 ## [0.20.3](https://github.com/martinjrobins/diffsol/compare/diffsol-v0.20.2...diffsol-v0.20.3) - 2026-12-01
 
 ### Fixed
