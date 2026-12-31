@@ -368,7 +368,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn test_initop_batched() {
+    fn test_initop_cuda_batched() {
         use crate::{CudaMat, CudaVec};
 
         let (problem, _soln) = exponential_decay_with_algebraic_problem::<CudaMat<f64>>(2);

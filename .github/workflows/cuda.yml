@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # a new push to a pull request replaces its old run
+  group: cuda-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_HOME: ${{ github.workspace }}/.cargo
@@ -26,18 +31,16 @@ jobs:
     runs-on:
       - codebuild-diffsol-${{ github.run_id }}-${{ github.run_attempt }}
     continue-on-error: true
+    # shorter than the CodeBuild timeout, which kills the runner before it can save the cache
+    timeout-minutes: 50
     steps:
     - uses: actions/checkout@v4
-    - uses: actions/cache@v4
-      with:
-        path: |
-          ${{ env.CARGO_HOME }}
-          target
-        key: diffsol-github
+    # also caches the dependencies
     - name: install rust
       uses: actions-rust-lang/setup-rust-toolchain@v1
       with:
-        components: clippy
+        components: llvm-tools-preview
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Rust version
       run: rustc -Vv
     - name: Install LLVM and Clang
@@ -46,29 +49,35 @@ jobs:
         version: ${{ env.LLVM_VERSION }}
     - name: Check GPU driver version
       run: nvidia-smi
-    - uses: Jimver/cuda-toolkit@master
+    # only the packages that we link: the full installer is 4 GB
+    - uses: Jimver/cuda-toolkit@v0.2.35
       with:
         cuda: "11.8.0"
-    - name: Set features variable and install dependencies
-      run: |
-        echo "ADDITIONAL_FEATURES_FLAGS=--features diffsl-llvm17 --features diffsl-cranelift --features suitesparse --features cuda" >> $GITHUB_ENV
-        sudo apt-get update
-        sudo apt-get install -y libsuitesparse-dev cmake
-    - name: Run tests - all features
-      run: cargo test --verbose ${{ env.ADDITIONAL_FEATURES_FLAGS || '' }} --workspace
+        method: network
+        sub-packages: '["nvcc", "cudart-dev", "driver-dev", "nvrtc-dev"]'
+        non-cuda-sub-packages: '["libcublas-dev", "libcusolver-dev", "libcusparse-dev", "libcurand-dev"]'
+    # diffsl builds Enzyme with cmake
+    - name: Install cmake
+      run: sudo apt-get install -y cmake
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-llvm-cov
+    # Only the tests with `cuda` in their path: rust.yml runs the others, and Clippy.
+    - name: Run GPU tests with coverage
+      run: >-
+        cargo llvm-cov -p diffsol -p diffsol-c -p diffsol-la -p diffsol-nl
+        --features diffsl-llvm17,cuda --codecov --output-path codecov.json -- cuda
+    # Use the library that the tests built. Cargo leaves it in `deps`.
     - name: C examples
+      env:
+        LLVM_PROFILE_FILE: /dev/null
       run: |
-        cargo build -p diffsol-c --features diffsl-cranelift,cuda
-        examples/diffsol-c-logistic/c/run_examples.sh target/debug
-    - name: Clippy - all features
-      run: cargo clippy --verbose ${{ env.ADDITIONAL_FEATURES_FLAGS || ''}} --workspace
-    - name: Install tarpaulin
-      run: cargo install cargo-tarpaulin --locked
-    - name: Generate coverage report
-      run: cargo tarpaulin ${{ env.ADDITIONAL_FEATURES_FLAGS || '' }}
+        lib=target/llvm-cov-target/debug
+        cp $lib/deps/libdiffsol_c.so $lib/
+        examples/diffsol-c-logistic/c/run_examples.sh $lib
     - name: Upload coverage
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
-        files: cobertura.xml
+        files: codecov.json
         flags: gpu

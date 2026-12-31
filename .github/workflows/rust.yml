@@ -8,7 +8,12 @@ on:
 
 permissions:
   contents: read
-      
+
+concurrency:
+  # a new push to a pull request replaces its old run
+  group: rust-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_HOME: ${{ github.workspace }}/.cargo
@@ -111,12 +116,6 @@ jobs:
     - uses: actions/checkout@v4
     - name: Extract README code example
       run: python3 ./.github/workflows/extract_readme_code.py
-    - uses: actions/cache@v4
-      with:
-        path: |
-          ${{ env.CARGO_HOME }}
-          target
-        key: diffsol-${{ runner.os }}-${{ matrix.toolchain}}-coverage${{ matrix.coverage }}-book${{ matrix.book }}-llvm17
     - name: Set up Rust
       run: rustup default ${{ matrix.toolchain }} && rustup update ${{ matrix.toolchain }} --no-self-update && rustup component add clippy
     # TODO: enable again when https://github.com/rust-lang/rust/issues/162322 is fixed.
@@ -125,6 +124,12 @@ jobs:
     #   run: rustup +nightly component add enzyme
     - name: Rust version
       run: rustc -Vv
+    # Caches only the dependencies. All the caches must fit in the 10 GB that GitHub gives the
+    # repository, so only main saves them (the pull requests restore them).
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.basename }}-${{ matrix.os }}-${{ matrix.toolchain }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Free Disk Space (Ubuntu)
       if: matrix.os == 'ubuntu-latest'
       uses: jlumbroso/free-disk-space@main
@@ -141,11 +146,6 @@ jobs:
       if : (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') && matrix.book == false
       with:
         version: ${{ env.LLVM_VERSION }}
-    - name: Install LLVM for macOS Intel (Homebrew)
-      if: matrix.os == 'macos-15-intel' && matrix.book == false
-      run: |
-        brew install llvm@${{ env.LLVM_VERSION }}
-        echo /usr/local/opt/llvm@${{ env.LLVM_VERSION }}/bin >> $GITHUB_PATH
     - name: Set features variable and install dependencies (Ubuntu - not coverage)
       if: matrix.os == 'ubuntu-latest' && matrix.book == false && matrix.coverage == false
       run: |
@@ -176,7 +176,9 @@ jobs:
         echo "${CARGO_HOME}/bin" >> $GITHUB_PATH
     - name: Install tarpaulin
       if: matrix.coverage == true
-      run: cargo install cargo-tarpaulin --locked
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-tarpaulin
     - name: Set features variable and install dependencies (macOS)
       if:  matrix.os == 'macos-latest'
       run: |
@@ -185,8 +187,9 @@ jobs:
       if: matrix.os == 'windows-latest' || matrix.os == 'macos-15-intel'
       run: |
         echo "ADDITIONAL_FEATURES_FLAGS=--features diffsl-cranelift --features diffsl-external-dynamic" >> $GITHUB_ENV
+    # "all features" runs all of these tests again, so one platform is sufficient
     - name: Run tests - default features
-      if: matrix.tests == true
+      if: matrix.tests == true && matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable'
       run: cargo test --verbose
     # TODO: enable again when https://github.com/rust-lang/rust/issues/162322 is fixed.
     # - name: Enable autodiff (nightly)
@@ -222,9 +225,13 @@ jobs:
       if: matrix.tests == true && matrix.toolchain != 'nightly'
       shell: bash
       run: examples/diffsol-c-logistic/c/run_examples.sh target/debug
+    # with these variables, the cuda feature needs no CUDA toolkit
     - name: Clippy - all features
       if: matrix.clippy == true
-      run: cargo clippy --verbose ${{ env.ADDITIONAL_FEATURES_FLAGS || ''}} --workspace
+      env:
+        CUDARC_CUDA_VERSION: "11080"
+        DIFFSOL_SKIP_NVCC: "1"
+      run: cargo clippy --verbose ${{ env.ADDITIONAL_FEATURES_FLAGS || ''}} --features cuda --workspace
     - name: Docs - all features
       if: matrix.rustdoc == true
       run: cargo rustdoc -p diffsol ${{ env.ADDITIONAL_FEATURES_FLAGS || ''}}
