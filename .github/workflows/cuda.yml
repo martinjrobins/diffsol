@@ -67,13 +67,13 @@ jobs:
       run: >-
         cargo llvm-cov -p diffsol -p diffsol-c -p diffsol-la -p diffsol-nl
         --features diffsl-llvm17,cuda --codecov --output-path codecov.json -- cuda
-    # Use the library that the tests built. Cargo leaves it in `deps`.
+    # Use the library that the tests built. Cargo leaves it in the build directory of the package.
     - name: C examples
       env:
         LLVM_PROFILE_FILE: /dev/null
       run: |
         lib=target/llvm-cov-target/debug
-        cp $lib/deps/libdiffsol_c.so $lib/
+        cp "$(ls -t $lib/build/diffsol-c/*/out/libdiffsol_c.so | head -n 1)" $lib/
         examples/diffsol-c-logistic/c/run_examples.sh $lib
     - name: Upload coverage
       uses: codecov/codecov-action@v5
