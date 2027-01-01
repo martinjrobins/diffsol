@@ -39,7 +39,6 @@ jobs:
     - name: install rust
       uses: actions-rust-lang/setup-rust-toolchain@v1
       with:
-        components: llvm-tools-preview
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Rust version
       run: rustc -Vv
@@ -61,23 +60,23 @@ jobs:
       run: sudo apt-get install -y cmake
     - uses: taiki-e/install-action@v2
       with:
-        tool: cargo-llvm-cov
+        tool: cargo-tarpaulin
     # Only the tests with `cuda` in their path: rust.yml runs the others, and Clippy.
+    # Use the same coverage tool as rust.yml: Codecov merges the reports line by line, and
+    # cargo-llvm-cov also counts the lines of the tests that do not run here.
     - name: Run GPU tests with coverage
-      run: >-
-        cargo llvm-cov -p diffsol -p diffsol-c -p diffsol-la -p diffsol-nl
-        --features diffsl-llvm17,cuda --codecov --output-path codecov.json -- cuda
+      run: cargo tarpaulin --features diffsl-llvm17,cuda -- cuda
     # Use the library that the tests built. Cargo leaves it in the build directory of the package.
     - name: C examples
       env:
         LLVM_PROFILE_FILE: /dev/null
       run: |
-        lib=target/llvm-cov-target/debug
+        lib=target/debug
         cp "$(ls -t $lib/build/diffsol-c/*/out/libdiffsol_c.so | head -n 1)" $lib/
         examples/diffsol-c-logistic/c/run_examples.sh $lib
     - name: Upload coverage
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
-        files: codecov.json
+        files: cobertura.xml
         flags: gpu
