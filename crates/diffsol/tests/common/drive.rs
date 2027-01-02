@@ -94,20 +94,32 @@ where
     [tau, 0.5 * (tau + step_end), step_end]
 }
 
+/// The stop time of a dense solve from `t = 0` with the last time `last`: the end of the window of a root there.
+pub fn dense_stop_time(last: f64) -> f64 {
+    last + f64::EPSILON.sqrt() * last
+}
+
 /// Last times that are at the first root within the roundoff. The last time changes the steps and
 /// so the root: bisect with whether a solve ends before, at or after the root, and then try the
-/// times a few ulps around the result. `solver` makes a new solver.
-pub fn last_times_at_root<'a, Eqn, S>(solver: impl Fn() -> S) -> Vec<f64>
+/// times a few ulps around the result. `solver` makes a new solver, and `stop_time(last)` is the
+/// stop time of a solve with the last time `last`.
+pub fn last_times_at_root<'a, Eqn, S>(
+    solver: impl Fn() -> S,
+    stop_time: impl Fn(f64) -> f64,
+) -> Vec<f64>
 where
     Eqn: OdeEquations<T = f64> + 'a,
     S: OdeSolverMethod<'a, Eqn>,
 {
     let end = |last: f64| {
         let mut solver = solver();
-        solver.set_stop_time(last).unwrap();
+        solver.set_stop_time(stop_time(last)).unwrap();
         loop {
             match solver.step().unwrap() {
-                OdeSolverStopReason::RootFound(t, _) if t == last => break Ordering::Equal,
+                OdeSolverStopReason::RootFound(t, _) if (t - last).abs() < 1e-14 => {
+                    break Ordering::Equal
+                }
+                OdeSolverStopReason::RootFound(t, _) if t > last => break Ordering::Less,
                 OdeSolverStopReason::RootFound(..) => break Ordering::Greater,
                 OdeSolverStopReason::TstopReached => break Ordering::Less,
                 OdeSolverStopReason::InternalTimestep => {}

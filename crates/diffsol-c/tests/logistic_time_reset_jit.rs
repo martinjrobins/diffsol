@@ -109,7 +109,7 @@ fn make_time_reset_ode(
 }
 
 fn time_reset_state(r: f64, t: f64) -> f64 {
-    if t <= RESET_TIME {
+    if t < RESET_TIME {
         logistic_state(INITIAL_Y, r, t)
     } else {
         logistic_state(RESET_Y_AT_N0, r, t - RESET_TIME)
@@ -118,7 +118,7 @@ fn time_reset_state(r: f64, t: f64) -> f64 {
 
 #[cfg(feature = "diffsl-llvm")]
 fn time_reset_state_dr(r: f64, t: f64) -> f64 {
-    if t <= RESET_TIME {
+    if t < RESET_TIME {
         logistic_state_dr(INITIAL_Y, r, t)
     } else {
         logistic_state_dr(RESET_Y_AT_N0, r, t - RESET_TIME)

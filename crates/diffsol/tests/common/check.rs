@@ -22,6 +22,11 @@ impl Limit {
         Self { tr_bdf2, others }
     }
 
+    /// The limit at the last of `n` resets at one time, if each reset doubles the error.
+    pub fn for_resets(self, n: usize) -> Self {
+        Self::new(self.tr_bdf2 * n as f64, self.others * n as f64)
+    }
+
     /// The value for the solver of the test.
     fn get(self) -> f64 {
         if IS_TR_BDF2.get() {

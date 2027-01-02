@@ -3,21 +3,23 @@
 use crate::{
     error::DiffsolError,
     ode_solver::adjoint::{scatter_channels, AdjointJump, AdjointMassProjection},
+    ode_solver::method::columns_before_event,
     ode_solver::root_event::{channel_output, dot, root_flow_denominator, running_cost},
     ode_solver_error, AdjointOdeSolverMethod, AugmentedOdeEquationsImplicit, Context,
     DefaultDenseMatrix, DenseMatrix, LinearSolver, NonLinearOp, NonLinearOpAdjoint,
-    NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquationsAdjoint, OdeEquationsImplicitAdjoint,
-    OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, Scalar, SegmentEnd, StateRef,
-    StateRefMut, Vector,
+    NonLinearOpJacobian, NonLinearOpSensAdjoint, OdeEquations, OdeEquationsAdjoint,
+    OdeEquationsImplicitAdjoint, OdeSolverMethod, OdeSolverProblem, OdeSolverState, Op, SegmentEnd,
+    StateRef, StateRefMut, Vector,
 };
 
 /// The root and the stop column (see [stop_column]) of the adjoint solver's path, if its last
 /// segment ends where the forward solve stopped at a root ([crate::SegmentEnd::Stop]). Both are
-/// `None` if it does not.
+/// `None` if it does not. An error if it ends at a reset at the last time, which the forward solve has
+/// still to apply.
 pub(crate) fn adjoint_stop<'a, Eqn, Solver, S>(
     solver: &S,
     t_eval: &[Eqn::T],
-) -> (Option<usize>, Option<usize>)
+) -> Result<(Option<usize>, Option<usize>), DiffsolError>
 where
     Eqn: OdeEquationsImplicitAdjoint + 'a,
     Eqn::V: DefaultDenseMatrix,
@@ -27,17 +29,24 @@ where
     let aug_eqn = solver.augmented_eqn().unwrap();
     let last = aug_eqn.checkpointing_len() - 1;
     let SegmentEnd::Stop { root_idx, tstop } = aug_eqn.checkpointing_end(last) else {
-        return (None, None);
+        return Ok((None, None));
     };
-    let (_, t_stop) = aug_eqn.checkpointing_bounds(last);
-    // a staged solve that reached the last time at a reset: the end time is fixed
-    if t_stop == tstop && solver.problem().eqn.reset().is_some() {
-        return (None, None);
+    if aug_eqn.checkpointing_reset_pending(last) {
+        return Err(ode_solver_error!(
+            Other,
+            "the forward solve stopped at a reset at the last time: apply the reset and continue the solve"
+        ));
     }
-    // the rounding tolerance within which a time is at the stop time (see
-    // [crate::Checkpointing::roundoff])
-    let tol = aug_eqn.checkpointing_roundoff(last, t_stop);
-    (Some(root_idx), stop_column(t_eval, t_stop, tol))
+    let (_, t_stop) = aug_eqn.checkpointing_bounds(last);
+    // a staged solve with no evaluation times that reached its last time at a reset: the end time is
+    // fixed
+    if t_stop == tstop && solver.problem().eqn.reset().is_some() {
+        return Ok((None, None));
+    }
+    Ok((
+        Some(root_idx),
+        stop_column(solver.problem(), t_eval, t_stop),
+    ))
 }
 
 /// If the last segment of the adjoint solver's path ends where the forward solve stopped at a
@@ -79,20 +88,15 @@ where
     )
 }
 
-/// The stop column of `t_eval` for a forward solve that stopped at `t_stop`: the first time at or
-/// after `t_stop` (the column that the forward dense solve writes with the state at the stop), or
-/// the last time if it is before `t_stop` by no more than the rounding tolerance `tol`. `None` if
-/// all the times are before the stop.
-fn stop_column<T: Scalar>(t_eval: &[T], t_stop: T, tol: T) -> Option<usize> {
-    let col = t_eval.partition_point(|&t| t < t_stop);
-    if col < t_eval.len() {
-        Some(col)
-    } else {
-        t_eval
-            .last()
-            .filter(|&&t| t_stop - t <= tol)
-            .map(|_| col - 1)
-    }
+/// The stop column of `t_eval` for a forward solve that stopped at `t_stop`: the column that the
+/// forward dense solve writes with the state there (see [columns_before_event]). `None` if all the times are before the stop.
+fn stop_column<Eqn: OdeEquations>(
+    problem: &OdeSolverProblem<Eqn>,
+    t_eval: &[Eqn::T],
+    t_stop: Eqn::T,
+) -> Option<usize> {
+    let col = columns_before_event(problem, t_eval, t_stop);
+    (col < t_eval.len()).then_some(col)
 }
 
 /// The stop-time correction of the adjoint before the projection (see

@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use diffsol::{
-    error::OdeSolverError,
+    error::{DiffsolError, OdeSolverError},
     ode_equations::test_models::{
         ad_test_model::ad_test_problem, exponential_decay::*, exponential_decay_with_algebraic::*,
         hessian_models::*, robertson::robertson_adjoint, robertson_ode::robertson_ode,
@@ -39,7 +39,7 @@ const SOLVES_FACTOR: Limit = Limit::new(60.0, 30.0);
 
 /// As [decay_out], with the reset to 0.4 at t = 5.
 fn decay_out_with_time_reset(p: &[f64], t: f64) -> Vec<f64> {
-    if t <= 5.0 {
+    if t < 5.0 {
         decay_out(p, t)
     } else {
         decay_out(&[p[0], 0.4], t - 5.0)
@@ -240,6 +240,57 @@ fn check_stop_column<D, Method>(
     }
 }
 
+/// A stop just after the last time, whose data is that of the stop column.
+fn check_stop_after_last_time<D, Method>(
+    method: &Method,
+    problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
+) where
+    D: HessModel,
+    Method: OdeMethodAdjoint<ModelEqn<D, NalgebraMat<f64>>>,
+{
+    let t_root = last_times_at_root(|| method.solver(&problem).unwrap(), dense_stop_time)[0];
+    let t_eval = [0.3, t_root - 1e-9];
+    let mut solver = method.solver(&problem).unwrap();
+    let (path, ..) = solver
+        .solve_dense_with_checkpointing(&t_eval, None)
+        .unwrap();
+    assert!(path[0].end_t() > t_eval[1]);
+    let (loss, out) = (Loss::Data, logistic_to_stop::<D>);
+    let actual = backward(method, &problem, path, Some(solver), &t_eval, loss);
+    let expected = exact_gradients(&problem, &t_eval, loss, t_eval[1], out, out);
+    assert_gradients(&problem, "data", &actual, &expected, GROWTH_FACTOR);
+}
+
+/// Solve with `solve_soln_with_checkpointing`, and apply the reset at each root. Returns the path and
+/// the last solver.
+fn solve_stages<'a, Eqn, Method>(
+    method: &Method,
+    problem: &'a OdeSolverProblem<Eqn>,
+    t_eval: &[f64],
+) -> (CheckpointingPath<Eqn, Method::State>, Method::Solver<'a>)
+where
+    Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodAdjoint<Eqn>,
+{
+    let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
+    let mut path = Vec::new();
+    let mut state = method.state(problem).unwrap();
+    loop {
+        let mut solver = method
+            .solver_from_state(problem, state)
+            .unwrap()
+            .solve_soln_with_checkpointing(&mut soln, &mut path, None)
+            .unwrap();
+        if soln.is_complete() {
+            return (path, solver);
+        }
+        let end = path.last().unwrap().end();
+        assert!(matches!(end, SegmentEnd::Stop { root_idx: 0, .. }));
+        solver.apply_reset().unwrap();
+        state = solver.into_state();
+    }
+}
+
 /// `solve_soln_with_checkpointing` stops at each root. A caller that applies the resets and
 /// continues on the same path gets the gradients of the dense solve.
 fn check_staged<D, Method>(
@@ -252,23 +303,7 @@ fn check_staged<D, Method>(
     let t_eval = &LOGISTIC_T_EVAL;
     for loss in Loss::ALL {
         problem.integrate_out = loss.has_integral();
-        let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
-        let mut path = Vec::new();
-        let mut state = method.state(&problem).unwrap();
-        let solver = loop {
-            let mut solver = method
-                .solver_from_state(&problem, state)
-                .unwrap()
-                .solve_soln_with_checkpointing(&mut soln, &mut path, None)
-                .unwrap();
-            if soln.is_complete() {
-                break solver;
-            }
-            let end = path.last().unwrap().end();
-            assert!(matches!(end, SegmentEnd::Stop { root_idx: 0, .. }));
-            solver.apply_reset().unwrap();
-            state = solver.into_state();
-        };
+        let (path, solver) = solve_stages(method, &problem, t_eval);
         assert_eq!(path.len(), 3);
         let is_reset = |i: usize| path[i].terminal_reset_root_idx() == Some(0);
         assert!(is_reset(0) && is_reset(1) && !is_reset(2));
@@ -280,7 +315,7 @@ fn check_staged<D, Method>(
     }
 }
 
-/// The dense solve writes the output at the time of a reset before it applies the reset, so the
+/// The dense solve writes the output at the time of a reset after it applies the reset, so the
 /// adjoint uses the data there on the same side.
 fn check_data_at_reset<D, Method>(
     method: &Method,
@@ -305,8 +340,8 @@ fn check_data_at_reset<D, Method>(
     assert_eq!(path.len(), 2);
     assert_eq!(path[0].end_t(), t_reset);
     let out = logistic_with_time_at_reset::<D>(t_reset);
-    let before = out(&LOGISTIC_P, t_reset);
-    assert_solution(&problem, "output", &columns(&ys)[0], &before, GROWTH_FACTOR);
+    let after = out(&LOGISTIC_P, t_reset);
+    assert_solution(&problem, "output", &columns(&ys)[0], &after, GROWTH_FACTOR);
 
     let loss = Loss::Data;
     let actual = backward(method, &problem, path, Some(solver), &t_eval, loss);
@@ -315,8 +350,7 @@ fn check_data_at_reset<D, Method>(
 }
 
 /// A reset at the last time within the roundoff: the last time is fixed, so the gradient is that of
-/// the solution before the reset. The dense solve has a last segment of no length, and the staged
-/// solve ends at the root.
+/// the solution after the reset. The last segment has no length.
 fn check_reset_at_last_time<D, Method>(
     method: &Method,
     problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
@@ -324,11 +358,11 @@ fn check_reset_at_last_time<D, Method>(
     D: HessModel,
     Method: OdeMethodAdjoint<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    let lasts = last_times_at_root(|| method.solver(&problem).unwrap());
-    let out = logistic_before_reset::<D>;
+    let lasts = last_times_at_root(|| method.solver(&problem).unwrap(), dense_stop_time);
     let loss = Loss::Data;
     for last in lasts {
         let t_eval = [0.3, last];
+        let out = logistic_with_time_at_reset::<D>(last);
         let expected = exact_gradients(&problem, &t_eval, loss, last, out, out);
         let mut solver = method.solver(&problem).unwrap();
         let (path, ..) = solver
@@ -337,16 +371,8 @@ fn check_reset_at_last_time<D, Method>(
         let actual = backward(method, &problem, path, Some(solver), &t_eval, loss);
         assert_gradients(&problem, "dense", &actual, &expected, GROWTH_FACTOR);
 
-        let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
-        let mut path = Vec::new();
-        let mut solver = method
-            .solver(&problem)
-            .unwrap()
-            .solve_soln_with_checkpointing(&mut soln, &mut path, None)
-            .unwrap();
-        assert!(soln.is_complete());
-        let reason = soln.stop_reason;
-        assert!(matches!(reason, Some(OdeSolverStopReason::RootFound(..))));
+        let (path, mut solver) = solve_stages(method, &problem, &t_eval);
+        assert_eq!(path.len(), 2);
         // the last step of a replay can end before the last time by the roundoff
         let checkpoints = vec![
             path[0].first_checkpoint().clone(),
@@ -357,6 +383,92 @@ fn check_reset_at_last_time<D, Method>(
         let actual = backward(method, &problem, path, Some(solver), &t_eval, loss);
         assert_gradients(&problem, "staged", &actual, &expected, GROWTH_FACTOR);
     }
+}
+
+/// Data at a time exactly at a reset, for a small error of the time of the root to each side.
+fn check_time_at_reset<Eqn, Method>(
+    method: &Method,
+    nresets: usize,
+    problem: fn(f64) -> OdeSolverProblem<Eqn>,
+    out: fn(&[f64], f64) -> Vec<f64>,
+) where
+    Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodAdjoint<Eqn>,
+{
+    for (e, t_eval) in time_reset_cases(nresets) {
+        let loss = Loss::Data;
+        check_loss(
+            method,
+            &mut problem(e),
+            loss,
+            t_eval,
+            out,
+            out,
+            GROWTH_FACTOR,
+        );
+    }
+}
+
+/// The gradient of a data loss from the start of `path`.
+fn data_gradient<'a, Eqn, Method>(
+    method: &Method,
+    problem: &'a OdeSolverProblem<Eqn>,
+    path: CheckpointingPath<Eqn, Method::State>,
+    t_eval: &[f64],
+) -> Result<Eqn::V, DiffsolError>
+where
+    Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodAdjoint<Eqn>,
+{
+    let dgdu = data_loss_gradients(problem, 1, t_eval.len(), 1.0);
+    let dgdu: Vec<_> = dgdu.iter().collect();
+    let adjoint = method
+        .solver_adjoint(problem, path, None::<Method::Solver<'a>>, Some(1))
+        .unwrap();
+    let result = adjoint.solve_adjoint_backwards_pass(t_eval, &dgdu);
+    result.map(|(state, _)| channels(state.as_ref().sg, 1).remove(0))
+}
+
+/// A solve from a reset just after its first time: the data there is used.
+fn check_solve_after_reset<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodAdjoint<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    solver.solve_dense(&[0.3, 1.0]).unwrap();
+    let state = solver.into_state();
+    let t_reset = state.as_ref().t;
+    assert!(t_reset > 1.0);
+    let gradient = |t: f64| {
+        let t_eval = [t, 1.5];
+        let mut solver = method.solver_from_state(&problem, state.clone()).unwrap();
+        let (path, ..) = solver
+            .solve_dense_with_checkpointing(&t_eval, None)
+            .unwrap();
+        to_vec(&data_gradient(method, &problem, path, &t_eval).unwrap())
+    };
+    for (a, b) in gradient(1.0).into_iter().zip(gradient(t_reset)) {
+        assert_close("gradient", a, b, 1e-6);
+    }
+}
+
+/// A staged solve that stops at a reset at its last time, and does not continue.
+fn check_reset_not_applied<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodAdjoint<Eqn>,
+{
+    let t_eval = [0.3, 1.0];
+    let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
+    let mut path = Vec::new();
+    let solver = method.solver(&problem).unwrap();
+    solver
+        .solve_soln_with_checkpointing(&mut soln, &mut path, None)
+        .unwrap();
+    assert!(!soln.is_complete());
+    let e = data_gradient(method, &problem, path, &t_eval).unwrap_err();
+    assert!(e.to_string().contains("apply the reset"), "{e}");
 }
 
 /// The reset of the adjoint state changes `s`, and makes `ds` and `dsg` consistent with it.
@@ -700,7 +812,7 @@ mod staged {
         }
     }
 
-    /// Data exactly at a reset belongs to the segment before it, so the passes use it one time.
+    /// Data exactly at a reset belongs to the segment after it, so the passes use it one time.
     pub fn check_data_at_reset<Method: OdeMethodAdjoint<Eqn>>(method: &Method) {
         let mut problem = model_index::problem(model_index::LOGISTIC_RESET, &LOGISTIC_P, 1e-8);
         let loss = Loss::Data;
@@ -739,9 +851,15 @@ solver_tests! {
         resets_staged: check_staged(logistic::<LogisticReset, M>());
         reset_at_last_time: check_reset_at_last_time(logistic::<LogisticReset, M>());
         data_at_reset: check_data_at_reset(logistic::<LogisticReset, M>());
+        time_at_reset: check_time_at_reset(1, time_reset::<1, M>, time_reset_at::<1>);
+        solve_after_reset: check_solve_after_reset(time_reset::<1, M>(1e-9));
+        reset_before_last_time_not_applied: check_reset_not_applied(time_reset::<1, M>(-1e-9));
+        reset_after_last_time_not_applied: check_reset_not_applied(time_reset::<1, M>(1e-9));
+        time_at_two_resets: check_time_at_reset(2, time_reset::<2, M>, time_reset_at::<2>);
         state_after_reset_is_consistent: check_state_after_reset_is_consistent(logistic::<LogisticReset, M>());
         stops_on_root: check_logistic(logistic::<LogisticRoot, M>());
         stop_column: check_stop_column(logistic::<LogisticRoot, M>());
+        stop_after_last_time: check_stop_after_last_time(logistic::<LogisticRoot, M>());
 
         nonzero_start: check_nonzero_start(ad_test_problem::<M>(AD_TEST_P, false, 1e-8), &[0.5, 2.0, 5.0]);
         loss_scale: check_loss_scale(ad_test_problem::<M>(AD_TEST_P, false, 1e-6), &[0.5, 2.0, 5.0]);

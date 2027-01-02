@@ -380,7 +380,7 @@ where
     assert_eq!(path.len(), nresets + 1);
     check_all_times("solve_with_checkpointing", columns(&ys), &ts);
 
-    // a time at the reset gives the state before it
+    // a time at the reset gives the state after it
     let t_reset = path[0].last_t();
     let before_reset = path[0].last_checkpoint();
     check(
@@ -392,7 +392,7 @@ where
     let t_eval = [0.0, t_reset, t_reset + 1e-6, t_reset + 1.0, t_final];
     let expected = [
         exact_decay(0.0),
-        vec![0.6; 2],
+        vec![0.4; 2],
         vec![0.4; 2],
         vec![0.4 * (-K).exp(); 2],
         decay_with_resets(t_final),
@@ -415,6 +415,31 @@ where
     }
 }
 
+/// Solve with `solve_soln`, and apply the reset at each root. Returns the number of resets.
+fn solve_stages<Eqn, Method>(
+    method: &Method,
+    problem: &OdeSolverProblem<Eqn>,
+    soln: &mut Solution<Eqn::V>,
+) -> usize
+where
+    Eqn: OdeEquations<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethod<Eqn>,
+{
+    let mut state = method.state(problem).unwrap();
+    for nresets in 0..10 {
+        let solver = method.solver_from_state(problem, state).unwrap();
+        let mut solver = solver.solve_soln(soln).unwrap();
+        if soln.is_complete() {
+            return nresets;
+        }
+        let reason = soln.stop_reason;
+        assert!(matches!(reason, Some(OdeSolverStopReason::RootFound(..))));
+        solver.apply_reset().unwrap();
+        state = solver.into_state();
+    }
+    panic!("the solve does not finish");
+}
+
 /// `solve_soln` stops at each root. A caller that applies the reset and makes a new solver gets
 /// the same solution as [check_resets].
 fn check_staged_resets<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
@@ -425,27 +450,7 @@ where
     let t_final = 20.0;
     let t_eval: Vec<f64> = (0..=20).map(f64::from).collect();
     for mut soln in [Solution::new(t_final), Solution::new_dense(t_eval).unwrap()] {
-        let mut state = method.state(&problem).unwrap();
-        let mut nresets = 0;
-        loop {
-            let mut solver = method
-                .solver_from_state(&problem, state)
-                .unwrap()
-                .solve_soln(&mut soln)
-                .unwrap();
-            if soln.is_complete() {
-                break;
-            }
-            assert!(matches!(
-                soln.stop_reason,
-                Some(OdeSolverStopReason::RootFound(..))
-            ));
-            solver.apply_reset().unwrap();
-            state = solver.into_state();
-            nresets += 1;
-            assert!(nresets < 10, "the solve does not finish");
-        }
-        assert_eq!(nresets, 6);
+        assert_eq!(solve_stages(method, &problem, &mut soln), 6);
         let ys = columns(&soln.ys);
         assert_eq!(ys.len(), soln.ts.len());
         assert_eq!(soln.ts.last(), Some(&t_final));
@@ -503,6 +508,9 @@ where
 {
     let mut solver = method.solver(&problem).unwrap();
     let (ys, _) = solver.solve_dense(&LOGISTIC_T_EVAL).unwrap();
+    if D::HAS_RESET || D::NROOT == 0 {
+        assert_eq!(solver.state().t, LOGISTIC_T_EVAL[3]);
+    }
     for (y, t) in columns(&ys).iter().zip(LOGISTIC_T_EVAL) {
         let expected = all_lanes(&problem, |p| logistic_at::<D>(p, t));
         assert_solution(&problem, &format!("t = {t}"), y, &expected, GROWTH_FACTOR);
@@ -510,7 +518,7 @@ where
 }
 
 /// A reset before the last time by no more than the roundoff is at the last time, whose column is
-/// the state before the reset.
+/// the state after the reset.
 fn check_reset_at_last_time<D, Method>(
     method: &Method,
     problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
@@ -519,15 +527,15 @@ fn check_reset_at_last_time<D, Method>(
     Method: OdeMethod<ModelEqn<D, NalgebraMat<f64>>>,
 {
     let new_solver = || method.solver(&problem).unwrap();
-    let lasts = last_times_at_root(new_solver);
-    for last in lasts {
+    for last in last_times_at_root(new_solver, dense_stop_time) {
         let mut solver = new_solver();
         let (ys, reason) = solver.solve_dense(&[0.3, last]).unwrap();
         assert_eq!(reason, OdeSolverStopReason::TstopReached);
-        assert_eq!(solver.state().t, last);
-        let before = logistic_before_reset::<D>(&LOGISTIC_P, last);
-        assert_solution(&problem, "last", &columns(&ys)[1], &before, GROWTH_FACTOR);
-
+        assert!((solver.state().t - last).abs() < 1e-14);
+        let after = logistic_after_reset::<D>(&LOGISTIC_P, last);
+        assert_solution(&problem, "last", &columns(&ys)[1], &after, GROWTH_FACTOR);
+    }
+    for last in last_times_at_root(new_solver, |last| last) {
         let (.., reason) = new_solver().solve(last).unwrap();
         assert_eq!(reason, OdeSolverStopReason::TstopReached);
 
@@ -552,6 +560,152 @@ fn check_reset_at_last_time<D, Method>(
             }
             assert_eq!((nresets, solver.state().t), (1, last));
         }
+    }
+}
+
+/// As [GROWTH_FACTOR], for [check_time_at_reset]. The largest error of the solvers that are not
+/// tr_bdf2 is that of esdirk34 (26).
+const TIME_AT_RESET_FACTOR: Limit = Limit::new(120.0, 40.0);
+
+/// A time exactly at a reset gives the solution after it in all the ways to solve, for a small error
+/// of the time of the root to each side.
+fn check_time_at_reset<const N: usize, Method>(method: &Method, _: TimeReset<N>)
+where
+    Method: OdeMethod<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>,
+{
+    for (e, t_eval) in time_reset_cases(N) {
+        let problem = time_reset::<N, NalgebraMat<f64>>(e);
+        let check = |what: &str, ys: Vec<_>, ts: &[f64]| {
+            assert_eq!(ys.len(), ts.len());
+            for (y, &t) in ys.iter().zip(ts) {
+                let what = format!("{what}, e = {e:e}, t = {t}");
+                let expected = all_lanes(&problem, |p| time_reset_at::<N>(p, t));
+                let limit = TIME_AT_RESET_FACTOR.for_resets(N);
+                assert_solution(&problem, &what, y, &expected, limit);
+            }
+        };
+        let solver = || method.solver(&problem).unwrap();
+        let (ys, reason) = solver().solve_dense(t_eval).unwrap();
+        assert_eq!(reason, OdeSolverStopReason::TstopReached);
+        check("solve_dense", columns(&ys), t_eval);
+
+        let (path, ys, _) = (solver().solve_dense_with_checkpointing(t_eval, None)).unwrap();
+        assert_eq!(path.len(), N + 1);
+        check("with checkpointing", columns(&ys), t_eval);
+
+        // `solve` has a column at the root, which is the solution after the reset
+        let (ys, ts, _) = solver().solve(1.5).unwrap();
+        let col = ts.iter().rposition(|t| (t - 1.0).abs() < 1e-8).unwrap();
+        check("solve", columns(&ys)[col..=col].to_vec(), &[1.0]);
+
+        let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
+        assert_eq!(solve_stages(method, &problem, &mut soln), N);
+        check("staged", columns(&soln.ys), t_eval);
+    }
+}
+
+/// A root after the window of the last time is not an event of the solve: the solver is at the last
+/// time, and the next solve finds the root.
+fn check_reset_after_window<Method>(method: &Method)
+where
+    Method: OdeMethod<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    let problem = time_reset::<1, NalgebraMat<f64>>(1e-7);
+    let mut solver = method.solver(&problem).unwrap();
+    for (t_eval, t_exact) in [([0.3, 1.0], 1.0 - 1e-9), ([1.2, 1.5], 1.5)] {
+        let (ys, reason) = solver.solve_dense(&t_eval).unwrap();
+        assert_eq!(reason, OdeSolverStopReason::TstopReached);
+        assert_eq!(solver.state().t, t_eval[1]);
+        let expected = all_lanes(&problem, |p| time_reset_at::<1>(p, t_exact));
+        let y = &columns(&ys)[1];
+        assert_solution(&problem, "last", y, &expected, TIME_AT_RESET_FACTOR);
+    }
+}
+
+/// A solve that ends at a reset just after its last time, and then a solve from that last time.
+fn check_solve_after_reset<Method>(method: &Method)
+where
+    Method: OdeMethod<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    let problem = time_reset::<1, NalgebraMat<f64>>(1e-9);
+    let mut solver = method.solver(&problem).unwrap();
+    solver.solve_dense(&[0.3, 1.0]).unwrap();
+    assert!(solver.state().t > 1.0);
+    let t_eval = [1.0, 1.5];
+    let (ys, _) = solver.solve_dense(&t_eval).unwrap();
+    for (y, t) in columns(&ys).iter().zip(t_eval) {
+        let expected = all_lanes(&problem, |p| time_reset_at::<1>(p, t));
+        assert_solution(
+            &problem,
+            &format!("t = {t}"),
+            y,
+            &expected,
+            TIME_AT_RESET_FACTOR,
+        );
+    }
+    // a time before the window of the reset
+    assert!(solver.solve_dense(&[1.4, 2.0]).is_err());
+}
+
+/// A step that ends exactly at the last time: the checkpoints hold the solution there.
+fn check_step_to_last_time<Method>(method: &Method)
+where
+    Method: OdeMethod<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    // (the root is at t = 2)
+    let problem = time_reset::<1, NalgebraMat<f64>>(1.0);
+    let solver = || method.solver(&problem).unwrap();
+    let (_, ts, _) = solver().solve(1.9).unwrap();
+    for &last in &ts[2..ts.len() - 2] {
+        let mut solver = solver();
+        let t_eval = [0.5 * last, last];
+        let (path, ..) = solver
+            .solve_dense_with_checkpointing(&t_eval, None)
+            .unwrap();
+        assert_eq!(solver.state().t, last);
+        let mut y = problem.context().vector_from_vec(vec![0.0; 2]);
+        path[0]
+            .interpolate(Some(&mut solver), last, &mut y)
+            .unwrap();
+        let expected = path[0].last_checkpoint().as_ref().y;
+        assert_state(&problem, "last", &y, &to_vec(expected), 1e-3);
+    }
+}
+
+/// A stop just after the last time: the solution has all the columns, and the last one is the stop
+/// column.
+fn check_stop_after_last_time<D, Method>(
+    method: &Method,
+    problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
+) where
+    D: HessModel,
+    Method: OdeMethod<ModelEqn<D, NalgebraMat<f64>>>,
+{
+    let new_solver = || method.solver(&problem).unwrap();
+    let t_root = last_times_at_root(new_solver, dense_stop_time)[0];
+    for t_eval in [
+        vec![0.3, t_root - 1e-9],
+        vec![0.3, t_root - 2e-9, t_root - 1e-9],
+    ] {
+        let n = t_eval.len();
+        let check = |what: &str, ys: Vec<_>, t: f64| {
+            assert_eq!(ys.len(), n, "{what}");
+            assert!(t > t_eval[n - 1] && t < t_root + 1e-9, "{what}");
+            for (y, &t) in ys.iter().zip(&t_eval) {
+                let expected = logistic_to_stop::<D>(&LOGISTIC_P, t);
+                assert_solution(&problem, what, y, &expected, GROWTH_FACTOR);
+            }
+        };
+        let mut solver = new_solver();
+        let (ys, reason) = solver.solve_dense(&t_eval).unwrap();
+        let t = solver.state().t;
+        assert_eq!(reason, OdeSolverStopReason::RootFound(t, 0));
+        check("dense", columns(&ys), t);
+
+        let mut soln = Solution::new_dense(t_eval.clone()).unwrap();
+        let solver = new_solver().solve_soln(&mut soln).unwrap();
+        soln.truncate(&problem, solver.state()).unwrap();
+        check("staged", columns(&soln.ys), solver.state().t);
     }
 }
 
@@ -1384,6 +1538,12 @@ solver_tests! {
         resets_nonlinear: check_logistic_resets(logistic::<LogisticReset, M>());
         resets_nonlinear_batched: check_logistic_resets(logistic_batched::<LogisticReset, M>());
         reset_at_last_time: check_reset_at_last_time(logistic::<LogisticReset, M>());
+        time_at_reset: check_time_at_reset(TimeReset::<1>);
+        time_at_two_resets: check_time_at_reset(TimeReset::<2>);
+        reset_after_window: check_reset_after_window();
+        solve_after_reset: check_solve_after_reset();
+        step_to_last_time: check_step_to_last_time();
+        stop_after_last_time: check_stop_after_last_time(logistic::<LogisticRoot, M>());
         state_at_reset_is_consistent: check_state_at_reset_is_consistent(logistic::<LogisticReset, M>());
 
         param_sweep: check_param_sweep(exponential_decay_problem::<M>(1).0);
@@ -1550,6 +1710,81 @@ solver_tests! {
         foodweb: check_steps(foodweb_problem::<M, 10>(1));
         foodweb_batched: check_steps(foodweb_problem::<M, 10>(2));
     }
+}
+
+/// Output times near a reset, in a solve much shorter than one unit of time: they are on the side of
+/// the reset where they are, and the time of the reset is after it.
+#[test]
+fn short_solve_with_reset() {
+    type M = NalgebraMat<f64>;
+    type LS = NalgebraLU<f64>;
+    for scale in [1.0, 1e-3, 1e-6] {
+        let problem = OdeBuilder::<M>::new()
+            .rtol(1e-8)
+            .atol([1e-8])
+            .h0(1e-3 * scale)
+            .rhs_implicit(
+                move |x, _p, _t, y| y[0] = -x[0] / scale,
+                move |_x, _p, _t, v, y| y[0] = -v[0] / scale,
+            )
+            .init(|_p, _t, y| y[0] = 1.0, 1)
+            .root(move |_x, _p, t, y| y[0] = t - 0.5 * scale, 1)
+            .reset(|_x, _p, _t, y| y[0] = 10.0)
+            .build()
+            .unwrap();
+        let times = [0.1, 0.499, 0.5, 0.501, 1.0];
+        let t_eval = times.map(|t| t * scale);
+        macro_rules! check {
+            ($($solver:tt)+) => {{
+                let (ys, _) = problem.$($solver)+().unwrap().solve_dense(&t_eval).unwrap();
+                for (y, t) in columns(&ys).iter().zip(times) {
+                    let expected = if t < 0.5 { f64::exp(-t) } else { 10.0 * f64::exp(0.5 - t) };
+                    let what = format!("{}, scale {scale:e}, t = {t}", stringify!($($solver)+));
+                    assert_solution(&problem, &what, y, &[expected], 100.0);
+                }
+            }};
+        }
+        check!(bdf::<LS>);
+        check!(tr_bdf2::<LS>);
+        check!(esdirk34::<LS>);
+        check!(tsit45);
+    }
+}
+
+/// A dose at `t = 0`, which the model finds with a clock that starts at `t = -24`. The error of the
+/// time of the root is that of the clock, and not relative to the time of the root.
+#[test]
+fn dose_after_run_in() {
+    type M = NalgebraMat<f64>;
+    type LS = NalgebraLU<f64>;
+    let problem = OdeBuilder::<M>::new()
+        .t0(-24.0)
+        .rtol(1e-8)
+        .atol([1e-8])
+        .rhs_implicit(
+            |x, _p, _t, y| (y[0], y[1]) = (-x[0], 1.0),
+            |_x, _p, _t, v, y| (y[0], y[1]) = (-v[0], 0.0),
+        )
+        .init(|_p, t, y| (y[0], y[1]) = (1.0, t), 2)
+        .root(|x, _p, _t, y| y[0] = x[1], 1)
+        .reset(|x, _p, _t, y| (y[0], y[1]) = (10.0, x[1] + 100.0))
+        .build()
+        .unwrap();
+    let t_eval = [-1.0, 0.0, 1.0];
+    let expected = [f64::exp(-23.0), 10.0, 10.0 * f64::exp(-1.0)];
+    macro_rules! check {
+        ($($solver:tt)+) => {{
+            let (ys, _) = problem.$($solver)+().unwrap().solve_dense(&t_eval).unwrap();
+            for (y, x) in columns(&ys).iter().zip(expected) {
+                let x = [x, y[1]];
+                assert_solution(&problem, stringify!($($solver)+), y, &x, 100.0);
+            }
+        }};
+    }
+    check!(bdf::<LS>);
+    check!(tr_bdf2::<LS>);
+    check!(esdirk34::<LS>);
+    check!(tsit45);
 }
 
 mod errors {

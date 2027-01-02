@@ -739,11 +739,21 @@ where
         (checkpointer.first_t(), checkpointer.end_t())
     }
 
-    /// `true` if segment `index` starts after a reset. An earlier segment on the path always ends
-    /// at a root with a reset.
-    pub(crate) fn checkpointing_starts_after_reset(&self, index: usize) -> bool {
-        index > 0
-            || self.context.borrow().checkpointers[index].start() == crate::SegmentStart::Reset
+    /// Whether segment `index` starts after a reset, and whether it ends at one. Two segments of a
+    /// path always have a reset between them.
+    pub(crate) fn checkpointing_resets(&self, index: usize) -> (bool, bool) {
+        let checkpointers = &self.context.borrow().checkpointers;
+        let segment = &checkpointers[index];
+        (
+            index > 0 || segment.start() == crate::SegmentStart::Reset,
+            index + 1 < checkpointers.len()
+                || matches!(segment.end(), crate::SegmentEnd::Reset { .. }),
+        )
+    }
+
+    /// Whether segment `index` ends at a reset at the last time, which was not applied.
+    pub(crate) fn checkpointing_reset_pending(&self, index: usize) -> bool {
+        self.context.borrow().checkpointers[index].reset_pending()
     }
 
     /// How segment `index` ends.
@@ -758,12 +768,6 @@ where
             crate::SegmentEnd::Reset { root_idx, .. }
             | crate::SegmentEnd::Stop { root_idx, .. } => Some(root_idx),
         }
-    }
-
-    /// The rounding tolerance of segment `index` at the time `t` (see
-    /// [crate::Checkpointing::roundoff]).
-    pub(crate) fn checkpointing_roundoff(&self, index: usize, t: Eqn::T) -> Eqn::T {
-        self.context.borrow().checkpointers[index].roundoff(t)
     }
 
     pub fn with_out(&self) -> bool {

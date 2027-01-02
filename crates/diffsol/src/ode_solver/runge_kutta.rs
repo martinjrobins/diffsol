@@ -212,7 +212,8 @@ where
             statistics,
             root_finder,
             tstop: None,
-            is_state_mutated: false,
+            // there is no step to interpolate yet
+            is_state_mutated: true,
             gdiff,
             has_aug: false,
             sgdiff: M::zeros(0, 0, ctx.clone()),

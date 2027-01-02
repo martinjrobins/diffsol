@@ -23,11 +23,11 @@ use diffsol_la::MatrixRef;
 // ---------------------------------------------------------------------------------------------
 
 /// The error of the first-order sensitivities that is permitted. The largest error is that of
-/// tr_bdf2 (164).
-const SENS_FACTOR: Limit = Limit::new(250.0, 40.0);
+/// tr_bdf2 (272), after two resets at one time.
+const SENS_FACTOR: Limit = Limit::new(400.0, 40.0);
 /// As [SENS_FACTOR], for the second-order sensitivities, which are not in the error control. The
-/// largest error is that of tr_bdf2 (1270), a relative error of 1e-5.
-const SENS2_FACTOR: Limit = Limit::new(2000.0, 600.0);
+/// largest error is that of tr_bdf2 (2123), a relative error of 3e-5.
+const SENS2_FACTOR: Limit = Limit::new(3000.0, 600.0);
 
 /// The columns of a dense solve at `t_eval`: the solution, and the first- and second-order
 /// sensitivities. `exact(p, t)` is the solution of one lane.
@@ -93,7 +93,39 @@ where
     M: Matrix<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodSens2<ModelEqn<D, M>>,
 {
-    let (t_eval, exact) = (&LOGISTIC_T_EVAL, logistic_at::<D>);
+    let nresets = if D::HAS_RESET { 2 } else { 0 };
+    check_solve_at(method, problem, &LOGISTIC_T_EVAL, logistic_at::<D>, nresets);
+}
+
+/// The values at a time exactly at a reset are those after it, for a small error of the time of the
+/// root to each side.
+fn check_time_at_reset<const N: usize, Method>(method: &Method, _: TimeReset<N>)
+where
+    Method: OdeMethodSens2<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>,
+{
+    for (e, t_eval) in time_reset_cases(N) {
+        check_solve_at(
+            method,
+            time_reset::<N, NalgebraMat<f64>>(e),
+            t_eval,
+            time_reset_at::<N>,
+            N,
+        );
+    }
+}
+
+/// [check_solve] at the times `t_eval`, for the solution `exact(p, t)` with `expected_nresets` resets.
+fn check_solve_at<D, M, Method>(
+    method: &Method,
+    problem: OdeSolverProblem<ModelEqn<D, M>>,
+    t_eval: &[f64],
+    exact: fn(&[f64], f64) -> Vec<f64>,
+    expected_nresets: usize,
+) where
+    D: HessModel,
+    M: Matrix<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodSens2<ModelEqn<D, M>>,
+{
     let mut solver = method.solver_sens2(&problem).unwrap();
     let (ys, sens, sens2, reason) = solver
         .solve_dense_second_order_sensitivities(t_eval)
@@ -121,7 +153,7 @@ where
         nresets += 1;
         assert!(nresets < 10, "the solve does not finish");
     }
-    assert_eq!(nresets, if D::HAS_RESET { 2 } else { 0 });
+    assert_eq!(nresets, expected_nresets);
     assert_eq!(soln.ts, t_eval);
     assert_dense(
         &problem,
@@ -518,6 +550,8 @@ solver_tests! {
         interpolate: check_interpolate(logistic::<Logistic, M>());
 
         resets: check_solve(logistic::<LogisticReset, M>());
+        time_at_reset: check_time_at_reset(TimeReset::<1>);
+        time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         resets_fd_time_terms: check_solve(logistic::<LogisticResetFd, M>());
         resets_pairs: check_solve(with_pairs(logistic::<LogisticReset, M>()));
         resets_seed_batched: check_solve(seeded(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED));

@@ -466,10 +466,23 @@ fn check_times_near_reset<D, Method>(
     let new_solver = || method.solver_vjp2(&problem).unwrap();
     let [tau, between, _] = times_near_first_root(new_solver());
     check_dense(method, &problem, &[0.3, tau, between, 1.7]);
-    // a root at the last time within the roundoff: there is no reset
-    for last in last_times_at_root(new_solver) {
+    // a root at the last time within the roundoff: the last column is after the reset
+    for last in last_times_at_root(new_solver, dense_stop_time) {
         let tape = check_dense(method, &problem, &[0.3, last]);
-        assert_eq!(tape.reset_root_idx(0), None);
+        assert_eq!(tape.reset_root_idx(1), Some(0));
+    }
+}
+
+/// [check_dense] with a time exactly at a reset, for a small error of the time of the root to each
+/// side.
+fn check_time_at_reset<const N: usize, Method>(method: &Method, _: TimeReset<N>)
+where
+    Method: OdeMethodVjp2<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>
+        + OdeMethodSens2<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>,
+{
+    for (e, t_eval) in time_reset_cases(N) {
+        check_solve(method, time_reset::<N, NalgebraMat<f64>>(e), &[], t_eval, N);
+        check_staged(method, time_reset::<N, NalgebraMat<f64>>(e), t_eval);
     }
 }
 
@@ -489,10 +502,16 @@ fn check_times_near_stop<D, Method>(
         let tape = check_dense(method, &problem, &t_eval);
         assert_eq!(tape.t_eval().len(), 2);
     }
+    // a root just after the last time: all the times have a column
+    let t_root = last_times_at_root(new_solver, dense_stop_time)[0];
+    let t_eval = [0.3, t_root - 2e-9, t_root - 1e-9];
+    let tape = check_dense(method, &problem, &t_eval);
+    assert_eq!(tape.t_eval().len(), 3);
+    assert!(tape.stop().is_some());
     // a root at the last time within the roundoff: the stop is at the root
-    for last in last_times_at_root(new_solver) {
+    for last in last_times_at_root(new_solver, dense_stop_time) {
         let tape = check_dense(method, &problem, &[0.3, last]);
-        assert_eq!(tape.stop().unwrap().0, last);
+        assert!((tape.stop().unwrap().0 - last).abs() < 1e-14);
     }
 }
 
@@ -703,6 +722,8 @@ solver_tests! {
         stops_on_root_batched: check_stops_on_root(logistic_batched::<LogisticRoot, M>(), &SEED_BATCHED);
         stops_on_root_staged: check_staged(logistic::<LogisticRoot, M>(), &STOP_T_EVAL);
         times_near_reset: check_times_near_reset(logistic::<LogisticReset, M>());
+        time_at_reset: check_time_at_reset(TimeReset::<1>);
+        time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         times_near_stop: check_times_near_stop(logistic::<LogisticRoot, M>());
 
         #[cfg(feature = "diffsl-llvm")]

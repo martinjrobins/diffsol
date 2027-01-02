@@ -262,7 +262,12 @@ where
             y.copy_from(&us[0]);
             return Some(());
         }
-        // ts is strictly increasing, so a binary search gives the first t0 > t
+        // (the last interval can have no length)
+        if t == ts[ts.len() - 1] {
+            y.copy_from(&us[ts.len() - 1]);
+            return Some(());
+        }
+        // a binary search gives the first t0 > t
         let idx = ts.partition_point(|&t0| t0 <= t).min(ts.len() - 1);
         let t0 = ts[idx - 1];
         let t1 = ts[idx];
@@ -309,8 +314,8 @@ pub enum SegmentStart {
     /// At the first state of a solve.
     Initial,
     /// After a reset: the segment continues the solve of the segment before it. The dense forward
-    /// solve writes the output at the time of a reset before it applies the reset, so data exactly
-    /// at the start of this segment belongs to the segment before it
+    /// solve writes the output at the time of a reset after it applies the reset, so data at the
+    /// start of this segment belongs to it, and not to the segment before it
     /// ([crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass]).
     Reset,
 }
@@ -319,7 +324,7 @@ pub enum SegmentStart {
 /// the root.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SegmentEnd<T> {
-    /// At the stop time of the solve.
+    /// At the last time of the solve.
     Time,
     /// At root `root_idx`, where a reset was applied. The next segment of the path starts after
     /// the reset ([SegmentStart::Reset]).
@@ -331,8 +336,11 @@ pub enum SegmentEnd<T> {
     ///
     /// A staged solve ([crate::OdeSolverMethod::solve_soln_with_checkpointing]) stops at each
     /// root and records this end. If the staged solve then continues on the same path, the end
-    /// becomes [SegmentEnd::Reset]. If it does not, and the problem has a reset, a root at `tstop`
-    /// is the end of the solve at a fixed time, with no change of the stop time.
+    /// becomes [SegmentEnd::Reset]. If it does not, and the problem has a reset:
+    /// - with evaluation times, a root at the last time is an error in the adjoint passes: apply the
+    ///   reset and continue the solve.
+    /// - without them, a root at `tstop` is the end of the solve at a fixed time, with no change of
+    ///   the stop time.
     Stop { root_idx: usize, tstop: T },
 }
 
@@ -360,6 +368,10 @@ where
     previous_segment: RefCell<Option<HermiteInterpolator<Eqn::V>>>,
     start: SegmentStart,
     end: SegmentEnd<Eqn::T>,
+    /// the stop time of the forward solve, if it can be after an end of [SegmentEnd::Time]
+    tstop: Option<Eqn::T>,
+    /// a staged solve stopped at a reset at its last time, and did not continue
+    reset_pending: bool,
 }
 
 pub type CheckpointingPath<Eqn, State> = Vec<Checkpointing<Eqn, State>>;
@@ -376,6 +388,8 @@ where
             previous_segment: RefCell::new(self.previous_segment.borrow().clone()),
             start: self.start,
             end: self.end,
+            tstop: self.tstop,
+            reset_pending: self.reset_pending,
         }
     }
 }
@@ -436,7 +450,21 @@ where
             previous_segment,
             start: SegmentStart::Initial,
             end: SegmentEnd::Time,
+            tstop: None,
+            reset_pending: false,
         }
+    }
+
+    pub(crate) fn set_tstop(&mut self, tstop: Eqn::T) {
+        self.tstop = Some(tstop);
+    }
+
+    pub(crate) fn set_reset_pending(&mut self) {
+        self.reset_pending = true;
+    }
+
+    pub(crate) fn reset_pending(&self) -> bool {
+        self.reset_pending
     }
 
     pub(crate) fn set_end(&mut self, end: SegmentEnd<Eqn::T>) {
@@ -451,6 +479,7 @@ where
     pub(crate) fn continue_after_end(&mut self) {
         if let SegmentEnd::Stop { root_idx, tstop } = self.end {
             self.end = SegmentEnd::Reset { root_idx, tstop };
+            self.reset_pending = false;
         }
     }
 
@@ -467,7 +496,7 @@ where
     /// The stop time of the forward solve that made the checkpoints. The replay uses it.
     pub(crate) fn tstop(&self) -> Eqn::T {
         match self.end {
-            SegmentEnd::Time => self.end_t(),
+            SegmentEnd::Time => self.tstop.unwrap_or_else(|| self.end_t()),
             SegmentEnd::Reset { tstop, .. } | SegmentEnd::Stop { tstop, .. } => tstop,
         }
     }

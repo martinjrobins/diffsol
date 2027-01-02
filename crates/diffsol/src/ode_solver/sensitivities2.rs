@@ -1,6 +1,7 @@
 //! Dense output of the second-order forward sensitivities. See
 //! [`Sensitivities2OdeSolverMethod`].
 
+use crate::ode_solver::method::check_t_eval;
 use crate::{
     error::DiffsolError,
     matrix::MatrixRef,
@@ -55,8 +56,8 @@ where
     /// and the first- and second-order sensitivities in the stop column include this change: they
     /// are the derivatives of the output `u(y(τ(p)), p, τ(p))`. If the problem has a reset operator, the reset is applied with
     /// [`crate::OdeSolverMethod::apply_reset_with_sens2`] and the solve continues to the last
-    /// time in `t_eval`: values in `t_eval` exactly at the root time are the values before the
-    /// reset.
+    /// time in `t_eval`: values in `t_eval` at the root time (see
+    /// [`crate::OdeSolverMethod::solve_dense`]) are the values after the reset.
     fn solve_dense_second_order_sensitivities(
         &mut self,
         t_eval: &[Eqn::T],
@@ -65,10 +66,10 @@ where
         Eqn::V: DefaultDenseMatrix,
         Self: Sized,
     {
-        let t0 = self.state().t;
-        if t_eval.is_empty() || t_eval.windows(2).any(|w| w[0] > w[1]) || t_eval[0] < t0 {
+        if t_eval.is_empty() {
             return Err(ode_solver_error!(InvalidTEval));
         }
+        check_t_eval(self, t_eval)?;
         let problem = self.problem();
         let sens_eqn = self.augmented_eqn().unwrap();
         let lanes = self.sens2_eqn().lanes();
@@ -96,6 +97,7 @@ where
             self,
             t_eval,
             0,
+            false,
             &mut out,
             (&mut y, &mut s),
             (&mut ret, &mut ret_sens, &mut ret_sens2),
@@ -148,6 +150,7 @@ where
                 "solve_soln_second_order_sensitivities requires Solution::new_dense"
             ));
         };
+        let at_root = soln.stopped_at(self.state().t);
         let problem = self.problem();
         let sens_eqn = self.augmented_eqn().unwrap();
         let lanes = self.sens2_eqn().lanes();
@@ -163,6 +166,7 @@ where
             &mut self,
             &soln.ts,
             start_col,
+            at_root,
             &mut out,
             (&mut soln.tmp_nstates, &mut soln.tmp_nsens),
             (&mut soln.ys, &mut soln.y_sens, &mut soln.y_sens2),
@@ -183,10 +187,12 @@ type DenseOutputs<'m, V> = (
 
 /// Run [dense_loop] from column `start_col`, and write each column with `out`. `y` and `s` are
 /// temporaries for the state and the first-order sensitivities.
+#[allow(clippy::too_many_arguments)]
 fn dense_write_loop<'a, Eqn, S>(
     solver: &mut S,
     t_eval: &[Eqn::T],
     start_col: usize,
+    at_root: bool,
     out: &mut Sens2Writer<'_, Eqn>,
     (y, s): (&mut Eqn::V, &mut Eqn::V),
     (ret, ret_sens, ret_sens2): DenseOutputs<'_, Eqn::V>,
@@ -206,7 +212,7 @@ where
         out.write(lanes, (&*y, &*s, &w), t, col, ret, ret_sens, ret_sens2);
         Ok(())
     };
-    dense_loop(solver, t_eval, start_col, |_, _| (), write, reset)
+    dense_loop(solver, t_eval, start_col, at_root, |_, _| (), write, reset)
 }
 
 /// Writes the solution and its first- and second-order sensitivities, or those of the output
