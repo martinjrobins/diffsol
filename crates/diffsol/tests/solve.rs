@@ -527,7 +527,7 @@ fn check_reset_at_last_time<D, Method>(
     Method: OdeMethod<ModelEqn<D, NalgebraMat<f64>>>,
 {
     let new_solver = || method.solver(&problem).unwrap();
-    for last in last_times_at_root(new_solver, dense_stop_time) {
+    for last in last_times_at_root(new_solver) {
         let mut solver = new_solver();
         let (ys, reason) = solver.solve_dense(&[0.3, last]).unwrap();
         assert_eq!(reason, OdeSolverStopReason::TstopReached);
@@ -535,7 +535,7 @@ fn check_reset_at_last_time<D, Method>(
         let after = logistic_after_reset::<D>(&LOGISTIC_P, last);
         assert_solution(&problem, "last", &columns(&ys)[1], &after, GROWTH_FACTOR);
     }
-    for last in last_times_at_root(new_solver, |last| last) {
+    for last in last_times_at_root(new_solver) {
         let (.., reason) = new_solver().solve(last).unwrap();
         assert_eq!(reason, OdeSolverStopReason::TstopReached);
 
@@ -622,6 +622,36 @@ where
     }
 }
 
+/// Solves that each start at the last time of the one before, the last one just before a root: the
+/// outputs are those of one solve, and the next solve finds the root.
+fn check_chained_solves<D, M, Method>(method: &Method, problem: OdeSolverProblem<ModelEqn<D, M>>)
+where
+    D: HessModel,
+    M: Matrix<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethod<ModelEqn<D, M>>,
+{
+    let (t_root, _) = logistic_stop::<D>(&LOGISTIC_P);
+    // (the last one is before the root by more than its window)
+    let times = [0.0, 0.2, 0.4, t_root - 1e-6];
+    let mut solver = method.solver(&problem).unwrap();
+    for t_eval in times.windows(2) {
+        let (ys, reason) = solver.solve_dense(t_eval).unwrap();
+        assert_eq!(reason, OdeSolverStopReason::TstopReached);
+        assert_eq!(solver.state().t, t_eval[1]);
+        let mut with_checkpoints = method.solver(&problem).unwrap();
+        with_checkpoints
+            .solve_dense_with_checkpointing(&t_eval[1..], None)
+            .unwrap();
+        assert_eq!(with_checkpoints.state().t, t_eval[1]);
+        for (y, &t) in columns(&ys).iter().zip(t_eval) {
+            let expected = all_lanes(&problem, |p| logistic_at::<D>(p, t));
+            assert_solution(&problem, &format!("t = {t}"), y, &expected, GROWTH_FACTOR);
+        }
+    }
+    let (_, reason) = solver.solve_dense(&[times[3], 2.0]).unwrap();
+    assert!(matches!(reason, OdeSolverStopReason::RootFound(t, 0) if (t - t_root).abs() < 1e-5));
+}
+
 /// A solve that ends at a reset just after its last time, and then a solve from that last time.
 fn check_solve_after_reset<Method>(method: &Method)
 where
@@ -682,7 +712,7 @@ fn check_stop_after_last_time<D, Method>(
     Method: OdeMethod<ModelEqn<D, NalgebraMat<f64>>>,
 {
     let new_solver = || method.solver(&problem).unwrap();
-    let t_root = last_times_at_root(new_solver, dense_stop_time)[0];
+    let t_root = last_times_at_root(new_solver)[0];
     for t_eval in [
         vec![0.3, t_root - 1e-9],
         vec![0.3, t_root - 2e-9, t_root - 1e-9],
@@ -1544,6 +1574,7 @@ solver_tests! {
         solve_after_reset: check_solve_after_reset();
         step_to_last_time: check_step_to_last_time();
         stop_after_last_time: check_stop_after_last_time(logistic::<LogisticRoot, M>());
+        chained_solves: check_chained_solves(logistic::<LogisticRoot, M>());
         state_at_reset_is_consistent: check_state_at_reset_is_consistent(logistic::<LogisticReset, M>());
 
         param_sweep: check_param_sweep(exponential_decay_problem::<M>(1).0);

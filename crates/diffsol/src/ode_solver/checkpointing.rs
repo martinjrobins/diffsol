@@ -2,7 +2,8 @@ use num_traits::FromPrimitive;
 use std::cell::RefCell;
 
 use crate::{
-    error::DiffsolError, other_error, OdeEquations, OdeSolverMethod, OdeSolverState, Scalar, Vector,
+    error::DiffsolError, ode_solver::method::window_end, other_error, OdeEquations,
+    OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Scalar, Vector,
 };
 use num_traits::{abs, One, Zero};
 
@@ -137,15 +138,19 @@ where
         }
         let mut result = Ok(());
         while solver.state().t < state1_t {
-            if let Err(e) = solver.step() {
-                result = Err(e);
-                break;
-            }
-            result = self.push_mid(solver, solver.state().t);
+            let step = solver.step();
+            result = step.and_then(|reason| {
+                self.push_mid(solver, solver.state().t)?;
+                self.push(&solver.state());
+                // the forward solve went on to find a root just after its stop time
+                if reason == OdeSolverStopReason::TstopReached && solver.state().t < state1_t {
+                    solver.set_stop_time(window_end(solver.problem(), tstop))?;
+                }
+                Ok(())
+            });
             if result.is_err() {
                 break;
             }
-            self.push(&solver.state());
         }
         self.truncate_to_samples();
         result
@@ -320,8 +325,8 @@ pub enum SegmentStart {
     Reset,
 }
 
-/// How a checkpointing segment ends. `tstop` is the stop time of the forward solve, at or after
-/// the root.
+/// How a checkpointing segment ends. `tstop` is the stop time of the forward solve. The root can be
+/// just after it, see [crate::OdeSolverMethod::solve_dense].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SegmentEnd<T> {
     /// At the last time of the solve.
@@ -368,8 +373,6 @@ where
     previous_segment: RefCell<Option<HermiteInterpolator<Eqn::V>>>,
     start: SegmentStart,
     end: SegmentEnd<Eqn::T>,
-    /// the stop time of the forward solve, if it can be after an end of [SegmentEnd::Time]
-    tstop: Option<Eqn::T>,
     /// a staged solve stopped at a reset at its last time, and did not continue
     reset_pending: bool,
 }
@@ -388,7 +391,6 @@ where
             previous_segment: RefCell::new(self.previous_segment.borrow().clone()),
             start: self.start,
             end: self.end,
-            tstop: self.tstop,
             reset_pending: self.reset_pending,
         }
     }
@@ -450,13 +452,8 @@ where
             previous_segment,
             start: SegmentStart::Initial,
             end: SegmentEnd::Time,
-            tstop: None,
             reset_pending: false,
         }
-    }
-
-    pub(crate) fn set_tstop(&mut self, tstop: Eqn::T) {
-        self.tstop = Some(tstop);
     }
 
     pub(crate) fn set_reset_pending(&mut self) {
@@ -496,7 +493,7 @@ where
     /// The stop time of the forward solve that made the checkpoints. The replay uses it.
     pub(crate) fn tstop(&self) -> Eqn::T {
         match self.end {
-            SegmentEnd::Time => self.tstop.unwrap_or_else(|| self.end_t()),
+            SegmentEnd::Time => self.end_t(),
             SegmentEnd::Reset { tstop, .. } | SegmentEnd::Stop { tstop, .. } => tstop,
         }
     }

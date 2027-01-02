@@ -425,7 +425,8 @@ where
         let to_end = if ends_at_reset {
             before_root(t, solve_t1, t0)
         } else {
-            t <= solve_t1
+            // (the solve can end at a reset just before the last time)
+            !after_root(t, solve_t1, t0)
         };
         !before_root(t, solve_t0, t0) && to_end
     };

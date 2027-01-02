@@ -608,7 +608,7 @@ fn check_times_near_reset<D, Method>(
         check_dense(method, &problem, &[0.3, last], true);
     }
     // a root at the last time within the roundoff: the last column is after the reset
-    for last in last_times_at_root(new_solver, dense_stop_time) {
+    for last in last_times_at_root(new_solver) {
         let tape = check_dense(method, &problem, &[0.3, last], true);
         assert_eq!(nsegments(&problem, &tape), 2);
         assert_gradients_of(
@@ -663,13 +663,13 @@ fn check_times_near_stop<D, Method>(
         check_dense(method, &problem, &[0.3, last], true);
     }
     // a root just after the last time: all the times have a column
-    let t_root = last_times_at_root(new_solver, dense_stop_time)[0];
+    let t_root = last_times_at_root(new_solver)[0];
     let t_eval = [0.3, t_root - 2e-9, t_root - 1e-9];
     let tape = check_dense(method, &problem, &t_eval, true);
     assert_eq!(tape.t_eval().len(), 3);
     assert!(tape.stop().is_some());
     // a root at the last time within the roundoff: the stop is at the root
-    for last in last_times_at_root(new_solver, dense_stop_time) {
+    for last in last_times_at_root(new_solver) {
         let tape = check_dense(method, &problem, &[0.3, last], true);
         assert!((tape.stop().unwrap().0 - last).abs() < 1e-14);
         assert_gradients_of(

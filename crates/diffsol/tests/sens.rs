@@ -909,10 +909,10 @@ mod statistics {
         insta::assert_snapshot!(stats_table!(LS, [bdf, tr_bdf2, esdirk34, tsit45],
             (exponential_decay_with_shift_reset_problem::<M>(), ()), run), @r###"
         solver    steps err_fail nl_iter nl_fail setups =chkpt +conv1 +conv2  +err +step   rhs   jvp   jac   vjp
-        bdf          85       11     243       0     35      1      0      0    11    23   127   133     2     0
-        tr_bdf2     103        0     479       0     12      1      0      0     0    11   244   254     3     0
-        esdirk34     36        0     262       0      7      1      0      0     0     6   137   140     1     0
-        tsit45       12        0       0       0      0      0      0      0     0     0    79    78     0     0
+        bdf          85       11     243       0     35      1      0      0    11    23   126   132     2     0
+        tr_bdf2     103        0     479       0     12      1      0      0     0    11   243   253     3     0
+        esdirk34     36        0     262       0      7      1      0      0     0     6   136   139     1     0
+        tsit45       12        0       0       0      0      0      0      0     0     0    78    77     0     0
         "###);
     }
 }

@@ -2,8 +2,8 @@ use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
     ode_solver::method::{
-        allocate_return, check_t_eval, dense_allocate_return, end_dense, resume_dense, solve,
-        solve_dense, solve_soln_checkpointed, start_dense, step_dense, write_columns,
+        allocate_return, check_t_eval, dense_allocate_return, resume_dense, search_after_last,
+        solve, solve_dense, solve_soln_checkpointed, start_dense, step_dense, write_columns,
         write_state_out, CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
     ode_solver::sensitivities_stop::write_stop_sens_out,
@@ -331,8 +331,7 @@ where
 /// `on_step` is called straight after each step, before the columns are written and before a root
 /// moves the solver back.
 ///
-/// The solve also finds a root just after the last time (see [start_dense]). If there is none, the
-/// solver is moved back to the last time.
+/// The solve also finds a root just after the last time (see [search_after_last]), and then ends there.
 ///
 /// At a root, the columns before it (see [write_columns]) are written and the solver is
 /// moved back to the root time. With `reset`, the reset is then applied, the columns at the root
@@ -365,32 +364,35 @@ where
     if !at_root {
         start_dense(s, t_eval, &mut col, &mut write)?;
     }
+    let mut end = None;
     loop {
         if at_root {
             at_root = false;
-            let end = resume_dense(s, t_eval, &mut col, &mut write)?;
-            if end.is_some() {
-                end_dense(s, t_last, end)?;
+            end = resume_dense(s, t_eval, &mut col, &mut write)?;
+            if end.is_none() && col == t_eval.len() {
                 return Ok((OdeSolverStopReason::TstopReached, col));
             }
         }
-        let step = step_dense(s, t_last)?;
-        if step.has_step {
-            on_step(s, &step.reason);
+        let reason = step_dense(s, end.is_some())?;
+        if let Some(reason) = &reason {
+            on_step(s, reason);
         }
-        write_columns(s, t_eval, &mut col, step.reason, &mut write)?;
-        match step.reason {
+        let reason = reason.unwrap_or(OdeSolverStopReason::TstopReached);
+        write_columns(s, t_eval, &mut col, reason, &mut write)?;
+        match reason {
             OdeSolverStopReason::InternalTimestep => {}
             OdeSolverStopReason::TstopReached => {
-                end_dense(s, t_last, step.end)?;
-                return Ok((OdeSolverStopReason::TstopReached, col));
-            }
-            // an event after the last time that no column includes
-            OdeSolverStopReason::RootFound(t_root, _) if col == t_eval.len() && t_root > t_last => {
-                end_dense(s, t_last, step.end)?;
-                return Ok((OdeSolverStopReason::TstopReached, col));
+                if let Some(end) = end {
+                    s.set_state(end);
+                    return Ok((OdeSolverStopReason::TstopReached, col));
+                }
+                end = search_after_last(s, t_last, false)?;
+                if end.is_none() {
+                    return Ok((OdeSolverStopReason::TstopReached, col));
+                }
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
+                end = None;
                 s.state_mut_back(t_root)?;
                 let Some(reset) = reset.as_mut() else {
                     return Ok((OdeSolverStopReason::RootFound(t_root, root_idx), col));

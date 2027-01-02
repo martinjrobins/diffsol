@@ -248,7 +248,7 @@ fn check_stop_after_last_time<D, Method>(
     D: HessModel,
     Method: OdeMethodAdjoint<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    let t_root = last_times_at_root(|| method.solver(&problem).unwrap(), dense_stop_time)[0];
+    let t_root = last_times_at_root(|| method.solver(&problem).unwrap())[0];
     let t_eval = [0.3, t_root - 1e-9];
     let mut solver = method.solver(&problem).unwrap();
     let (path, ..) = solver
@@ -358,7 +358,7 @@ fn check_reset_at_last_time<D, Method>(
     D: HessModel,
     Method: OdeMethodAdjoint<ModelEqn<D, NalgebraMat<f64>>>,
 {
-    let lasts = last_times_at_root(|| method.solver(&problem).unwrap(), dense_stop_time);
+    let lasts = last_times_at_root(|| method.solver(&problem).unwrap());
     let loss = Loss::Data;
     for last in lasts {
         let t_eval = [0.3, last];

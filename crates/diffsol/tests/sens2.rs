@@ -23,14 +23,17 @@ use diffsol_la::MatrixRef;
 // ---------------------------------------------------------------------------------------------
 
 /// The error of the first-order sensitivities that is permitted. The largest error is that of
-/// tr_bdf2 (272), after two resets at one time.
-const SENS_FACTOR: Limit = Limit::new(400.0, 40.0);
+/// tr_bdf2 (164).
+const SENS_FACTOR: Limit = Limit::new(250.0, 40.0);
 /// As [SENS_FACTOR], for the second-order sensitivities, which are not in the error control. The
-/// largest error is that of tr_bdf2 (2123), a relative error of 3e-5.
-const SENS2_FACTOR: Limit = Limit::new(3000.0, 600.0);
+/// largest error is that of tr_bdf2 (1270), a relative error of 1e-5.
+const SENS2_FACTOR: Limit = Limit::new(2000.0, 600.0);
+/// The limits of [assert_dense]: [SENS_FACTOR] and [SENS2_FACTOR].
+const FACTORS: [Limit; 2] = [SENS_FACTOR, SENS2_FACTOR];
 
 /// The columns of a dense solve at `t_eval`: the solution, and the first- and second-order
 /// sensitivities. `exact(p, t)` is the solution of one lane.
+#[allow(clippy::too_many_arguments)]
 fn assert_dense<Eqn: OdeEquationsImplicitHessian<T = f64, V: DefaultDenseMatrix>>(
     problem: &OdeSolverProblem<Eqn>,
     what: &str,
@@ -39,6 +42,7 @@ fn assert_dense<Eqn: OdeEquationsImplicitHessian<T = f64, V: DefaultDenseMatrix>
     sens2: &[<Eqn::V as DefaultDenseMatrix>::M],
     t_eval: &[f64],
     exact: impl Fn(&[f64], f64) -> Vec<f64>,
+    [factor, factor2]: [Limit; 2],
 ) {
     let ys = columns(ys);
     let [sens, sens2] = [sens, sens2].map(|m| m.iter().map(columns).collect::<Vec<_>>());
@@ -49,15 +53,15 @@ fn assert_dense<Eqn: OdeEquationsImplicitHessian<T = f64, V: DefaultDenseMatrix>
     for (j, &t) in t_eval.iter().enumerate() {
         let what = format!("{what}, t = {t}");
         let y = all_lanes(problem, |p| exact(p, t));
-        assert_solution(problem, &what, &ys[j], &y, SENS_FACTOR);
+        assert_solution(problem, &what, &ys[j], &y, factor);
         let expected = sensitivities_of(problem, |p| exact(p, t));
         for (k, (sens, expected)) in sens.iter().zip(&expected).enumerate() {
-            assert_sens(problem, &what, k, &sens[j], expected, SENS_FACTOR);
+            assert_sens(problem, &what, k, &sens[j], expected, factor);
         }
         let expected = second_order_sensitivities_of(problem, |p| exact(p, t));
         for (i, (sens2, expected)) in sens2.iter().zip(&expected).enumerate() {
             let what = format!("{what}, pair {i}");
-            assert_solution(problem, &what, &sens2[j], expected, SENS2_FACTOR);
+            assert_solution(problem, &what, &sens2[j], expected, factor2);
         }
     }
 }
@@ -94,7 +98,14 @@ where
     Method: OdeMethodSens2<ModelEqn<D, M>>,
 {
     let nresets = if D::HAS_RESET { 2 } else { 0 };
-    check_solve_at(method, problem, &LOGISTIC_T_EVAL, logistic_at::<D>, nresets);
+    check_solve_at(
+        method,
+        problem,
+        &LOGISTIC_T_EVAL,
+        logistic_at::<D>,
+        nresets,
+        FACTORS,
+    );
 }
 
 /// The values at a time exactly at a reset are those after it, for a small error of the time of the
@@ -110,6 +121,7 @@ where
             t_eval,
             time_reset_at::<N>,
             N,
+            FACTORS.map(|f| f.for_resets(N)),
         );
     }
 }
@@ -121,6 +133,7 @@ fn check_solve_at<D, M, Method>(
     t_eval: &[f64],
     exact: fn(&[f64], f64) -> Vec<f64>,
     expected_nresets: usize,
+    factors: [Limit; 2],
 ) where
     D: HessModel,
     M: Matrix<T = f64, V: DefaultDenseMatrix>,
@@ -131,7 +144,9 @@ fn check_solve_at<D, M, Method>(
         .solve_dense_second_order_sensitivities(t_eval)
         .unwrap();
     assert_eq!(reason, OdeSolverStopReason::TstopReached);
-    assert_dense(&problem, "dense", &ys, &sens, &sens2, t_eval, exact);
+    assert_dense(
+        &problem, "dense", &ys, &sens, &sens2, t_eval, exact, factors,
+    );
 
     let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
     let mut state = method.state_sens2(&problem).unwrap();
@@ -163,6 +178,7 @@ fn check_solve_at<D, M, Method>(
         &soln.y_sens2[..],
         t_eval,
         exact,
+        factors,
     );
 }
 
@@ -184,7 +200,9 @@ where
     let t = solver.state().t;
     assert_close("root", t, t_root, 1e-6);
     let times = [0.2, 0.4, t];
-    assert_dense(&problem, "dense", &ys, &sens, &sens2, &times, exact);
+    assert_dense(
+        &problem, "dense", &ys, &sens, &sens2, &times, exact, FACTORS,
+    );
 
     // a time at the root is the stop column
     let mut solver = method.solver_sens2(&problem).unwrap();
@@ -192,7 +210,7 @@ where
         .solve_dense_second_order_sensitivities(&[0.2, 0.4, t, 2.0])
         .unwrap();
     let what = "time at the stop";
-    assert_dense(&problem, what, &ys, &sens, &sens2, &times, exact);
+    assert_dense(&problem, what, &ys, &sens, &sens2, &times, exact, FACTORS);
 
     let mut soln = Solution::new_dense(STOP_T_EVAL.to_vec()).unwrap();
     let solver = method
@@ -212,6 +230,7 @@ where
         &soln.y_sens2[..],
         &times,
         exact,
+        FACTORS,
     );
 }
 
@@ -500,6 +519,7 @@ mod staged {
             &sens2[..],
             &LOGISTIC_T_EVAL,
             exact,
+            FACTORS,
         );
     }
 
