@@ -18,7 +18,7 @@ use diffsol::{
     OdeEquationsImplicitSens, OdeMethodSens, OdeSolverMethod, OdeSolverProblem, OdeSolverState,
     OdeSolverStopReason, SensitivitiesOdeSolverMethod, Solution, Vector, VectorRef,
 };
-use diffsol_la::MatrixRef;
+use diffsol_la::{scale, MatrixRef};
 
 // ---------------------------------------------------------------------------------------------
 // Closed-form solutions of the exponential decay models, for `p = (k, y0)`
@@ -43,7 +43,7 @@ fn decay_with_resets<const N: usize>(p: &[f64], t: f64) -> Vec<f64> {
 
 /// As [decay], with the reset to 0.4 at t = 5.
 fn decay_with_time_reset(p: &[f64], t: f64) -> Vec<f64> {
-    if t <= 5.0 {
+    if t < 5.0 {
         decay::<2>(p, t)
     } else {
         vec![0.4 * (-p[0] * (t - 5.0)).exp(); 2]
@@ -181,6 +181,58 @@ fn check_logistic<D, Method>(
     set_seed(&mut problem, seed);
     let exact = logistic_at::<D>;
     check_solve(method, problem, &LOGISTIC_T_EVAL, exact, GROWTH_FACTOR);
+}
+
+/// The sensitivities at a time exactly at a reset are those after it, for a small error of the time
+/// of the root to each side. They agree with differences of solves.
+fn check_time_at_reset<const N: usize, Method>(method: &Method, _: TimeReset<N>)
+where
+    Method: OdeMethodSens<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>,
+{
+    for (e, t_eval) in time_reset_cases(N) {
+        let problem = time_reset::<N, NalgebraMat<f64>>(e);
+        check_solve(method, problem, t_eval, time_reset_at::<N>, GROWTH_FACTOR);
+
+        let problem = time_reset::<N, NalgebraMat<f64>>(e);
+        let p = params(&problem).remove(0);
+        let solve = |p: &[f64]| {
+            let mut problem = time_reset_with_params::<N, NalgebraMat<f64>>(p);
+            problem.rtol = 1e-11;
+            problem.atol *= scale(1e-3);
+            let mut solver = method.solver(&problem).unwrap();
+            let (ys, _) = solver.solve_dense(t_eval).unwrap();
+            to_vec(&columns(&ys)[1])
+        };
+        // (not `e`, whose derivative is not the one of the solution)
+        let mut solver = method.solver_sens(&problem).unwrap();
+        let (_, sens, _) = solver.solve_dense_sensitivities(t_eval).unwrap();
+        for (k, sens) in sens.iter().enumerate().take(3) {
+            let expected = derivative_of_solve(solve, &p, &unit(4, k));
+            let what = format!("difference of solves, e = {e:e}");
+            assert_sens(
+                &problem,
+                &what,
+                k,
+                &columns(sens)[1],
+                &expected,
+                GROWTH_FACTOR,
+            );
+        }
+    }
+}
+
+/// A solve that ends at a reset just after its last time, and then a solve from that last time.
+fn check_solve_after_reset<Method>(method: &Method)
+where
+    Method: OdeMethodSens<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    let problem = time_reset::<1, NalgebraMat<f64>>(1e-9);
+    let mut solver = method.solver_sens(&problem).unwrap();
+    solver.solve_dense_sensitivities(&[0.3, 1.0]).unwrap();
+    let t_eval = [1.0, 1.5];
+    let (ys, sens, _) = solver.solve_dense_sensitivities(&t_eval).unwrap();
+    let exact = time_reset_at::<1>;
+    assert_dense(&problem, "after", &ys, &sens, &t_eval, exact, GROWTH_FACTOR);
 }
 
 /// The sensitivities of a solve that stops at a root include the change of the stop time, in the
@@ -571,6 +623,9 @@ solver_tests! {
         seed_batched: check_solve(seeded(exponential_decay_problem_sens::<M>(2, false).0, &DECAY_SEED_BATCHED), &T_EVAL, decay::<2>, FACTOR);
         seed_out: check_solve(seeded(exponential_decay_problem_sens_with_out::<M>(), &[0.3, -2.0, 1.0, 0.5, 0.0, 1.0]), &T_EVAL, decay_out, FACTOR);
         seed_identity: check_identity_seed(exponential_decay_problem_sens::<M>(1, false).0, &T_EVAL);
+        time_at_reset: check_time_at_reset(TimeReset::<1>);
+        solve_after_reset: check_solve_after_reset();
+        time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         seed_resets: check_logistic(logistic::<LogisticReset, M>(), &SEED);
         seed_resets_batched: check_logistic(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED);
         seed_stops_on_root: check_stops_on_root(logistic::<LogisticRoot, M>(), &SEED);

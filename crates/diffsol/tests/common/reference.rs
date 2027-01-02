@@ -8,7 +8,7 @@ use std::{
 };
 
 use diffsol::{
-    ode_equations::test_models::hessian_models::{HessModel, Logistic, LogisticReset},
+    ode_equations::test_models::hessian_models::{HessModel, Logistic, LogisticReset, TimeReset},
     Context, DefaultDenseMatrix, DefaultSolver, OdeEquations, OdeEquationsImplicit,
     OdeEquationsImplicitSens, OdeMethod, OdeMethodSens, OdeSolverMethod, OdeSolverProblem, Op,
     SdirkMethod, SensitivitiesOdeSolverMethod, VectorRef,
@@ -155,6 +155,13 @@ fn logistic_solution<D: HessModel>(p: &[f64], x: f64) -> Vec<f64> {
     out
 }
 
+/// The state after the reset of [LogisticReset] at `t_root`, with the state `x` before it.
+fn logistic_reset(p: &[f64], t_root: f64, x: f64) -> f64 {
+    let mut reset = [0.0];
+    LogisticReset::reset(&[x], p, t_root, &mut reset);
+    reset[0]
+}
+
 /// The parts of the solution of the model `D` to `t`: the start, the state there, and the end. A
 /// model with a root and no reset ends at the root.
 fn logistic_segments<D: HessModel>(p: &[f64], t: f64) -> Vec<(f64, f64, f64)> {
@@ -165,9 +172,7 @@ fn logistic_segments<D: HessModel>(p: &[f64], t: f64) -> Vec<(f64, f64, f64)> {
         if !D::HAS_RESET {
             return segments;
         }
-        let mut reset = [0.0];
-        LogisticReset::reset(&[x], p, t_root, &mut reset);
-        (t0, x0) = (t_root, reset[0]);
+        (t0, x0) = (t_root, logistic_reset(p, t_root, x));
     }
     segments.push((t0, x0, t));
     segments
@@ -182,10 +187,29 @@ pub fn logistic_at<D: HessModel>(p: &[f64], t: f64) -> Vec<f64> {
     logistic_solution::<D>(p, x)
 }
 
-/// As [logistic_at], for the solution with no reset. At the time of the first reset, this is the
-/// solution before it.
-pub fn logistic_before_reset<D: HessModel>(p: &[f64], t: f64) -> Vec<f64> {
-    logistic_solution::<D>(p, Logistic::solution(p, t))
+/// The solution of `D` after a reset at `t_root`, with the state `x` before it. `t` can be before
+/// `t_root`, for the derivatives at a fixed time near a reset whose time changes.
+fn logistic_from_reset<D: HessModel>(p: &[f64], (t_root, x): (f64, f64), t: f64) -> Vec<f64> {
+    let x0 = logistic_reset(p, t_root, x);
+    let x = Logistic::solution(&[p[0], p[1], x0], t - t_root);
+    logistic_solution::<D>(p, x)
+}
+
+/// As [logistic_at], for a time at the first reset: the solution after it.
+pub fn logistic_after_reset<D: HessModel>(p: &[f64], t: f64) -> Vec<f64> {
+    let event = logistic_root(p, 0.0, p[2], 10.0).unwrap();
+    logistic_from_reset::<D>(p, event, t)
+}
+
+/// The solution of [TimeReset] at `t`. The solution at the time of the reset is that after it.
+pub fn time_reset_at<const N: usize>(p: &[f64], t: f64) -> Vec<f64> {
+    if t < 1.0 {
+        logistic_solution::<TimeReset<N>>(p, Logistic::solution(&p[..3], t))
+    } else {
+        let x = Logistic::solution(&p[..3], 1.0);
+        let x = (1..N).fold(x, |x, _| logistic_reset(p, 1.0, x));
+        logistic_from_reset::<TimeReset<N>>(p, (1.0, x), t)
+    }
 }
 
 /// The integral of [logistic_at] from 0 to `t`, by Simpson's rule.
@@ -226,13 +250,13 @@ pub fn logistic_to_stop<D: HessModel>(p: &[f64], t: f64) -> Vec<f64> {
 }
 
 /// The columns of a dense solve of `D` with a time at the first reset: [logistic_at], and the
-/// solution before the reset at `t_reset`.
+/// solution after the reset at `t_reset`.
 pub fn logistic_with_time_at_reset<D: HessModel>(
     t_reset: f64,
 ) -> impl Fn(&[f64], f64) -> Vec<f64> + Copy {
     move |p, t| {
         if t == t_reset {
-            logistic_before_reset::<D>(p, t)
+            logistic_after_reset::<D>(p, t)
         } else {
             logistic_at::<D>(p, t)
         }

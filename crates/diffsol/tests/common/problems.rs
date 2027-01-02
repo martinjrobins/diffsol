@@ -3,7 +3,9 @@
 use diffsol::{
     ode_equations::test_models::{
         ad_test_model::{ad_test_problem, AdTestEqn},
-        hessian_models::{model_problem, model_problem_batched, HessModel, ModelEqn, Robertson},
+        hessian_models::{
+            model_problem, model_problem_batched, HessModel, ModelEqn, Robertson, TimeReset,
+        },
     },
     Matrix, NalgebraMat, OdeEquations, OdeEquationsImplicitSens, OdeSolverProblem, Op, Vector,
 };
@@ -43,19 +45,57 @@ pub fn seeded<Eqn: OdeEquationsImplicitSens<T = f64>>(
 /// One of the models with the solution [super::logistic_at], with the sensitivities, the gradients
 /// and the integrals in the error control.
 pub fn logistic<D: HessModel, M: Matrix<T = f64>>() -> OdeSolverProblem<ModelEqn<D, M>> {
-    logistic_lanes(1)
+    logistic_lanes(&LOGISTIC_P, 1)
 }
 
 /// As [logistic], with two lanes.
 pub fn logistic_batched<D: HessModel, M: Matrix<T = f64>>() -> OdeSolverProblem<ModelEqn<D, M>> {
-    logistic_lanes(2)
+    logistic_lanes(&LOGISTIC_P, 2)
+}
+
+/// [TimeReset] with the error `e` of the time of its root, in two lanes.
+pub fn time_reset<const N: usize, M: Matrix<T = f64>>(
+    e: f64,
+) -> OdeSolverProblem<ModelEqn<TimeReset<N>, M>> {
+    let [r, k, y0] = LOGISTIC_P;
+    time_reset_with_params(&[r, k, y0, e])
+}
+
+/// As [time_reset], for `p = (r, k, y0, e)`.
+pub fn time_reset_with_params<const N: usize, M: Matrix<T = f64>>(
+    p: &[f64],
+) -> OdeSolverProblem<ModelEqn<TimeReset<N>, M>> {
+    logistic_lanes(p, 2)
+}
+
+/// As [time_reset], but it starts just before `t = 1` and takes steps much smaller than the window of
+/// the root.
+pub fn time_reset_small_steps<M: Matrix<T = f64>>(
+    e: f64,
+) -> OdeSolverProblem<ModelEqn<TimeReset<1>, M>> {
+    let mut problem = time_reset(e);
+    (problem.t0, problem.h0) = (1.0 - 1e-7, 1e-9);
+    problem.ode_options.max_timestep = 2e-9;
+    problem
+}
+
+/// Errors `e` of the time of the root of [time_reset], and the times of a dense solve with a time
+/// exactly at its `nresets` resets, which can be the last time. Two roots have different times.
+pub fn time_reset_cases(nresets: usize) -> Vec<(f64, &'static [f64])> {
+    let t_evals: [&[f64]; 2] = [&[0.3, 1.0, 1.5], &[0.3, 1.0]];
+    [0.0, 1e-12, -1e-12, 1e-9, -1e-9]
+        .into_iter()
+        .filter(|&e| nresets == 1 || f64::abs(e) > 1e-10)
+        .flat_map(|e| t_evals.map(|t_eval| (e, t_eval)))
+        .collect()
 }
 
 fn logistic_lanes<D: HessModel, M: Matrix<T = f64>>(
+    p: &[f64],
     nbatch: usize,
 ) -> OdeSolverProblem<ModelEqn<D, M>> {
     const TOL: f64 = 1e-8;
-    let problem = model_problem_batched::<D, M>(&LOGISTIC_P, TOL, TOL, nbatch);
+    let problem = model_problem_batched::<D, M>(p, TOL, TOL, nbatch);
     let mut problem = controlled(problem);
     let ctx = problem.context().clone();
     let atol = |n| Some(M::V::from_element(n, TOL, ctx.clone()));

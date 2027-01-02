@@ -77,8 +77,8 @@ where
     /// second-order adjoints at each reset (see [crate::StateRefMut::apply_adjoint2_reset]). If
     /// the equations change at a reset (for example the model index), use one pass for each
     /// segment, with the two stages of the jumps between them (see
-    /// [crate::StateRefMut::adjoint2_reset_plus]). Data exactly at the first time of a path that
-    /// starts after a reset is not used, as for the first-order pass.
+    /// [crate::StateRefMut::adjoint2_reset_plus]). Data at a reset belongs
+    /// to the segment after it, as for the first-order pass.
     ///
     /// If the forward solve stopped at a root (with no reset), the stop time `τ` changes with the
     /// parameters, and `sg` and `sg2` include this change, for the integral of the output and for
@@ -121,7 +121,7 @@ where
         let problem_t0 = self.problem().t0;
         let path_starts_at_problem_t0 = problem_t0 == first_checkpoint_t;
 
-        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
+        let (stop_root, stop_col) = adjoint_stop(&self, t_eval)?;
         let aug_eqn = self.augmented_eqn().unwrap();
         let mut jumps = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = aug_eqn.aug_context().clone();
@@ -144,16 +144,8 @@ where
         let t_eval = &t_eval[..stop_col.unwrap_or(t_eval.len())];
 
         for segment_index in (0..checkpointing_len).rev() {
-            let aug_eqn = self.augmented_eqn().unwrap();
-            let (segment_t0, segment_t1) = aug_eqn.checkpointing_bounds(segment_index);
-            let exclude_t0 = aug_eqn.checkpointing_starts_after_reset(segment_index);
-            solve_adjoint_backwards_segment(
-                &mut self,
-                segment_t0,
-                segment_t1,
-                exclude_t0,
-                t_eval,
-                |solver, i| match jumps.as_mut() {
+            solve_adjoint_backwards_segment(&mut self, segment_index, t_eval, |solver, i| {
+                match jumps.as_mut() {
                     Some(jumps) => {
                         jumps.apply(solver, i, dgdu_eval, d2gdu2_eval)?;
                         // the jumps change λ and μ, so calculate their derivatives again (as the
@@ -166,8 +158,8 @@ where
                         state.set_consistent_augmented2::<Self::LS, _, _>(problem, adjoint2_eqn)
                     }
                     None => Ok(()),
-                },
-            )?;
+                }
+            })?;
 
             if segment_index > 0 {
                 let checkpointing = self.augmented_eqn_mut().unwrap().pop_last_checkpointing()?;

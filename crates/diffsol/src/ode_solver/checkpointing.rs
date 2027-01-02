@@ -2,7 +2,8 @@ use num_traits::FromPrimitive;
 use std::cell::RefCell;
 
 use crate::{
-    error::DiffsolError, other_error, OdeEquations, OdeSolverMethod, OdeSolverState, Scalar, Vector,
+    error::DiffsolError, ode_solver::method::window_end, other_error, OdeEquations,
+    OdeSolverMethod, OdeSolverState, OdeSolverStopReason, Scalar, Vector,
 };
 use num_traits::{abs, One, Zero};
 
@@ -137,15 +138,19 @@ where
         }
         let mut result = Ok(());
         while solver.state().t < state1_t {
-            if let Err(e) = solver.step() {
-                result = Err(e);
-                break;
-            }
-            result = self.push_mid(solver, solver.state().t);
+            let step = solver.step();
+            result = step.and_then(|reason| {
+                self.push_mid(solver, solver.state().t)?;
+                self.push(&solver.state());
+                // the forward solve went on to find a root just after its stop time
+                if reason == OdeSolverStopReason::TstopReached && solver.state().t < state1_t {
+                    solver.set_stop_time(window_end(solver.problem(), tstop))?;
+                }
+                Ok(())
+            });
             if result.is_err() {
                 break;
             }
-            self.push(&solver.state());
         }
         self.truncate_to_samples();
         result
@@ -155,6 +160,11 @@ where
     /// them.
     pub(crate) fn clear(&mut self) {
         self.ts.clear();
+    }
+
+    /// Remove the samples after `t`.
+    pub(crate) fn truncate_after(&mut self, t: V::T) {
+        self.ts.truncate(self.ts.partition_point(|&t_i| t_i <= t));
     }
 
     /// Add the state (and, if [Self::records_sens], the sensitivities) of `state` as the next
@@ -262,7 +272,12 @@ where
             y.copy_from(&us[0]);
             return Some(());
         }
-        // ts is strictly increasing, so a binary search gives the first t0 > t
+        // (the last interval can have no length)
+        if t == ts[ts.len() - 1] {
+            y.copy_from(&us[ts.len() - 1]);
+            return Some(());
+        }
+        // a binary search gives the first t0 > t
         let idx = ts.partition_point(|&t0| t0 <= t).min(ts.len() - 1);
         let t0 = ts[idx - 1];
         let t1 = ts[idx];
@@ -309,17 +324,17 @@ pub enum SegmentStart {
     /// At the first state of a solve.
     Initial,
     /// After a reset: the segment continues the solve of the segment before it. The dense forward
-    /// solve writes the output at the time of a reset before it applies the reset, so data exactly
-    /// at the start of this segment belongs to the segment before it
+    /// solve writes the output at the time of a reset after it applies the reset, so data at the
+    /// start of this segment belongs to it, and not to the segment before it
     /// ([crate::AdjointOdeSolverMethod::solve_adjoint_backwards_pass]).
     Reset,
 }
 
-/// How a checkpointing segment ends. `tstop` is the stop time of the forward solve, at or after
-/// the root.
+/// How a checkpointing segment ends. `tstop` is the stop time of the forward solve. The root can be
+/// just after it, see [crate::OdeSolverMethod::solve_dense].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SegmentEnd<T> {
-    /// At the stop time of the solve.
+    /// At the last time of the solve.
     Time,
     /// At root `root_idx`, where a reset was applied. The next segment of the path starts after
     /// the reset ([SegmentStart::Reset]).
@@ -331,8 +346,11 @@ pub enum SegmentEnd<T> {
     ///
     /// A staged solve ([crate::OdeSolverMethod::solve_soln_with_checkpointing]) stops at each
     /// root and records this end. If the staged solve then continues on the same path, the end
-    /// becomes [SegmentEnd::Reset]. If it does not, and the problem has a reset, a root at `tstop`
-    /// is the end of the solve at a fixed time, with no change of the stop time.
+    /// becomes [SegmentEnd::Reset]. If it does not, and the problem has a reset:
+    /// - with evaluation times, a root at the last time is an error in the adjoint passes: apply the
+    ///   reset and continue the solve.
+    /// - without them, a root at `tstop` is the end of the solve at a fixed time, with no change of
+    ///   the stop time.
     Stop { root_idx: usize, tstop: T },
 }
 
@@ -360,6 +378,8 @@ where
     previous_segment: RefCell<Option<HermiteInterpolator<Eqn::V>>>,
     start: SegmentStart,
     end: SegmentEnd<Eqn::T>,
+    /// a staged solve stopped at a reset at its last time, and did not continue
+    reset_pending: bool,
 }
 
 pub type CheckpointingPath<Eqn, State> = Vec<Checkpointing<Eqn, State>>;
@@ -376,6 +396,7 @@ where
             previous_segment: RefCell::new(self.previous_segment.borrow().clone()),
             start: self.start,
             end: self.end,
+            reset_pending: self.reset_pending,
         }
     }
 }
@@ -436,7 +457,16 @@ where
             previous_segment,
             start: SegmentStart::Initial,
             end: SegmentEnd::Time,
+            reset_pending: false,
         }
+    }
+
+    pub(crate) fn set_reset_pending(&mut self) {
+        self.reset_pending = true;
+    }
+
+    pub(crate) fn reset_pending(&self) -> bool {
+        self.reset_pending
     }
 
     pub(crate) fn set_end(&mut self, end: SegmentEnd<Eqn::T>) {
@@ -451,6 +481,7 @@ where
     pub(crate) fn continue_after_end(&mut self) {
         if let SegmentEnd::Stop { root_idx, tstop } = self.end {
             self.end = SegmentEnd::Reset { root_idx, tstop };
+            self.reset_pending = false;
         }
     }
 

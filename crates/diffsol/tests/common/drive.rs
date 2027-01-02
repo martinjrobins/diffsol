@@ -107,7 +107,10 @@ where
         solver.set_stop_time(last).unwrap();
         loop {
             match solver.step().unwrap() {
-                OdeSolverStopReason::RootFound(t, _) if t == last => break Ordering::Equal,
+                OdeSolverStopReason::RootFound(t, _) if (t - last).abs() < 1e-14 => {
+                    break Ordering::Equal
+                }
+                OdeSolverStopReason::RootFound(t, _) if t > last => break Ordering::Less,
                 OdeSolverStopReason::RootFound(..) => break Ordering::Greater,
                 OdeSolverStopReason::TstopReached => break Ordering::Less,
                 OdeSolverStopReason::InternalTimestep => {}

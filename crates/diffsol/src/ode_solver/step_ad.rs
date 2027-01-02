@@ -80,7 +80,7 @@ use crate::linear_solver::solve_with_matrix;
 use crate::ode_equations::one_sided_time_derivative;
 use crate::ode_solver::adjoint_reset::AdjointResetPlus;
 use crate::ode_solver::adjoint_stop::terminal_root_correction;
-use crate::ode_solver::method::write_output;
+use crate::ode_solver::method::{before_root, write_output};
 use crate::ode_solver::sensitivities::dense_loop;
 use crate::ode_solver::sensitivities_reset::ResetEvent;
 use crate::ode_solver::solution::{Solution, SolutionMode};
@@ -140,8 +140,9 @@ pub(crate) struct TapeEvent<S> {
 pub(crate) struct TapeRecord<V: Vector> {
     /// `t_i`, or the end of the step that reached it if `t_i` is past it by roundoff
     pub(crate) t: V::T,
-    /// the number of checkpoints when `t_i` was reached
-    pub(crate) nsteps: usize,
+    /// the number of checkpoints when `t_i` was reached, or `None` if the value at `t_i` is the
+    /// state at the start of a segment (the initial state, or that after a reset)
+    pub(crate) nsteps: Option<usize>,
     /// `y(t_i)`, if the model has an output function
     pub(crate) y: Option<V>,
     /// the forward sensitivities at `t_i`, if the model has an output function and the tape is
@@ -201,6 +202,15 @@ impl<V: Vector, S: OdeSolverState<V>> DenseVjpTape<V, S> {
     /// The reset before `segment`, or `None` for the first segment.
     pub(crate) fn reset_before(&self, segment: usize) -> Option<&TapeEvent<S>> {
         segment.checked_sub(1).map(|i| &self.events[i])
+    }
+
+    /// Whether the value of `record` is the state at the start of `segment`.
+    pub(crate) fn is_at_start(&self, record: &TapeRecord<V>, segment: usize) -> bool {
+        let start = self
+            .reset_before(segment)
+            .and_then(|event| event.plus.as_ref())
+            .unwrap_or(&self.start);
+        record.nsteps.is_none() && record.t == start.as_ref().t
     }
 
     /// The checkpoints of the steps of `segment`.
@@ -313,7 +323,15 @@ impl<'t, V: DefaultDenseMatrix, S: OdeSolverState<V>> VjpPass<'t, V, S> {
 
     /// Whether the last column to pull back was reached after `nsteps` steps.
     fn has_column(&self, nsteps: usize) -> bool {
-        self.ncols > 0 && self.tape.records[self.ncols - 1].nsteps == nsteps
+        self.ncols > 0 && self.tape.records[self.ncols - 1].nsteps == Some(nsteps)
+    }
+
+    /// Whether the last column to pull back is at the start of `segment`.
+    fn has_start_column(&self, segment: usize) -> bool {
+        self.ncols > 0
+            && self
+                .tape
+                .is_at_start(&self.tape.records[self.ncols - 1], segment)
     }
 
     /// Pull the last column `i` that remains back to `y(t_i)`, whose cotangent is written to `y_bar`,
@@ -663,6 +681,10 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
             }
             self.step_vjp(checkpoint, &mut cot, &mut pass.p_bar)?;
         }
+        while pass.has_start_column(segment) {
+            pass.pull_column(eqn, &mut dgdu_i, &mut y_bar);
+            cot.as_mut().y.add_assign(&y_bar);
+        }
         if let Some(event) = tape.reset_before(segment) {
             let plus = event.plus.as_ref().expect("a segment follows a reset");
             let p_bar = &mut pass.p_bar;
@@ -673,14 +695,8 @@ pub trait StepVjp<'a, Eqn: OdeEquationsImplicitAdjoint + 'a>: OdeSolverMethod<'a
                 &mut cot,
                 p_bar,
             )?);
-        } else {
-            while pass.has_column(0) {
-                pass.pull_column(eqn, &mut dgdu_i, &mut y_bar);
-                cot.as_mut().y.add_assign(&y_bar);
-            }
-            if tape.starts_at_t0 {
-                self.initial_state_vjp(&tape.start, &mut cot, &mut pass.p_bar)?;
-            }
+        } else if tape.starts_at_t0 {
+            self.initial_state_vjp(&tape.start, &mut cot, &mut pass.p_bar)?;
         }
         pass.nsegments = segment;
         Ok(())
@@ -783,7 +799,12 @@ where
         ));
     }
     let start_t = solver.state().t;
-    if t_eval.get(start_col).is_some_and(|t| *t < start_t) {
+    // a time at the root of the last stage or the last solve can be before it
+    let stop = tape.stop();
+    let after_reset = stop.is_some();
+    let t0 = solver.problem().t0;
+    let is_before = |t: Eqn::T| before_root(t, start_t, t0);
+    if t_eval.get(start_col).is_some_and(|t| is_before(*t)) {
         return Err(ode_solver_error!(
             Other,
             "t_eval should not start before the solver's current time"
@@ -796,8 +817,7 @@ where
         ));
     }
     let has_reset = solver.problem().eqn.reset().is_some();
-    let stop = tape.stop();
-    if stop.is_some() && !has_reset {
+    if after_reset && !has_reset {
         return Err(ode_solver_error!(
             Other,
             "the solve of the tape stopped at a root, and cannot continue"
@@ -844,27 +864,29 @@ where
     }
 
     let has_out = solver.problem().eqn.out().is_some();
-    let mut record = |i: usize, t: Eqn::T, y: &Eqn::V, s: Option<&Eqn::V>, nsteps: usize| {
-        on_time(i, t, y, s);
-        records.push(TapeRecord {
-            t,
-            nsteps,
-            y: has_out.then(|| y.clone()),
-            s: s.filter(|_| has_out).cloned(),
-        });
-    };
+    let mut record =
+        |i: usize, t: Eqn::T, y: &Eqn::V, s: Option<&Eqn::V>, nsteps: Option<usize>| {
+            on_time(i, t, y, s);
+            // the stop column can be written already
+            records.truncate(i);
+            records.push(TapeRecord {
+                t,
+                nsteps,
+                y: has_out.then(|| y.clone()),
+                s: s.filter(|_| has_out).cloned(),
+            });
+        };
     let mut col = start_col;
-    if checkpoints.is_empty() {
-        while col < t_eval.len() && t_eval[col] <= start_t {
-            let state = start.as_ref();
-            record(col, t_eval[col], state.y, with_sens.then_some(state.s), 0);
-            col += 1;
-        }
+    while !after_reset && t_eval.get(col).is_some_and(|t| *t <= start_t) {
+        let state = solver.state();
+        record(col, state.t, state.y, with_sens.then_some(state.s), None);
+        col += 1;
     }
     let mut reason = OdeSolverStopReason::TstopReached;
-    if col < t_eval.len() {
+    if t_eval.last().is_some_and(|t| after_reset || start_t < *t) {
         // the steps and the columns are those of solve_dense
-        let nsteps = Cell::new(checkpoints.len());
+        let first_step = checkpoints.len();
+        let nsteps = Cell::new(None);
         let on_step = |solver: &S, reason: &OdeSolverStopReason<Eqn::T>| {
             let mut state = solver.state_clone();
             // a solver is made only from the last checkpoint of a segment
@@ -872,7 +894,7 @@ where
                 state.drop_sens_history();
             }
             checkpoints.push(state);
-            nsteps.set(checkpoints.len());
+            nsteps.set(Some(checkpoints.len()));
         };
         let mut y = start.as_ref().y.clone();
         let mut s = with_sens.then(|| start.as_ref().s.clone());
@@ -885,15 +907,23 @@ where
             Ok(())
         };
         let no_reset = None::<fn(&mut S, usize) -> Result<(), DiffsolError>>;
-        (reason, col) = dense_loop(solver, t_eval, col, on_step, write, no_reset)?;
+        (reason, col) = dense_loop(solver, t_eval, col, after_reset, on_step, write, no_reset)?;
+        if reason == OdeSolverStopReason::TstopReached {
+            // remove the steps of a search that found no root
+            let end_t = solver.state().t;
+            let stage = &checkpoints[first_step..];
+            let nsteps = stage.partition_point(|state| state.as_ref().t <= end_t);
+            checkpoints.truncate(first_step + nsteps);
+        }
     }
-    times.extend_from_slice(&t_eval[start_col..col]);
+    times.truncate(col);
+    times.extend_from_slice(&t_eval[times.len()..col]);
     // no time depends on an event after the last one
     if let (OdeSolverStopReason::RootFound(t, root_idx), true) = (reason, col < t_eval.len()) {
         let (nsteps, minus) = (checkpoints.len(), solver.state_clone());
         if !has_reset {
             let state = minus.as_ref();
-            record(col, t, state.y, with_sens.then_some(state.s), nsteps);
+            record(col, t, state.y, with_sens.then_some(state.s), Some(nsteps));
             times.push(t);
         }
         events.push(TapeEvent {
@@ -903,6 +933,7 @@ where
             plus: None,
         });
     }
+    records.truncate(times.len());
     Ok((reason, col))
 }
 

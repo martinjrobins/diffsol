@@ -92,6 +92,11 @@ impl<V: DefaultDenseMatrix> Solution<V> {
         }
     }
 
+    /// True if the last stage of a staged solve stopped at a root at time `t`.
+    pub(crate) fn stopped_at(&self, t: V::T) -> bool {
+        matches!(self.stop_reason, Some(OdeSolverStopReason::RootFound(t_root, _)) if t_root == t)
+    }
+
     pub fn truncate<Eqn>(
         &mut self,
         problem: &OdeSolverProblem<Eqn>,

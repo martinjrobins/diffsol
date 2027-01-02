@@ -13,6 +13,7 @@ use crate::ode_equations::sens2_equations::{
     hess_with_time_transpose_mul, sens_hess_with_time_transpose_mul,
 };
 use crate::ode_solver::adjoint_stop::{adjoint_stop, apply_stop_time_correction};
+use crate::ode_solver::method::{after_root, before_root, continue_to};
 use diffsol_la::{LinearSolver as LaLinearSolver, MatrixLinearOp};
 use num_traits::{One, Zero};
 use std::ops::{AddAssign, Deref, MulAssign, SubAssign};
@@ -108,22 +109,24 @@ where
     ///
     /// If the first segment of the path starts after a reset (it is the later part of the path of
     /// one forward solve, or of the stages of [crate::OdeSolverMethod::solve_soln_with_checkpointing]
-    /// on one path), this pass does not use data exactly at its first time: that data belongs to
-    /// the end of the segment before it. Thus with one pass for each segment (see
+    /// on one path), data at its first time is used at the start of that segment: the
+    /// forward solve writes the output there after the reset. If the last segment ends at a reset,
+    /// data at its last time is not used, as it belongs to the segment after it. Thus with one pass
+    /// for each segment (see
     /// [crate::StateRefMut::adjoint_reset_plus]), you can give the same `t_eval` to all the passes,
-    /// and data exactly at a reset is used one time.
+    /// and data at a reset is used one time.
     ///
     /// The stop column is the column that the forward dense solve writes with the state at `τ`
     /// ([crate::OdeSolverMethod::solve_dense_with_checkpointing]): the first time of `t_eval` at
-    /// or after `τ`. You do not need data at `τ`. The stop column holds your data at the first
+    /// or after `τ` (within the window of [crate::OdeSolverMethod::solve_dense]). You do not need
+    /// data at `τ`. The stop column holds your data at the first
     /// measured time after the stop, and the forward solution holds `u(τ)` there, because the
     /// output does not change after the stop. Match the data to the columns by index, not by
     /// time. The pass applies the data of the stop column at `τ`, and does not use the times
     /// after it. Give `t_eval` as far as the stop column (or the times of
     /// [crate::Solution::ts], which end at `τ`), and calculate `dgdu_eval` from the forward
-    /// solution. If no time is at or after `τ`, the last time is the stop column if it is `τ`
-    /// within the rounding tolerance of the last segment ([crate::Checkpointing::roundoff]);
-    /// otherwise all the data is before the stop and does not change with `τ`.
+    /// solution. If no time is at or after `τ`, all the data is before the stop and does
+    /// not change with `τ`.
     ///
     /// For data after the stop, you can choose the loss. For example, with the sum of squares
     /// `g_k = (u_k - d_k)²` and the stop column `c`:
@@ -149,7 +152,7 @@ where
         let have_neqn = validate_adjoint_backwards_inputs(&self, t_eval, dgdu_eval)?;
         let checkpointing_len = self.augmented_eqn().unwrap().checkpointing_len();
 
-        let (stop_root, stop_col) = adjoint_stop(&self, t_eval);
+        let (stop_root, stop_col) = adjoint_stop(&self, t_eval)?;
         let mut integrate_delta_g = if have_neqn > 0 && !dgdu_eval.is_empty() {
             let aug_ctx = self.augmented_eqn().unwrap().aug_context().clone();
             let problem = self.problem();
@@ -195,17 +198,8 @@ where
         };
 
         for segment_index in (0..checkpointing_len).rev() {
-            let aug_eqn = self.augmented_eqn().unwrap();
-            let (segment_first_t, segment_end_t) = aug_eqn.checkpointing_bounds(segment_index);
-            let exclude_t0 = aug_eqn.checkpointing_starts_after_reset(segment_index);
-
-            solve_adjoint_backwards_segment(
-                &mut self,
-                segment_first_t,
-                segment_end_t,
-                exclude_t0,
-                t_eval,
-                |solver, i| match integrate_delta_g.as_mut() {
+            solve_adjoint_backwards_segment(&mut self, segment_index, t_eval, |solver, i| {
+                match integrate_delta_g.as_mut() {
                     Some(integrate_delta_g) => {
                         let dgdu_i = dgdu_eval.iter().map(|dgdu| dgdu.column(i));
                         integrate_delta_g.integrate_delta_g(solver, dgdu_i)?;
@@ -216,8 +210,8 @@ where
                         state.set_consistent_augmented::<Self::LS, _, _>(problem, adjoint_eqn)
                     }
                     None => Ok(()),
-                },
-            )?;
+                }
+            })?;
 
             if segment_index > 0 {
                 let checkpointing = self
@@ -406,19 +400,15 @@ where
     Ok(have_neqn)
 }
 
-/// Solve the adjoint backwards from `solve_t1` to `solve_t0`, and stop at each time of `t_eval`
-/// in that interval (except `solve_t0` if `exclude_t0`) to call `jump(solver, i)` with the index
-/// `i` of the time.
+/// Solve the adjoint backwards over the segment `segment_index` of the path, and stop at each time
+/// of `t_eval` in it to call `jump(solver, i)` with the index `i` of the time.
 ///
-/// A segment that starts at a reset uses `exclude_t0`: the dense forward solve writes the output
-/// at a reset time before it applies the reset, so the data at that time is applied in the
-/// earlier segment, after the adjoint reset. This is also so if the earlier segment is not in the
-/// path (a separate pass for each segment): the segment records that it starts after a reset.
+/// The dense forward solve writes the output at a reset (see [before_root]) after it applies the
+/// reset, so the data there is applied at the start of the later segment, before the adjoint reset.
+/// This is also so if the other segment is not in the path (a separate pass for each segment).
 pub(crate) fn solve_adjoint_backwards_segment<'a, Eqn, Solver, AdjointSolver>(
     solver: &mut AdjointSolver,
-    solve_t0: Eqn::T,
-    solve_t1: Eqn::T,
-    exclude_t0: bool,
+    segment_index: usize,
     t_eval: &[Eqn::T],
     mut jump: impl FnMut(&mut AdjointSolver, usize) -> Result<(), DiffsolError>,
 ) -> Result<(), DiffsolError>
@@ -427,25 +417,40 @@ where
     Solver: OdeSolverMethod<'a, Eqn>,
     AdjointSolver: AdjointOdeSolverMethod<'a, Eqn, Solver>,
 {
-    for (i, t) in t_eval
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, t)| **t <= solve_t1 && **t >= solve_t0)
-        .filter(|(_, t)| !(exclude_t0 && **t == solve_t0))
-    {
-        match solver.set_stop_time(*t) {
-            Ok(_) => while solver.step()? != OdeSolverStopReason::TstopReached {},
-            Err(DiffsolError::OdeSolverError(OdeSolverError::StopTimeAtCurrentTime)) => {}
-            e => e?,
+    let aug_eqn = solver.augmented_eqn().unwrap();
+    let (solve_t0, solve_t1) = aug_eqn.checkpointing_bounds(segment_index);
+    let (starts_after_reset, ends_at_reset) = aug_eqn.checkpointing_resets(segment_index);
+    let t0 = solver.problem().t0;
+    let in_segment = |t: Eqn::T| {
+        let to_end = if ends_at_reset {
+            before_root(t, solve_t1, t0)
+        } else {
+            // (the solve can end at a reset just before the last time)
+            !after_root(t, solve_t1, t0)
+        };
+        !before_root(t, solve_t0, t0) && to_end
+    };
+    for (i, &t) in t_eval.iter().enumerate().rev() {
+        if !in_segment(t) {
+            continue;
+        }
+        let at_start = t < solve_t0 || (starts_after_reset && !after_root(t, solve_t0, t0));
+        // (the time can be after the end of the segment, within the window)
+        let t_stop = if at_start {
+            solve_t0
+        } else if t > solve_t1 {
+            solve_t1
+        } else {
+            t
+        };
+        if continue_to(solver, t_stop)? {
+            while solver.step()? != OdeSolverStopReason::TstopReached {}
         }
         jump(solver, i)?;
     }
 
-    match solver.set_stop_time(solve_t0) {
-        Ok(_) => while solver.step()? != OdeSolverStopReason::TstopReached {},
-        Err(DiffsolError::OdeSolverError(OdeSolverError::StopTimeAtCurrentTime)) => {}
-        e => e?,
+    if continue_to(solver, solve_t0)? {
+        while solver.step()? != OdeSolverStopReason::TstopReached {}
     }
 
     Ok(())

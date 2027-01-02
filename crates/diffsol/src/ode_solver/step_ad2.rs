@@ -451,6 +451,11 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
             let (p_bar, p_bar2) = (&mut pass.p_bar, &mut pass.p_bar2);
             self.step_vjp2(checkpoint, &mut lambda, &mut mu, p_bar, p_bar2)?;
         }
+        while pass.has_start_column(segment) {
+            let (_, y_bar, y_bar2) = pass.pull_column(eqn);
+            lambda.as_mut().y.add_assign(&y_bar);
+            mu.as_mut().y.add_assign(&y_bar2);
+        }
         if let Some(event) = tape.reset_before(segment) {
             let after = event.plus.as_ref().expect("a segment follows a reset");
             let cotangents = (&mut lambda, &mut mu);
@@ -464,16 +469,9 @@ pub trait StepVjp2<'a, Eqn: OdeEquationsImplicitSecondOrderAdjoint + 'a>: StepVj
                 p_bars,
             )?;
             pass.plus = Some(plus);
-        } else {
-            while pass.has_column(0) {
-                let (_, y_bar, y_bar2) = pass.pull_column(eqn);
-                lambda.as_mut().y.add_assign(&y_bar);
-                mu.as_mut().y.add_assign(&y_bar2);
-            }
-            if tape.starts_at_t0 {
-                let (p_bar, p_bar2) = (&mut pass.p_bar, &mut pass.p_bar2);
-                self.initial_state_vjp2(&tape.start, &mut lambda, &mut mu, p_bar, p_bar2)?;
-            }
+        } else if tape.starts_at_t0 {
+            let (p_bar, p_bar2) = (&mut pass.p_bar, &mut pass.p_bar2);
+            self.initial_state_vjp2(&tape.start, &mut lambda, &mut mu, p_bar, p_bar2)?;
         }
         pass.nsegments = segment;
         Ok(())
@@ -634,7 +632,15 @@ impl<'t, V: DefaultDenseMatrix, S: OdeSolverState<V>> VjpPass2<'t, V, S> {
 
     /// Whether the last column to pull back was reached after `nsteps` steps.
     fn has_column(&self, nsteps: usize) -> bool {
-        self.ncols > 0 && self.tape.records[self.ncols - 1].nsteps == nsteps
+        self.ncols > 0 && self.tape.records[self.ncols - 1].nsteps == Some(nsteps)
+    }
+
+    /// Whether the last column to pull back is at the start of `segment`.
+    fn has_start_column(&self, segment: usize) -> bool {
+        self.ncols > 0
+            && self
+                .tape
+                .is_at_start(&self.tape.records[self.ncols - 1], segment)
     }
 
     /// Remove the last column that remains, and return its record and its values in `dgdu_eval` and

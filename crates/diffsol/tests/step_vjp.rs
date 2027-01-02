@@ -607,14 +607,59 @@ fn check_times_near_reset<D, Method>(
     for last in [tau * (1.0 - 1e-9), tau, tau * (1.0 + 1e-9)] {
         check_dense(method, &problem, &[0.3, last], true);
     }
-    // a root at the last time within the roundoff: there is no reset
+    // a root at the last time within the roundoff: the last column is after the reset
     for last in last_times_at_root(new_solver) {
         let tape = check_dense(method, &problem, &[0.3, last], true);
-        assert_eq!(nsegments(&problem, &tape), 1);
-        assert_gradients_of(method, &problem, &tape, |p, j| {
-            logistic_before_reset::<D>(p, [0.3, last][j])
-        });
+        assert_eq!(nsegments(&problem, &tape), 2);
+        assert_gradients_of(
+            method,
+            &problem,
+            &tape,
+            |p, j| logistic_with_time_at_reset::<D>(last)(p, [0.3, last][j]),
+            STAGED_FACTOR,
+        );
     }
+}
+
+/// [check_dense] with a time exactly at a reset, for a small error of the time of the root to each
+/// side.
+fn check_time_at_reset<const N: usize, Method>(method: &Method, _: TimeReset<N>)
+where
+    Method: OdeMethodVjp<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>
+        + OdeMethodSens<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>,
+{
+    for (e, t_eval) in time_reset_cases(N) {
+        let problem = uncontrolled(time_reset::<N, NalgebraMat<f64>>(e));
+        let tape = check_dense(method, &problem, t_eval, false);
+        assert_eq!(nsegments(&problem, &tape), N + 1);
+        assert_gradients_of(
+            method,
+            &problem,
+            &tape,
+            |p, j| time_reset_at::<N>(p, t_eval[j]),
+            STAGED_FACTOR.for_resets(N),
+        );
+        check_staged(method, time_reset::<N, NalgebraMat<f64>>(e), t_eval);
+    }
+}
+
+/// The steps of a search for a root after the last time are not on the tape if the search fails.
+fn check_error_after_last_time<Method>(method: &Method)
+where
+    Method: OdeMethodVjp<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    // (with a root after the window there is no search)
+    let problem = uncontrolled(time_reset_small_steps::<NalgebraMat<f64>>(1e-6));
+    let mut solver = method.solver_vjp(&problem).unwrap();
+    let (_, tape) = solver.solve_dense_vjp_fwd(&[1.0]).unwrap();
+    let nsteps = tape.nsteps();
+
+    let mut problem = uncontrolled(time_reset_small_steps::<NalgebraMat<f64>>(1.2e-8));
+    problem.ode_options.max_number_timesteps = nsteps + 3;
+    let mut solver = method.solver_vjp(&problem).unwrap();
+    let (_, tape) = solver.solve_dense_vjp_fwd(&[1.0]).unwrap();
+    assert_eq!(solver.state().t, 1.0);
+    assert_eq!((tape.nsteps(), tape.end().as_ref().t), (nsteps, 1.0));
 }
 
 /// As [check_times_near_reset], for a model that stops at the root.
@@ -636,13 +681,23 @@ fn check_times_near_stop<D, Method>(
     for last in [tau * (1.0 - 1e-9), tau, tau * (1.0 + 1e-9)] {
         check_dense(method, &problem, &[0.3, last], true);
     }
+    // a root just after the last time: all the times have a column
+    let t_root = last_times_at_root(new_solver)[0];
+    let t_eval = [0.3, t_root - 2e-9, t_root - 1e-9];
+    let tape = check_dense(method, &problem, &t_eval, true);
+    assert_eq!(tape.t_eval().len(), 3);
+    assert!(tape.stop().is_some());
     // a root at the last time within the roundoff: the stop is at the root
     for last in last_times_at_root(new_solver) {
         let tape = check_dense(method, &problem, &[0.3, last], true);
-        assert_eq!(tape.stop().unwrap().0, last);
-        assert_gradients_of(method, &problem, &tape, |p, j| {
-            logistic_to_stop::<D>(p, [0.3, last][j])
-        });
+        assert!((tape.stop().unwrap().0 - last).abs() < 1e-14);
+        assert_gradients_of(
+            method,
+            &problem,
+            &tape,
+            |p, j| logistic_to_stop::<D>(p, [0.3, last][j]),
+            STAGED_FACTOR,
+        );
     }
 }
 
@@ -652,6 +707,7 @@ fn assert_gradients_of<Eqn, Method>(
     problem: &OdeSolverProblem<Eqn>,
     tape: &DenseVjpTape<Eqn::V, Method::State>,
     out: impl Fn(&[f64], usize) -> Vec<f64>,
+    limit: Limit,
 ) where
     Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodVjp<Eqn>,
@@ -666,7 +722,7 @@ fn assert_gradients_of<Eqn, Method>(
         data_loss(lane, k, ncols, |j| out(p, j))
     });
     let actual = channels(&actual, NLOSSES);
-    assert_gradients(problem, "exact", &actual, &expected, STAGED_FACTOR);
+    assert_gradients(problem, "exact", &actual, &expected, limit);
 }
 
 /// Stages of a solve, and a backward pass with a new solver for each segment, against one solver
@@ -887,6 +943,9 @@ solver_tests! {
         stops_on_root_batched: check_stops_on_root(logistic_batched::<LogisticRoot, M>());
         stops_on_root_staged: check_staged(logistic::<LogisticRoot, M>(), &STOP_T_EVAL);
         times_near_reset: check_times_near_reset(logistic::<LogisticReset, M>());
+        time_at_reset: check_time_at_reset(TimeReset::<1>);
+        error_after_last_time: check_error_after_last_time();
+        time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         times_near_stop: check_times_near_stop(logistic::<LogisticRoot, M>());
 
         #[cfg(feature = "diffsl-llvm")]

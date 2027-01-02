@@ -151,6 +151,9 @@ fn assert_derivatives<Eqn: OdeEquationsImplicitSecondOrderAdjoint<T = f64>>(
 }
 
 const FACTORS: (Limit, Limit) = (GRADIENT_FACTOR, HESSIAN_FACTOR);
+/// As [FACTORS], with data just after a reset. The largest error of the Hessian-vector products of
+/// the solvers that are not tr_bdf2 is that of esdirk34 (1610).
+const STAGED_FACTORS: (Limit, Limit) = (GRADIENT_FACTOR, Limit::new(4000.0, 2000.0));
 
 /// The derivatives of `loss` after a solve, which applies the resets or stops at the root, and is
 /// dense if the loss has data, with all the steps in memory, and with a solver that makes them again from the checkpoints.
@@ -163,10 +166,49 @@ fn check_loss<D, M, Method>(
     M: Matrix<T = f64, V: DefaultDenseMatrix>,
     Method: OdeMethodSens<ModelEqn<D, M>> + OdeMethodAdjoint2<ModelEqn<D, M>>,
 {
-    problem.integrate_out = loss.has_integral();
+    let solution = (logistic_at::<D> as Exact, logistic_integral::<D> as Exact);
+    let nsegments = if D::HAS_RESET { 3 } else { 1 };
     let t_eval = logistic_t_eval::<D>();
+    check_loss_at(method, problem, loss, t_eval, solution, nsegments);
+}
+
+/// Data at a time exactly at a reset, for a small error of the time of the root to each side.
+fn check_time_at_reset<const N: usize, Method>(method: &Method, _: TimeReset<N>)
+where
+    Method: OdeMethodSens<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>
+        + OdeMethodAdjoint2<ModelEqn<TimeReset<N>, NalgebraMat<f64>>>,
+{
+    for (e, t_eval) in time_reset_cases(N) {
+        let solution = (time_reset_at::<N> as Exact, time_reset_at::<N> as Exact);
+        check_loss_at(
+            method,
+            &mut time_reset::<N, NalgebraMat<f64>>(e),
+            Loss::Data,
+            t_eval,
+            solution,
+            N + 1,
+        );
+    }
+}
+
+/// A function of the parameters and the time.
+type Exact = fn(&[f64], f64) -> Vec<f64>;
+
+/// [check_loss] at the times `t_eval`, for the output `out` and its integral.
+fn check_loss_at<D, M, Method>(
+    method: &Method,
+    problem: &mut OdeSolverProblem<ModelEqn<D, M>>,
+    loss: Loss,
+    t_eval: &[f64],
+    (out, integral): (Exact, Exact),
+    nsegments: usize,
+) where
+    D: HessModel,
+    M: Matrix<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodSens<ModelEqn<D, M>> + OdeMethodAdjoint2<ModelEqn<D, M>>,
+{
+    problem.integrate_out = loss.has_integral();
     let t_final = *t_eval.last().unwrap();
-    let (out, integral) = (logistic_at::<D>, logistic_integral::<D>);
     let expected = exact_derivatives(problem, t_eval, loss, t_final, out, integral);
     for (replay, max_steps) in [(false, 100_000), (true, 5)] {
         let mut solver = method.solver_sens(problem).unwrap();
@@ -180,7 +222,7 @@ fn check_loss<D, M, Method>(
                 .unwrap();
             (path, ys, reason)
         };
-        assert_eq!(path.len(), if D::HAS_RESET { 3 } else { 1 });
+        assert_eq!(path.len(), nsegments);
         let stops = matches!(reason, OdeSolverStopReason::RootFound(..));
         assert_eq!(stops, stops_at_root::<D>());
         assert_eq!(path.iter().any(|segment| segment.needs_solver()), replay);
@@ -266,7 +308,7 @@ fn check_stop_column<D, Method>(
 
 /// `solve_soln_with_sens_checkpointing` stops at each root. A caller that applies the resets and
 /// continues on the same path gets the derivatives of the dense solve. Data at the time of a reset
-/// is on the side before it.
+/// is on the side after it.
 fn check_staged<D, Method>(
     method: &Method,
     problem: OdeSolverProblem<ModelEqn<D, NalgebraMat<f64>>>,
@@ -311,7 +353,7 @@ fn check_staged<D, Method>(
         &soln.ys,
         loss,
     );
-    assert_derivatives(&problem, "staged", &actual, &expected, FACTORS);
+    assert_derivatives(&problem, "staged", &actual, &expected, STAGED_FACTORS);
 }
 
 /// The derivatives of the data losses, multiplied by the parameters, against differences of
@@ -648,7 +690,7 @@ mod staged {
         }
     }
 
-    /// Data exactly at a reset belongs to the segment before it, so the passes use it one time. A
+    /// Data exactly at a reset belongs to the segment after it, so the passes use it one time. A
     /// path that ends at a reset has no change of the stop time.
     pub fn check_ends_of_segments<Method: OdeMethodSens<Eqn> + OdeMethodAdjoint2<Eqn>>(
         method: &Method,
@@ -696,6 +738,8 @@ solver_tests! {
         resets_batched: check_logistic(logistic_batched::<LogisticReset, M>(), &SEED_BATCHED);
         resets_with_differences_in_time: check_logistic(logistic::<LogisticResetFd, M>(), &[]);
         resets_staged: check_staged(logistic::<LogisticReset, M>());
+        time_at_reset: check_time_at_reset(TimeReset::<1>);
+        time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         stops_on_root: check_logistic(logistic::<LogisticRoot, M>(), &[]);
         stops_on_root_batched: check_logistic(logistic_batched::<LogisticRoot, M>(), &SEED_BATCHED);
         stop_column: check_stop_column(logistic::<LogisticRoot, M>());
