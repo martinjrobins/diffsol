@@ -643,6 +643,25 @@ where
     }
 }
 
+/// The steps of a search for a root after the last time are not on the tape if the search fails.
+fn check_error_after_last_time<Method>(method: &Method)
+where
+    Method: OdeMethodVjp<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    // (with a root after the window there is no search)
+    let problem = uncontrolled(time_reset_small_steps::<NalgebraMat<f64>>(1e-6));
+    let mut solver = method.solver_vjp(&problem).unwrap();
+    let (_, tape) = solver.solve_dense_vjp_fwd(&[1.0]).unwrap();
+    let nsteps = tape.nsteps();
+
+    let mut problem = uncontrolled(time_reset_small_steps::<NalgebraMat<f64>>(1.2e-8));
+    problem.ode_options.max_number_timesteps = nsteps + 3;
+    let mut solver = method.solver_vjp(&problem).unwrap();
+    let (_, tape) = solver.solve_dense_vjp_fwd(&[1.0]).unwrap();
+    assert_eq!(solver.state().t, 1.0);
+    assert_eq!((tape.nsteps(), tape.end().as_ref().t), (nsteps, 1.0));
+}
+
 /// As [check_times_near_reset], for a model that stops at the root.
 fn check_times_near_stop<D, Method>(
     method: &Method,
@@ -925,6 +944,7 @@ solver_tests! {
         stops_on_root_staged: check_staged(logistic::<LogisticRoot, M>(), &STOP_T_EVAL);
         times_near_reset: check_times_near_reset(logistic::<LogisticReset, M>());
         time_at_reset: check_time_at_reset(TimeReset::<1>);
+        error_after_last_time: check_error_after_last_time();
         time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         times_near_stop: check_times_near_stop(logistic::<LogisticRoot, M>());
 

@@ -2,9 +2,10 @@ use crate::{
     error::DiffsolError,
     ode_equations::{augmented_channel, sens_equations::ParamTerm},
     ode_solver::method::{
-        allocate_return, check_t_eval, dense_allocate_return, resume_dense, search_after_last,
-        solve, solve_dense, solve_soln_checkpointed, start_dense, step_dense, write_columns,
-        write_state_out, CheckpointMode, DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
+        allocate_return, check_t_eval, dense_allocate_return, end_search, resume_dense,
+        search_after_last, solve, solve_dense, solve_soln_checkpointed, start_dense,
+        step_or_search, write_columns, write_state_out, CheckpointMode,
+        DEFAULT_MAX_STEPS_BETWEEN_CHECKPOINTS,
     },
     ode_solver::sensitivities_stop::write_stop_sens_out,
     ode_solver::solution::{Solution, SolutionMode},
@@ -329,7 +330,8 @@ where
 /// The step loop of the dense solvers: step the solver to `t_eval[t_eval.len()-1]`, and call
 /// `write` for each time in `t_eval` from column `start_col`, when the solver has passed it.
 /// `on_step` is called straight after each step, before the columns are written and before a root
-/// moves the solver back.
+/// moves the solver back. It is also called for the steps of a search that finds no root: these are
+/// after the time of the solver on return.
 ///
 /// The solve also finds a root just after the last time (see [search_after_last]), and then ends there.
 ///
@@ -373,7 +375,7 @@ where
                 return Ok((OdeSolverStopReason::TstopReached, col));
             }
         }
-        let reason = step_dense(s, end.is_some())?;
+        let reason = step_or_search(s, end.is_some())?;
         if let Some(reason) = &reason {
             on_step(s, reason);
         }
@@ -383,7 +385,7 @@ where
             OdeSolverStopReason::InternalTimestep => {}
             OdeSolverStopReason::TstopReached => {
                 if let Some(end) = end {
-                    s.set_state(end);
+                    end_search(s, end);
                     return Ok((OdeSolverStopReason::TstopReached, col));
                 }
                 end = search_after_last(s, t_last, false)?;

@@ -435,7 +435,15 @@ where
             continue;
         }
         let at_start = t < solve_t0 || (starts_after_reset && !after_root(t, solve_t0, t0));
-        if continue_to(solver, if at_start { solve_t0 } else { t })? {
+        // (the time can be after the end of the segment, within the window)
+        let t_stop = if at_start {
+            solve_t0
+        } else if t > solve_t1 {
+            solve_t1
+        } else {
+            t
+        };
+        if continue_to(solver, t_stop)? {
             while solver.step()? != OdeSolverStopReason::TstopReached {}
         }
         jump(solver, i)?;

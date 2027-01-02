@@ -68,6 +68,17 @@ pub fn time_reset_with_params<const N: usize, M: Matrix<T = f64>>(
     logistic_lanes(p, 2)
 }
 
+/// As [time_reset], but it starts just before `t = 1` and takes steps much smaller than the window of
+/// the root.
+pub fn time_reset_small_steps<M: Matrix<T = f64>>(
+    e: f64,
+) -> OdeSolverProblem<ModelEqn<TimeReset<1>, M>> {
+    let mut problem = time_reset(e);
+    (problem.t0, problem.h0) = (1.0 - 1e-7, 1e-9);
+    problem.ode_options.max_timestep = 2e-9;
+    problem
+}
+
 /// Errors `e` of the time of the root of [time_reset], and the times of a dense solve with a time
 /// exactly at its `nresets` resets, which can be the last time. Two roots have different times.
 pub fn time_reset_cases(nresets: usize) -> Vec<(f64, &'static [f64])> {

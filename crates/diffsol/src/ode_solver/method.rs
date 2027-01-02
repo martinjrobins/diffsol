@@ -2,6 +2,8 @@ use std::{cell::Ref, marker::PhantomData};
 
 use num_traits::{abs, One, Zero};
 
+use diffsol_la::error::LaError;
+
 use crate::{
     error::{DiffsolError, OdeSolverError},
     ode_equations::OdeEquationsImplicitSens,
@@ -140,6 +142,10 @@ pub(crate) fn search_after_last<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'
     let Some(root) = problem.eqn.root() else {
         return Ok(None);
     };
+    // (only `solve` can go backwards in time, and it has no window)
+    if s.state().h < Eqn::T::zero() {
+        return Ok(None);
+    }
     let (state, tstop) = (s.state(), window_end(problem, t_last));
     if at_stop_time(state.t, state.h, tstop)? {
         return Ok(None);
@@ -168,12 +174,23 @@ pub(crate) fn search_after_last<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'
     let end = s.state_clone();
     match s.set_stop_time(tstop) {
         Ok(()) => Ok(Some(end)),
-        Err(e) if is_step_too_small(&e) => {
-            s.set_state(end);
+        Err(_) => {
+            end_search(s, end);
             Ok(None)
         }
-        Err(e) => Err(e),
     }
+}
+
+/// Discard the steps of a search that found no root (see [search_after_last]): go back to the state
+/// `end` from before it, with no stop time.
+pub(crate) fn end_search<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+    s: &mut S,
+    end: S::State,
+) {
+    let t = end.as_ref().t;
+    s.set_state(end);
+    // a stop time at the current time is an error, and unsets the stop time
+    let _ = s.set_stop_time(t);
 }
 
 /// Start a dense solve that does not start at a root: call `write` for each column of `t_eval` from
@@ -219,13 +236,6 @@ pub(crate) fn resume_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eq
     Ok(None)
 }
 
-fn is_step_too_small(e: &DiffsolError) -> bool {
-    matches!(
-        e,
-        DiffsolError::OdeSolverError(OdeSolverError::StepSizeTooSmall { .. })
-    )
-}
-
 /// After a step of a dense solve that ended with `reason`, call `write` for each column of `t_eval`
 /// from `col` that the solver has passed, or that is before the root. `col` is then the first column
 /// that is not written. At a root this can be a column that was written before: the root is then the
@@ -257,19 +267,20 @@ pub(crate) fn write_columns<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, E
     Ok(())
 }
 
-/// Take a step of a dense solve. If `is_search`, the step only searches the window for a root (see
-/// [search_after_last]), and the solve ends if there is none: the result is then
-/// [OdeSolverStopReason::TstopReached], or `None` if the solver made no step, because it would be too
-/// small.
-pub(crate) fn step_dense<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
+/// Take a step of a solve. If `is_search`, the step only searches the window for a root (see
+/// [search_after_last]). The solution is then already complete, so if the solver cannot make the step
+/// the result is `None`, and the search ends with no root. Other errors are errors of the solve, for
+/// example batches with different root times.
+pub(crate) fn step_or_search<'a, Eqn: OdeEquations + 'a, S: OdeSolverMethod<'a, Eqn>>(
     s: &mut S,
     is_search: bool,
 ) -> Result<Option<OdeSolverStopReason<Eqn::T>>, DiffsolError> {
     match s.step() {
-        Ok(OdeSolverStopReason::InternalTimestep) if is_search => {
-            Ok(Some(OdeSolverStopReason::TstopReached))
-        }
-        Err(e) if is_search && is_step_too_small(&e) => Ok(None),
+        Err(
+            DiffsolError::OdeSolverError(_)
+            | DiffsolError::NonLinearSolverError(_)
+            | DiffsolError::LaError(LaError::LinearSolverError(_)),
+        ) if is_search => Ok(None),
         result => result.map(Some),
     }
 }
@@ -616,7 +627,8 @@ where
     /// internal state is moved to the root time, and the root time/value are returned as the
     /// last entry.
     /// If a reset operator is configured, the solver writes out the reset state at the root time
-    /// and continues integrating.
+    /// and continues integrating. As in [`Self::solve_dense`], this includes a root just after
+    /// `final_time`: the last entry and the internal state are then at the root time.
     #[allow(clippy::type_complexity)]
     fn solve(
         &mut self,
@@ -1061,6 +1073,11 @@ where
         Ok(())
     }
 
+    /// Remove the samples after `t`, from the steps of a search that found no root.
+    fn discard_samples_after(&mut self, t: Eqn::T) {
+        self.samples.truncate_after(t);
+    }
+
     fn reset_samples_from_current(&mut self, solver: &Method) {
         self.samples.clear();
         self.samples.push(&solver.state());
@@ -1254,7 +1271,7 @@ where
                 break OdeSolverStopReason::TstopReached;
             }
         }
-        let reason = step_dense(s, end.is_some())?;
+        let reason = step_or_search(s, end.is_some())?;
         let reason = reason.unwrap_or(OdeSolverStopReason::TstopReached);
         let write = |s: &S, t, col| dense_write_out(s, ret, t, col, tmp_nout, tmp_nstates);
         write_columns(s, t_eval, &mut col, reason, write)?;
@@ -1263,7 +1280,8 @@ where
                 if let Some(checkpointing) = checkpointing.as_mut() {
                     checkpointing.record_sample(&*s)?;
                     nsteps += 1;
-                    if nsteps > max_steps_between_checkpoints {
+                    // (the steps of a search can be discarded, so they have no checkpoint)
+                    if nsteps > max_steps_between_checkpoints && end.is_none() {
                         checkpointing.checkpoint_and_restart_samples(s);
                         nsteps = 0;
                     }
@@ -1333,7 +1351,10 @@ where
         }
     } else {
         if let Some(end) = end {
-            s.set_state(end);
+            end_search(s, end);
+            if let Some(checkpointing) = checkpointing.as_mut() {
+                checkpointing.discard_samples_after(s.state().t);
+            }
         }
         if let Some(checkpointing) = checkpointing.as_mut() {
             checkpointing.finish_terminal_segment(s)?;
@@ -1434,24 +1455,42 @@ where
     let has_reset = continue_after_reset && s.problem().eqn.reset().is_some();
     let mut checkpointing = CheckpointingRecorder::new(&*s, checkpointing);
     let mut nsteps = 0;
+    // the state at the final time, during a search for a reset just after it
+    let mut end = None;
     let stop_reason = loop {
-        match s.step()? {
+        let reason = step_or_search(s, end.is_some())?;
+        match reason.unwrap_or(OdeSolverStopReason::TstopReached) {
             OdeSolverStopReason::InternalTimestep => {
-                write_out(s, ret_y, ret_t, tmp_nout);
+                if end.is_none() {
+                    write_out(s, ret_y, ret_t, tmp_nout);
+                }
                 if let Some(checkpointing) = checkpointing.as_mut() {
                     checkpointing.record_sample(&*s)?;
                     nsteps += 1;
-                    if nsteps > max_steps_between_checkpoints {
+                    if nsteps > max_steps_between_checkpoints && end.is_none() {
                         checkpointing.checkpoint_and_restart_samples(s);
                         nsteps = 0;
                     }
                 }
             }
             OdeSolverStopReason::TstopReached => {
+                if end.is_some() {
+                    break OdeSolverStopReason::TstopReached;
+                }
                 write_out(s, ret_y, ret_t, tmp_nout);
-                break OdeSolverStopReason::TstopReached;
+                if has_reset {
+                    // (before the search, which changes the step size)
+                    if let Some(checkpointing) = checkpointing.as_mut() {
+                        checkpointing.record_sample(&*s)?;
+                    }
+                    end = search_after_last(s, final_time, false)?;
+                }
+                if end.is_none() {
+                    break OdeSolverStopReason::TstopReached;
+                }
             }
             OdeSolverStopReason::RootFound(t_root, root_idx) => {
+                let after_final_time = end.take().is_some();
                 if let Some(checkpointing) = checkpointing.as_mut() {
                     checkpointing.record_mid(&*s, t_root)?;
                 }
@@ -1472,8 +1511,11 @@ where
                         checkpointing.start_segment_after_reset(s);
                         nsteps = 0;
                     }
-                    if !continue_to(s, final_time)? {
-                        break OdeSolverStopReason::TstopReached;
+                    if after_final_time || !continue_to(s, final_time)? {
+                        end = search_after_last(s, final_time, true)?;
+                        if end.is_none() {
+                            break OdeSolverStopReason::TstopReached;
+                        }
                     }
                 } else {
                     write_out(s, ret_y, ret_t, tmp_nout);
@@ -1489,6 +1531,12 @@ where
         }
     };
     if !matches!(stop_reason, OdeSolverStopReason::RootFound(_, _)) {
+        if let Some(end) = end {
+            end_search(s, end);
+            if let Some(checkpointing) = checkpointing.as_mut() {
+                checkpointing.discard_samples_after(s.state().t);
+            }
+        }
         if let Some(checkpointing) = checkpointing.as_mut() {
             checkpointing.finish_terminal_segment(s)?;
         }

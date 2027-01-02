@@ -429,6 +429,21 @@ where
     result.map(|(state, _)| channels(state.as_ref().sg, 1).remove(0))
 }
 
+/// A last data time just after the end of the forward solve: it is at the end.
+fn check_data_after_end<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquationsImplicitAdjoint<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethodAdjoint<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    let (path, ..) = solver.solve_with_checkpointing(1.0, None).unwrap();
+    let gradient = |t| data_gradient(method, &problem, path.clone(), &[0.3, t]).unwrap();
+    let expected = to_vec(&gradient(1.0));
+    for t in [1.0 + 1e-12, 1.0 + 1e-9] {
+        assert_eq!(to_vec(&gradient(t)), expected);
+    }
+}
+
 /// A solve from a reset just after its first time: the data there is used.
 fn check_solve_after_reset<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
 where
@@ -852,6 +867,7 @@ solver_tests! {
         reset_at_last_time: check_reset_at_last_time(logistic::<LogisticReset, M>());
         data_at_reset: check_data_at_reset(logistic::<LogisticReset, M>());
         time_at_reset: check_time_at_reset(1, time_reset::<1, M>, time_reset_at::<1>);
+        data_after_end: check_data_after_end(time_reset::<1, M>(1.0));
         solve_after_reset: check_solve_after_reset(time_reset::<1, M>(1e-9));
         reset_before_last_time_not_applied: check_reset_not_applied(time_reset::<1, M>(-1e-9));
         reset_after_last_time_not_applied: check_reset_not_applied(time_reset::<1, M>(1e-9));

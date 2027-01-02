@@ -885,6 +885,7 @@ where
     let mut reason = OdeSolverStopReason::TstopReached;
     if t_eval.last().is_some_and(|t| after_reset || start_t < *t) {
         // the steps and the columns are those of solve_dense
+        let first_step = checkpoints.len();
         let nsteps = Cell::new(None);
         let on_step = |solver: &S, reason: &OdeSolverStopReason<Eqn::T>| {
             let mut state = solver.state_clone();
@@ -907,6 +908,13 @@ where
         };
         let no_reset = None::<fn(&mut S, usize) -> Result<(), DiffsolError>>;
         (reason, col) = dense_loop(solver, t_eval, col, after_reset, on_step, write, no_reset)?;
+        if reason == OdeSolverStopReason::TstopReached {
+            // remove the steps of a search that found no root
+            let end_t = solver.state().t;
+            let stage = &checkpoints[first_step..];
+            let nsteps = stage.partition_point(|state| state.as_ref().t <= end_t);
+            checkpoints.truncate(first_step + nsteps);
+        }
     }
     times.truncate(col);
     times.extend_from_slice(&t_eval[times.len()..col]);

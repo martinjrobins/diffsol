@@ -598,6 +598,13 @@ where
         let col = ts.iter().rposition(|t| (t - 1.0).abs() < 1e-8).unwrap();
         check("solve", columns(&ys)[col..=col].to_vec(), &[1.0]);
 
+        // the final time can be at the root
+        let (path, ys, _, reason) = solver().solve_with_checkpointing(1.0, None).unwrap();
+        assert_eq!(reason, OdeSolverStopReason::TstopReached);
+        assert_eq!(path.len(), N + 1);
+        let last = columns(&ys).pop().unwrap();
+        check("solve to the root", vec![last], &[1.0]);
+
         let mut soln = Solution::new_dense(t_eval.to_vec()).unwrap();
         assert_eq!(solve_stages(method, &problem, &mut soln), N);
         check("staged", columns(&soln.ys), t_eval);
@@ -620,6 +627,111 @@ where
         let y = &columns(&ys)[1];
         assert_solution(&problem, "last", y, &expected, TIME_AT_RESET_FACTOR);
     }
+}
+
+/// A root in the window of the last time, which the solver reaches only after many steps.
+fn check_reset_after_small_steps<Method>(method: &Method)
+where
+    Method: OdeMethod<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    let problem = time_reset_small_steps::<NalgebraMat<f64>>(1.2e-8);
+    let solver = || method.solver(&problem).unwrap();
+    let t_eval = [1.0 - 5e-8, 1.0];
+    // (the solution changes only at the reset)
+    let (ys, _) = solver().solve_dense(&[1.0 + 1.4e-8]).unwrap();
+    let expected = to_vec(&columns(&ys)[0]);
+    let check = |what: &str, solver: &Method::Solver<'_>, last: &_| {
+        assert!((solver.state().t - 1.0 - 1.2e-8).abs() < 1e-12, "{what}");
+        assert_solution(&problem, what, last, &expected, 1.0);
+    };
+
+    let mut s = solver();
+    let (ys, reason) = s.solve_dense(&t_eval).unwrap();
+    assert_eq!(reason, OdeSolverStopReason::TstopReached);
+    check("solve_dense", &s, &columns(&ys)[1]);
+
+    let mut s = solver();
+    let (path, ys, _) = s.solve_dense_with_checkpointing(&t_eval, Some(2)).unwrap();
+    assert_eq!(path.len(), 2);
+    check("with checkpointing", &s, &columns(&ys)[1]);
+    // the replay makes the same steps
+    let mut y = problem.context().vector_zeros(1);
+    for t in [1.0 - 9e-8, 1.0, 1.0 + 1e-8] {
+        path[0].interpolate(Some(&mut s), t, &mut y).unwrap();
+    }
+
+    let mut s = solver();
+    let (ys, ts, reason) = s.solve(1.0).unwrap();
+    assert_eq!(reason, OdeSolverStopReason::TstopReached);
+    assert_eq!(ts.iter().filter(|&&t| t > 1.0).count(), 1);
+    check("solve", &s, columns(&ys).last().unwrap());
+}
+
+/// The search for a root after the last time fails, because of the limit on the number of steps: the
+/// solve is that to the last time, with no trace of the search.
+fn check_error_after_last_time<Method>(method: &Method)
+where
+    Method: OdeMethod<ModelEqn<TimeReset<1>, NalgebraMat<f64>>>,
+{
+    // (a root after the window, so there is no search)
+    let no_search = time_reset_small_steps::<NalgebraMat<f64>>(1e-6);
+    let mut solver = method.solver(&no_search).unwrap();
+    solver.solve_dense(&[1.0]).unwrap();
+    let nsteps = solver.get_statistics().number_of_steps;
+
+    // the first step of the search fails, or a later one
+    for search_steps in [0, 3] {
+        let mut problem = time_reset_small_steps::<NalgebraMat<f64>>(1.2e-8);
+        problem.ode_options.max_number_timesteps = nsteps + search_steps;
+        let check = |what: &str, mut solver: Method::Solver<'_>, reason: OdeSolverStopReason<_>| {
+            assert_eq!(reason, OdeSolverStopReason::TstopReached, "{what}");
+            assert_eq!(solver.state().t, 1.0, "{what}");
+            // the solver has no stop time: if it did, a time after it would be an error
+            let config = solver.config_mut().as_base_mut();
+            *config.maximum_number_timesteps = 10_000;
+            *solver.state_mut().t = 2.0;
+            let reason = solver.step().unwrap();
+            assert_eq!(reason, OdeSolverStopReason::InternalTimestep, "{what}");
+        };
+        let solver = || method.solver(&problem).unwrap();
+
+        let mut s = solver();
+        let (_, reason) = s.solve_dense(&[1.0]).unwrap();
+        check("solve_dense", s, reason);
+
+        let mut s = solver();
+        let (_, ts, reason) = s.solve(1.0).unwrap();
+        assert_eq!(ts.last(), Some(&1.0));
+        check("solve", s, reason);
+
+        let mut s = solver();
+        let (path, _, reason) = s.solve_dense_with_checkpointing(&[1.0], None).unwrap();
+        assert_eq!(
+            (path.len(), path[0].last_t(), path[0].end_t()),
+            (1, 1.0, 1.0)
+        );
+        check("solve_dense_with_checkpointing", s, reason);
+
+        let mut s = solver();
+        let (path, .., reason) = s.solve_with_checkpointing(1.0, None).unwrap();
+        assert_eq!(
+            (path.len(), path[0].last_t(), path[0].end_t()),
+            (1, 1.0, 1.0)
+        );
+        check("solve_with_checkpointing", s, reason);
+    }
+}
+
+/// A solve backwards in time keeps its checkpoints.
+fn check_checkpointing_backwards<Eqn, Method>(method: &Method, problem: OdeSolverProblem<Eqn>)
+where
+    Eqn: OdeEquations<T = f64, V: DefaultDenseMatrix>,
+    Method: OdeMethod<Eqn>,
+{
+    let mut solver = method.solver(&problem).unwrap();
+    let (path, _, ts, _) = solver.solve_with_checkpointing(-1.0, None).unwrap();
+    assert!(ts.len() > 2);
+    assert_eq!((path[0].first_t(), path[0].end_t()), (0.0, -1.0));
 }
 
 /// Solves that each start at the last time of the one before, the last one just before a root: the
@@ -1571,6 +1683,9 @@ solver_tests! {
         time_at_reset: check_time_at_reset(TimeReset::<1>);
         time_at_two_resets: check_time_at_reset(TimeReset::<2>);
         reset_after_window: check_reset_after_window();
+        reset_after_small_steps: check_reset_after_small_steps();
+        checkpointing_backwards: check_checkpointing_backwards(negative_exponential_decay_problem::<M>().0);
+        error_after_last_time: check_error_after_last_time();
         solve_after_reset: check_solve_after_reset();
         step_to_last_time: check_step_to_last_time();
         stop_after_last_time: check_stop_after_last_time(logistic::<LogisticRoot, M>());

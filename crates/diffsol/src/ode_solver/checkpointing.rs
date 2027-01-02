@@ -162,6 +162,11 @@ where
         self.ts.clear();
     }
 
+    /// Remove the samples after `t`.
+    pub(crate) fn truncate_after(&mut self, t: V::T) {
+        self.ts.truncate(self.ts.partition_point(|&t_i| t_i <= t));
+    }
+
     /// Add the state (and, if [Self::records_sens], the sensitivities) of `state` as the next
     /// sample.
     pub(crate) fn push(&mut self, state: &crate::StateRef<'_, V>) {
